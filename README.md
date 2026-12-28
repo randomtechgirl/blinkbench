@@ -1,0 +1,447 @@
+# Blinkbench
+
+An ESP32 playground: a simulator for five ESP32 boards that runs in the browser. You put
+parts on a bench, wire them to a board (or to several), write an Arduino sketch and press Compile. The LED
+lights up, or it doesn't, and then the simulator tells you why.
+
+![An LED blinks on the bench. An example is loaded in which a capacitor lets an LED fade out, then one that charges a capacitor while the Scope tab draws the curve, and the bench switches from the 3D view to the flat drawing](demo.gif)
+
+It is a place to try things out: a circuit before you plug anything in, a sketch before you
+flash it, or an idea you have no parts for. Nothing can break.
+
+## Running it
+
+Download or clone the folder and open `index.html`. That's all. There is nothing to install,
+no server to start, and it works without an internet connection.
+
+Keep `index.html` together with the `css`, `js` and `fonts` folders. If a file goes missing,
+the page says which one.
+
+So far it has only been tried in Chrome and Chromium. The 3D view needs WebGL 2. Without it
+the bench falls back to a flat drawing, and the 3D button tells you what is wrong.
+
+## What you can do
+
+The page opens with an LED on a breadboard, wired up and blinking. Change it, or start from
+one of the 42 examples in the Examples tab, from blinking the on-board LED up to a web page
+served by the board and two boards that talk over a wire, over WiFi or with ESP-NOW. Clicking
+an example puts its parts and wiring on the bench and its sketch in the editor. "New empty bench" at the top of that tab leaves only the board.
+
+Parts on the shelf:
+
+- breadboard, LED, RGB LED, resistor, ceramic and electrolytic capacitor
+- push button, slide switch, potentiometer, touch pad, joystick module
+- photoresistor, DHT22, HC-SR04 ultrasonic sensor, PIR motion sensor
+- piezo buzzer, SG90 servo, NeoPixel ring, DC motor
+- 16×2 LCD and 128×64 OLED, both on I2C
+- NPN and PNP transistor, logic-level MOSFET, diode, relay module, battery pack
+- nRF24L01+ radio module, WiFi router
+
+Wires are dragged from pin to pin. You can add up to three bends, move the ends to another pin
+and change the colour. A part whose pins sit on breadboard holes is plugged in, as on a real board.
+
+While a sketch runs, moving dots show where current flows. Select a part and the Inspect tab
+shows its live voltages and currents; the Pins tab lists every GPIO with its mode and
+voltage. The Problems tab lists wiring mistakes:
+an LED without a resistor, an LED the wrong way round, a short circuit, 5 V on a GPIO, an
+input left floating.
+
+Parts behave like their real counterparts within limits. An LED is as bright as its current
+makes it: a larger series resistor dims it, a smaller one overdrives it. LEDs, resistors,
+potentiometers, diodes and transistors warm up with the power they turn into heat, and an
+overloaded one first glows, then burns out after a few seconds. A capacitor charges and
+discharges through the resistance around it, in the simulated time of the sketch: 10 kΩ and
+100 µF take one second to get 63 % of the way. An electrolytic one that is in backwards
+bursts. A transistor is off, partly on
+or fully on, depending on what drives it. The motor needs a moment to get up to speed, follows
+the duty cycle of a PWM signal and stalls when it gets too little current. Two boards with an
+nRF24L01+ each send each other packets, as long as address, channel and data rate agree and
+the modules are near enough for their transmit power. A servo draws more current while it turns, and a NeoPixel
+ring draws what its colours ask for, so a large ring at full white overloads the USB supply.
+
+There is a serial monitor (it takes input too), a speed control from 0.1× to 5×, undo and
+redo, and a light and a dark theme.
+
+## The boards
+
+The bench starts with one board. **Boards**, at the top of the parts list, adds more, of any
+kind: click one, or drag it onto the bench. To swap a board for another kind, select it and
+use **Model** in the bar above the bench. A board is removed like any other part, except the
+last one.
+
+| Board                | Chip                      | WiFi                     | Header                         | LED         |
+| -------------------- | ------------------------- | ------------------------ | ------------------------------ | ----------- |
+| ESP32 DevKit V1      | ESP32, two cores, 240 MHz | 2.4 GHz                  | 30 pins, touch pins, two DACs  | blue, GPIO2 |
+| ESP32-C5-DevKitC-1   | ESP32-C5, RISC-V, 240 MHz | **2.4 GHz and 5 GHz**    | 32 pins, six analog inputs     | RGB, GPIO27 |
+| ESP32-S3-DevKitC-1   | ESP32-S3, two cores       | 2.4 GHz                  | 44 pins, 20 analog, 14 touch   | RGB, GPIO48 |
+| ESP32-C3-DevKitM-1   | ESP32-C3, RISC-V, 160 MHz | 2.4 GHz                  | 30 pins, 15 of them GPIOs      | RGB, GPIO8  |
+| ESP32-C6-DevKitC-1   | ESP32-C6, RISC-V, 160 MHz | 2.4 GHz (WiFi 6)         | 32 pins, seven analog inputs   | RGB, GPIO8  |
+
+Each board has its real pinout, taken from the Espressif user guides, and the pin names of
+the Arduino core (`SDA`, `A0`, `LED_BUILTIN` and so on) mean what they mean on that board.
+A sketch that uses a pin the board does not have, a touch pin on a chip without a touch
+sensor or `dacWrite()` on a chip without a DAC is told so. When you change the board, wires
+move to the pin with the same GPIO number; a wire whose pin does not exist on the new board
+is removed, and Undo brings everything back. The Pinout page in the Reference tab always
+shows the board whose sketch is in the editor.
+
+The boards with an RGB LED take `rgbLedWrite(RGB_BUILTIN, red, green, blue)`.
+
+The ESP32-C5 is there for its radio: it is the one board that joins 5 GHz networks. The
+WiFi router from the parts shelf sends on 2.4 GHz, on 5 GHz or on both, a sketch picks a band
+with `WiFi.setBandMode()`, and `WiFi.scanNetworks()` lists what the board's radio can hear.
+Set the router to 5 GHz only and every other board stops finding it. The example
+"Two WiFi bands on the ESP32-C5" shows it.
+
+The examples are written for the DevKit V1, apart from that one. Loading an example puts its
+board on the bench.
+
+## Several boards
+
+Every board has its own sketch. The list above the editor switches between them (ESP1, ESP2
+and so on, the names the boards carry on the bench), and the serial monitor, the Pins tab,
+the Scope, the Plotter and the Variables list follow: they show the board that is picked. The
+same list sits next to the tabs below the bench. Selecting a board on the bench does the same:
+the editor jumps to its sketch.
+
+All boards share one bench and one clock. Compile starts all of them together and Stop cuts
+the power for all of them; the EN button resets one board alone. A breakpoint in one sketch
+stops time for every board. A board that is added while the others run stays off until the
+next Compile. A line in the Problems tab says which board it is about, and a click on it
+opens that sketch.
+
+Boards do not have to be connected: a second board with a circuit of its own runs next to
+the first. To let them work together, wire them up:
+
+- **Pin to pin.** A wire from a GPIO of one board to a GPIO of another carries HIGH and LOW,
+  and PWM. The other board reads it with `digitalRead()` or an interrupt. Example: "A signal
+  from pin to pin".
+- **Serial.** `Serial1` and `Serial2` are serial ports on pins you choose:
+  `Serial2.begin(9600, SERIAL_8N1, rxPin, txPin)`. Wire the TX pin of one board to the RX pin
+  of the other, and what one prints the other reads. Both sides need the same baud rate. On
+  the DevKit V1 a plain `Serial2.begin(9600)` uses the pins marked RX2 and TX2. The C3, C5
+  and C6 have no `Serial2`. Example: "Two boards on a serial wire".
+
+Every board is powered over USB from the same computer, so their grounds are already joined.
+The Problems tab still notes a signal wire without a ground wire next to it, because on
+separate supplies that wire would be needed.
+
+## WiFi
+
+The radios are simulated frame by frame, and where a part lies on the bench is where its
+antenna is.
+
+- **Networks.** The WiFi router on the parts shelf is an access point with a name, a
+  password, a band and a channel of your choice; it needs no wires. A board can also open a
+  network itself with `WiFi.softAP()`, and other boards join it. There is no network until
+  one of the two is on the bench: `WiFi.begin()` on a name nobody sends ends in
+  `WL_NO_SSID_AVAIL`, and a wrong password in a failed handshake.
+- **Distance.** One centimetre on the bench is one metre for the radios (the Air view of the
+  Network tab has other scales). The signal falls with the distance, with a little fading on
+  top. Drag a board away from its access point while it runs: `WiFi.RSSI()` sinks, frames
+  need repeats and slower rates, and far enough out the beacons stop arriving and the board
+  reports that it lost the connection. Drag it back and it joins again.
+- **Frames.** Beacons, probe requests on every channel during a scan, authentication,
+  association, the four messages of the WPA2 handshake, data frames, acknowledgements,
+  repeats, keep-alives and the frames that end a connection. Each one takes its real time in
+  the air at its data rate, radios wait for a free channel, two frames at once collide, and
+  radios on overlapping channels disturb each other.
+- **Packets.** On top of the frames runs a small IP stack: ARP, DHCP (the router hands out
+  192.168.1.100 and up, a board with its own network is 192.168.4.1), DNS for the host names
+  of the boards, UDP, and TCP with its handshake, sequence numbers, windows, retransmissions
+  and the closing FIN. `WiFiUDP`, `WiFiClient`, `WiFiServer`, `WebServer` and `HTTPClient`
+  sit on that, so a request from one board to another crosses the air as real segments.
+- **ESP-NOW.** `esp_now_send()` puts an action frame on the air for the MAC address of the
+  other board, which acknowledges it; the send callback reports what happened. Both boards
+  have to be on the same channel, as on real hardware.
+- **nRF24L01+.** The radio modules are in the same air. Channel n is 2400 + n MHz, 1 MHz
+  wide (2 MHz at 2 Mbit/s). `setPALevel()` sets the transmit power from -18 to 0 dBm and
+  `setDataRate()` the sensitivity from -82 dBm at 2 Mbit/s to -94 dBm at 250 kbit/s, so
+  both decide how far apart two modules can be. `write()` sends a packet, the receiver
+  acknowledges it 130 µs later, and without an acknowledgement the packet is repeated as
+  often as `setRetries()` says; each of these is a transmission with its time in the air.
+  When `write()` keeps failing, the Problems tab gives the distance and the level the
+  packets arrive at.
+- **One band for both.** WiFi on 2.4 GHz and the nRF24L01+ cannot read each other, but
+  they hear each other as noise where their frequencies overlap. An nRF24L01+ on channel 37
+  sits in the middle of WiFi channel 6 and loses packets while the network is busy, and the
+  WiFi frames need more repeats; on channel 90 neither notices the other.
+
+Examples: "Connect to WiFi", "A board opens its own WiFi network", "UDP packets between two
+boards", "ESP-NOW from board to board" and "One board asks another over HTTP".
+
+## Seeing what happens over time
+
+The tabs below the bench:
+
+- **Scope** draws what the pins did, like a logic analyser: one row per GPIO the sketch uses,
+  from 100 µs to 1 s per division. PWM and servo pulses are drawn as real square waves. Hold
+  freezes the picture, the mouse wheel zooms, and the cursor reads out pulse widths. Click a
+  row in the Pins tab to add or remove a pin.
+- **Plotter** draws the numbers a sketch prints, in the format of the Arduino serial plotter
+  (`1.5 2.0` or `temp:21.4 hum:40`).
+- **Network** has three views of the simulated radio traffic. *Browser* is the browser of a computer
+  next to the bench: it hangs on every router by cable and joins a board's own network as a
+  station, shows the page a `WebServer` sends, follows its links and forms, and lists every
+  request. *Packets* lists the frames that were in the air the way a packet sniffer does,
+  WiFi frames and nRF24L01+ packets alike, with a filter, and decodes the one you click:
+  radio, 802.11 header, ARP, IP, UDP, TCP, DHCP, DNS and the bytes of the payload. *Air*
+  shows every radio, WiFi and nRF24L01+, the distance between them, how well they hear
+  each other, and which ones of different kinds share a frequency.
+
+## The debugger
+
+Click a line number in the editor to set a breakpoint. The sketch stops before that line, and
+the simulated time stops with it.
+
+| Key           | Does                                             |
+| ------------- | ------------------------------------------------ |
+| `F8`          | pause, or run on                                 |
+| `F9`          | set or remove a breakpoint on the cursor's line  |
+| `F10`         | run one line                                     |
+| `F11`         | step into a function                             |
+| `Shift+F11`   | run until the function returns                   |
+
+While the sketch is stopped, buttons to continue and to step appear next to Compile, above
+the editor. The Variables list under the editor shows the global variables all the time and
+the local ones while the sketch is stopped.
+
+## Firmware in place of a sketch
+
+A board runs the sketch in the editor, or a firmware file in place of it: your own C or C++,
+compiled on your computer to one WebAssembly file with the SDK in the `sdk` folder. The
+firmware calls the same simulated Arduino core, WiFi stack and part libraries that a sketch
+calls, so the circuit, the radio, the WiFi and the packet capture work as they do for a
+sketch. Every board makes the choice for itself: boards with sketches and boards with
+different firmware files run side by side.
+
+Build (needs Emscripten; [sdk/README.md](sdk/README.md) has the CMake preset and the Docker
+image that do the same without installing it):
+
+```
+python3 sdk/build.py --board esp32 -o app.wasm src/main.cpp
+```
+
+Load: in the Code tab pick the board, switch it from Sketch to Firmware and choose the
+`.wasm` file, or drop the file anywhere on the page. If the simulation is running it starts
+again with the new file.
+
+- **Where the file is kept.** In the browser's IndexedDB, under a fingerprint of its
+  content. A `.wasm` file is far too big for the cookie, and local storage holds text only
+  and about five megabytes of it. The bench that is saved (and shared) only names the file of
+  each board. A shared bench therefore arrives without its firmware files: the Problems tab
+  says which board is waiting for which file. A file no board uses any more is forgotten
+  the next time the page opens.
+- **The debugger.** Breakpoints, stepping and the Variables list work from the source of a
+  sketch, and a firmware file does not carry its source. For a board that runs firmware the
+  page says so and shows nothing in their place. Pause and Continue (`F8`) work. Print what
+  you want to watch with `Serial`; the Plotter draws it.
+- **Problems.** A file that is no firmware for this page (a `.bin` for the real chip, source
+  code, WebAssembly from another toolchain, a file built with another version of the SDK) is
+  refused with the reason. A firmware that imports functions the page does not have is
+  loaded with a warning that names them, and stops with their name when it calls one. A
+  crash (memory outside its own, division by zero, a NULL function pointer, `abort()`, a
+  failed `assert`, a stack overflow) stops the board and names the function it happened in.
+- **Time.** Simulated time passes in the calls into the library: `delay()`, a `Serial.print`
+  at its baud rate, waiting for a connection. The firmware's own calculations take no
+  simulated time, and a loop that never calls the library never gives the page its turn
+  back: `while (!flag) {}` freezes the tab. Building with `--cpu-time` changes that. The
+  compiler then reports every basic block of your code, the page counts 5 processor cycles
+  for each, and such a loop both takes time and lets everything else run. It is an estimate,
+  not a cycle count, and the file gets larger (up to a quarter in the builds tried) and slower.
+- **Only what the SDK declares exists.** No registers, no FreeRTOS, no ESP-IDF drivers, no
+  file system. The linker refuses what is undefined. I2C and SPI carry no raw bytes: the
+  displays and the radio module are driven through their libraries, as in a sketch.
+  A NULL pointer does not crash, because address 0 is ordinary memory in WebAssembly.
+- **Between a sketch and a firmware.** WiFi, UDP, TCP, HTTP, ESP-NOW and the serial wires
+  carry bytes, so a board with a sketch and a board with firmware talk to each other
+  freely. The RF24 library of a sketch carries values instead of bytes; between a sketch and
+  a firmware it is good for text and byte arrays only.
+
+What the SDK declares:
+
+- `<Arduino.h>`: `constrain` `radians` `degrees` `sq` `lowByte` `highByte` `bitRead` `bitSet` `bitClear` `bitToggle` `bitWrite` `bit` `digitalPinToInterrupt` `pinMode` `digitalWrite` `digitalRead` `analogRead` `analogReadMilliVolts` `analogReadResolution` `analogSetAttenuation` `analogSetPinAttenuation` `analogWrite` `analogWriteResolution` `analogWriteFrequency` `dacWrite` `touchRead` `rgbLedWrite` `neopixelWrite` `ledcSetup` `ledcAttachPin` `ledcAttach` `ledcWrite` `ledcWriteTone` `ledcRead` `ledcChangeFrequency` `ledcDetachPin` `ledcDetach` `noTone` `delay` `delayMicroseconds` `millis` `micros` `yield` `attachInterrupt` `attachInterruptArg` `detachInterrupt` `noInterrupts` `interrupts` `shiftOut` `randomSeed` `getCpuFrequencyMhz` `setCpuFrequencyMhz` `temperatureRead` `noToneOrTone` `map` `tone` `pulseIn` `pulseInLong` `random` `makeWord` `isAlpha` `isAlphaNumeric` `isAscii` `isControl` `isDigit` `isGraph` `isHexadecimalDigit` `isLowerCase` `isPrintable` `isPunct` `isSpace` `isUpperCase` `isWhitespace` `min` `max`
+- `<WString.h>` **String**: `reserve` `isEmpty` `clear` `concat` `compareTo` `equals` `equalsIgnoreCase` `startsWith` `endsWith` `charAt` `setCharAt` `getBytes` `toCharArray` `c_str` `begin` `end` `indexOf` `lastIndexOf` `substring` `replace` `remove` `toLowerCase` `toUpperCase` `trim` `toInt` `toFloat` `toDouble`
+- `<Print.h>` **Print**: `write` `availableForWrite` `flush` `getWriteError` `clearWriteError` `printf` `vprintf` `print` `println`
+- `<Stream.h>` **Stream**: `available` `read` `peek` `setTimeout` `find` `findUntil` `parseInt` `parseFloat` `readBytes` `readBytesUntil` `readString` `readStringUntil`
+- `<HardwareSerial.h>` **Serial, Serial1, Serial2**: `begin` `end` `setPins` `updateBaudRate` `baudRate` `setDebugOutput` `setRxBufferSize` `setTxBufferSize` `available` `read` `peek` `flush` `availableForWrite` `write` `setTimeout` `parseInt` `parseFloat` `readString` `readStringUntil`
+- `<IPAddress.h>` **IPAddress**: `fromString` `toString` `printTo`
+- `<Esp.h>` **ESP**: `restart` `getFreeHeap` `getHeapSize` `getMinFreeHeap` `getMaxAllocHeap` `getChipModel` `getChipRevision` `getChipCores` `getCpuFreqMHz` `getFlashChipSize` `getSdkVersion` `getEfuseMac`
+- `<esp_system.h>`: `esp_restart` `esp_get_free_heap_size` `esp_random`
+- `<esp_sleep.h>`: `esp_sleep_enable_ext0_wakeup` `esp_deep_sleep_start` `esp_sleep_get_wakeup_cause` `esp_sleep_enable_timer_wakeup` `esp_deep_sleep`
+- `<driver/rtc_io.h>`: `rtc_gpio_pullup_en` `rtc_gpio_pullup_dis` `rtc_gpio_pulldown_en` `rtc_gpio_pulldown_dis`
+- `<WiFi.h>` **WiFi**: `mode` `getMode` `enableSTA` `enableAP` `begin` `status` `isConnected` `waitForConnectResult` `disconnect` `reconnect` `setAutoReconnect` `getAutoReconnect` `setSleep` `getSleep` `persistent` `config` `localIP` `subnetMask` `gatewayIP` `dnsIP` `broadcastIP` `networkID` `macAddress` `getHostname` `setHostname` `psk` `SSID` `RSSI` `channel` `BSSIDstr` `BSSID` `setTxPower` `getTxPower` `getBand` `getBandMode` `setBandMode` `scanNetworks` `scanComplete` `scanDelete` `encryptionType` `softAP` `softAPConfig` `softAPdisconnect` `softAPIP` `softAPBroadcastIP` `softAPSubnetMask` `softAPmacAddress` `softAPgetStationNum` `softAPSSID` `softAPgetHostname` `softAPsetHostname` `hostByName` `onEvent` `removeEvent`
+- `<WiFiClient.h>` **WiFiClient**: `connect` `stop` `connected` `available` `read` `peek` `flush` `clear` `write` `setTimeout` `setNoDelay` `readStringUntil` `readString` `readBytes` `remoteIP` `remotePort` `localIP` `localPort`
+- `<WiFiServer.h>` **WiFiServer**: `begin` `accept` `available` `hasClient` `end` `close` `stop` `setNoDelay`
+- `<WiFiUdp.h>` **WiFiUDP**: `begin` `stop` `beginPacket` `endPacket` `write` `parsePacket` `available` `read` `peek` `flush` `clear` `remoteIP` `remotePort`
+- `<WebServer.h>` **WebServer**: `begin` `close` `stop` `handleClient` `on` `onNotFound` `send` `sendHeader` `uri` `method` `arg` `argName` `args` `hasArg` `header` `hasHeader` `collectHeaders` `clientIP`
+- `<HTTPClient.h>` **HTTPClient**: `begin` `end` `addHeader` `setTimeout` `setConnectTimeout` `setReuse` `setUserAgent` `collectHeaders` `GET` `POST` `PUT` `sendRequest` `getString` `getSize` `header` `hasHeader` `connected` `errorToString`
+- `<esp_now.h>`: `esp_now_init` `esp_now_del_peer` `esp_now_is_peer_exist` `esp_now_send` `esp_now_deinit` `esp_now_register_recv_cb` `esp_now_register_send_cb` `esp_now_unregister_recv_cb` `esp_now_unregister_send_cb` `esp_now_add_peer` `esp_now_mod_peer`
+- `<esp_wifi.h>`: `esp_wifi_set_channel` `esp_wifi_set_promiscuous` `esp_wifi_set_ps` `esp_wifi_set_max_tx_power` `esp_wifi_get_mac`
+- `<esp_mac.h>`: `esp_read_mac`
+- `<esp_err.h>`: `esp_err_to_name`
+- `<Wire.h>` **Wire**: `begin` `setPins` `end` `setClock` `beginTransmission` `endTransmission` `requestFrom` `write` `available` `read` `peek` `flush`
+- `<SPI.h>` **SPI**: `begin` `end` `setFrequency` `setDataMode` `setBitOrder` `setClockDivider` `beginTransaction` `endTransaction` `transfer` `transfer16`
+- `<Preferences.h>` **Preferences**: `begin` `end` `clear` `remove` `isKey` `putChar` `putUChar` `putShort` `putUShort` `putInt` `putUInt` `putLong` `putULong` `putFloat` `putDouble` `putBool` `putString` `getChar` `getUChar` `getShort` `getUShort` `getInt` `getUInt` `getLong` `getULong` `getFloat` `getDouble` `getBool` `getString`
+- `<Ticker.h>` **Ticker**: `attach` `attach_ms` `attach_us` `once` `once_ms` `once_us` `detach` `active`
+- `<ESP32Servo.h>` **Servo**: `attach` `detach` `attached` `write` `writeMicroseconds` `read` `readMicroseconds` `setPeriodHertz`
+- `<DHT.h>` **DHT**: `begin` `readTemperature` `readHumidity` `convertCtoF` `convertFtoC` `computeHeatIndex` `read`
+- `<Adafruit_NeoPixel.h>` **Adafruit_NeoPixel**: `begin` `show` `setPin` `updateLength` `numPixels` `setBrightness` `getBrightness` `setPixelColor` `getPixelColor` `fill` `clear` `canShow` `Color` `ColorHSV` `gamma32` `gamma8`
+- `<LiquidCrystal_I2C.h>` **LiquidCrystal_I2C**: `init` `begin` `backlight` `noBacklight` `setBacklight` `clear` `home` `setCursor` `display` `noDisplay` `cursor` `noCursor` `blink` `noBlink` `scrollDisplayLeft` `scrollDisplayRight` `createChar` `write`
+- `<Adafruit_SSD1306.h>` **Adafruit_SSD1306**: `begin` `display` `clearDisplay` `fillScreen` `invertDisplay` `dim` `width` `height` `setRotation` `cp437` `setTextSize` `setTextColor` `setCursor` `setTextWrap` `getCursorX` `getCursorY` `drawPixel` `drawFastHLine` `drawFastVLine` `drawLine` `drawRect` `fillRect` `drawCircle` `fillCircle` `drawRoundRect` `fillRoundRect` `drawTriangle` `fillTriangle` `drawChar` `write`
+- `<RF24.h>` **RF24**: `begin` `isChipConnected` `isPVariant` `setPALevel` `getPALevel` `setChannel` `getChannel` `setDataRate` `getDataRate` `setPayloadSize` `getPayloadSize` `enableDynamicPayloads` `disableDynamicPayloads` `getDynamicPayloadSize` `setAutoAck` `setRetries` `setAddressWidth` `setCRCLength` `disableCRC` `maskIRQ` `powerDown` `powerUp` `testRPD` `testCarrier` `openWritingPipe` `openReadingPipe` `closeReadingPipe` `startListening` `stopListening` `available` `rxFifoFull` `flush_rx` `flush_tx` `read` `write` `writeFast` `txStandBy` `printDetails` `printPrettyDetails`
+
+## The 3D bench
+
+| Do this                              | To                                      |
+| ------------------------------------ | --------------------------------------- |
+| hold the mouse wheel on a part, drag | turn the part, flat on the bench        |
+| right-drag                           | look around                             |
+| scroll                               | zoom                                    |
+| `V`                                  | switch between 3D and the flat drawing  |
+| `R`                                  | rotate the selected part by 90°         |
+| `F`                                  | fit everything into view                |
+| `Del`                                | remove the selection                    |
+| `Ctrl+Enter`                         | compile and run the sketch              |
+
+No wheel button? `Alt` + drag does the same, and so does the turn button in the bar above a
+selected part. A turned part keeps the nearest quarter turn when you let go. Turning works
+the same way in the flat drawing.
+
+## Saving
+
+The bench, the wiring and the sketches of all boards are saved in your browser after every change and come
+back the next time you open the page. They are stored as a cookie where the browser allows
+it, and in local storage as well. Chrome keeps no cookies for a page opened from a folder,
+and a cookie is too small for a long sketch anyway, so local storage does most of the work.
+Firmware files are kept in IndexedDB; the saved bench names them.
+
+## Sharing
+
+Share gives you the bench with its wiring and sketches in three forms: a link, text to copy,
+and a file. Import takes any of the three, and opening a share link puts its bench on the
+bench straight away; Undo brings back the one you had. Nothing is uploaded. The link holds
+the whole bench, compressed, after the `#`, the part of an address a browser does not send
+to the server. That makes links long, and a link to a page opened from a folder only works
+on the same computer: there the file or the text is the way to pass a bench on.
+Firmware files are not part of any of the three: pass the `.wasm` file on next to the bench.
+
+## How it works, briefly
+
+The sketch is not compiled for a real chip. `js/compiler.js` translates a subset of Arduino
+C++ into JavaScript, and `js/runtime.js` supplies the Arduino functions (`pinMode`,
+`analogRead`, `millis` and so on) on top of a simulated clock, so `delay(1000)` really is one
+simulated second at any speed setting.
+
+The radios come in layers. `js/radio.js` is the air and knows nothing of what is sent in
+it: where every antenna is, path loss, which transmissions are in the air on which frequency
+and how wide, carrier sense, and how strong one of them arrives next to the others.
+`js/wifi.js` is the 802.11 side on top of that: data rates, contention, acknowledgements,
+and the frames an access point and a station exchange. `js/nrf24.js` is the nRF24L01+ in
+the same air. `js/ip.js` is the IP stack on top of the WiFi links. `js/devices.js` builds the things that
+have a radio (a board, the router, the computer behind the Network tab), and `js/netlib.js`
+is what a sketch sees: `WiFi`, `WiFiUDP`, `WiFiClient`, `WebServer`, `HTTPClient` and the
+ESP-NOW functions. Every radio event has its time on the same clock the sketches run on.
+
+The circuit side is a small DC solver in `js/circuit.js`. After every change it works out the
+voltage on each net and the current through each part. That is where LED brightness, ADC
+readings and the short-circuit warnings come from. A capacitor is a voltage source in such a
+solution, holding whatever it is charged to; between two solutions its charge moves on along
+the exponential curve the circuit around it gives.
+
+The rest:
+
+```
+index.html
+css/app.css
+js/parts.js        the parts: pins, electrical behaviour, state
+js/board.js        the boards: their pinouts and what each GPIO can do
+js/sim.js          ties sketches, runtimes, circuit and air together; one Chip per board
+js/radio.js        the air: positions, path loss, transmissions, carrier sense, interference
+js/wifi.js         the WiFi radios and the 802.11 frames
+js/nrf24.js        the nRF24L01+ transceiver and its packets
+js/ip.js           ARP, DHCP, DNS, UDP and TCP
+js/devices.js      what has a radio: board, router, the computer of the Network tab
+js/netlib.js       the WiFi libraries a sketch uses, ESP-NOW, structs as bytes
+js/firmware.js     runs a firmware file (.wasm) on a board in place of a sketch; keeps the files
+js/trace.js        records what the pins and the serial port did
+js/scope.js        the Scope and Plotter tabs
+js/net.js          the Network tab: browser, packet list, air
+js/workbench.js    the bench: selecting, dragging, wiring
+js/art.js          the flat drawings
+js/bench3d.js      the 3D scene
+js/models3d.js     the 3D models of the parts
+js/examples.js     the 42 examples: their circuits and sketches
+js/storage.js      saving to cookie and local storage, share links
+js/vendor/         three.js
+fonts/             the typefaces, so nothing is fetched from the network
+sdk/               headers, sources and build files for firmware; not used by the page itself
+```
+
+All of it is plain script files that hang their exports on one `PG` object. There is no build
+step and no bundler, which is what makes opening the page straight from a folder possible.
+Only building firmware with the SDK needs a tool, Emscripten; the page loads the result as a
+file and needs nothing for it.
+
+A firmware file is one WebAssembly module without JavaScript of its own. Every function of
+the simulated core is an import whose name says what it is and what it takes, for example
+`f.pinMode|v(ii)` or `m.WiFiClient.connect|i(hsi)`, and `js/firmware.js` binds each one to
+the function a sketch would call. Calls that wait are the hard part: a sketch is a generator
+that can pause anywhere, WebAssembly cannot. The firmware is therefore linked with Asyncify,
+which lets a call into the page unwind the firmware's call stack into its memory and rewind
+it when the wait is over, or when it is the next board's turn.
+
+## What it does not do
+
+This is a simulator, not an emulator.
+
+- It does not run firmware that was built for the chip: no `.bin`, no machine code. Firmware
+  runs when it is built for the page with the SDK (see *Firmware in place of a sketch*), and
+  then against the simulated libraries, not against registers.
+- In a sketch only the built-in subset of the language is understood:
+  plain structs work (with `sizeof`, `memcpy` and `->`), but there are no classes of your
+  own, no pointer arithmetic and no templates. The compiler says so in plain words when it
+  meets one of these. Firmware is compiled by a real compiler and has all of C++17 except
+  exceptions.
+- Only the bundled libraries exist: Wire, SPI, RF24, WiFi, WiFiUdp, WiFiClient, WiFiServer,
+  WebServer, HTTPClient, esp_now, Preferences, Ticker,
+  ESP32Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_GFX and Adafruit_SSD1306. Deep sleep
+  works with the timer and with one wake-up pin (`ext0`).
+- The WiFi stops at the edge of the bench. Nothing leaves the page: there is no internet
+  behind the router, so no NTP, no MQTT broker and no HTTPS, and no Bluetooth, Zigbee or
+  Thread. The radio is modelled per frame, not per symbol: whether a frame arrives follows
+  from signal, noise and interference through a loss curve, not from a demodulator. The
+  bench is open air with no walls, WPA2 checks the password with a real four-message
+  handshake but does not encrypt the bytes, and frames are neither aggregated nor split.
+  The TCP has windows, slow start and retransmission timers, but no fast retransmit and no
+  selective acknowledgements. Power save, WPA3, WPS, mesh and encrypted ESP-NOW are left out.
+- The nRF24L01+ radio is simulated as whole packets, not as SPI bytes. There are no
+  acknowledgement payloads, addresses are always five bytes, and its settings live in the
+  sketch rather than in the module. Every kind of signal has the same smooth spectrum,
+  scaled to its bandwidth, so how much two neighbouring channels disturb each other is an
+  estimate and not the figure of a data sheet; a narrow nRF24L01+ signal inside a WiFi
+  channel counts as noise with its whole power. A serial wire carries whole characters, not
+  bits, so the Scope shows nothing moving on it. Boards take turns in steps of 100
+  microseconds, so a pulse shorter than that can be missed by the board that listens. No
+  board can be an I2C device for another.
+- The boards differ in their pins, their pin names, their LED and their WiFi bands. The
+  chips are not emulated beyond that: a sketch runs the same way on one core or two, and
+  waking from deep sleep by a pin only works on the two chips that have `ext0` (ESP32, S3).
+- The ESP32-S3-DevKitC-1 is modelled as board revision v1.0, with the RGB LED on GPIO48 as
+  the Arduino core expects. Revision v1.1 has it on GPIO38. Scripts in a page that the sketch serves are not
+  run, and its images are left out.
+- There are no hardware timers (`hw_timer_t`); use Ticker. The debugger does not stop inside
+  an interrupt handler or a Ticker function.
+- The circuit solver works out one moment at a time. Capacitors charge and discharge between
+  those moments, but there are no inductors, a capacitor sees a PWM pin as its average voltage
+  (no ripple), and the supply has no dips for a capacitor to smooth. The
+  signals on a data wire are not modelled bit by bit: a DHT22, a NeoPixel ring or an
+  nRF24L01+ is simulated at the level of its library. A motor or relay coil that is switched
+  off produces no voltage spike; the Problems tab reminds you of the diode a real one needs.
+
+If a sketch works here, it is a good sign. It is not a guarantee for the real board.
+
+## Credits
+
+- [three.js](https://threejs.org/) 0.170 for the 3D view (MIT licence)
+- IBM Plex Sans, IBM Plex Mono and Barlow Condensed (SIL Open Font License, texts in `fonts/`)

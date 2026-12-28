@@ -1,0 +1,35 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "blinkbench",
+      "displayName": "Blinkbench firmware",
+      "description": "Builds build/blink.wasm and build/wifi-server.wasm with Emscripten. EMSDK has to name the Emscripten SDK.",
+      "binaryDir": "${sourceDir}/build",
+      "toolchainFile": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BLINKBENCH_BOARD": "esp32"
+      }
+    },
+    {
+      "name": "blinkbench-cpu-time",
+      "displayName": "Blinkbench firmware, processor time counted",
+      "description": "The same, with the processor time of the firmware's own code counted as simulated time.",
+      "inherits": "blinkbench",
+      "binaryDir": "${sourceDir}/build-cpu-time",
+      "cacheVariables": {
+        "BLINKBENCH_CPU_TIME": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "blinkbench", "configurePreset": "blinkbench" },
+    { "name": "blinkbench-cpu-time", "configurePreset": "blinkbench-cpu-time" }
+  ],
+  "workflowPresets": [
+    { "name": "blinkbench", "steps": [ { "type": "configure", "name": "blinkbench" }, { "type": "build", "name": "blinkbench" } ] },
+    { "name": "blinkbench-cpu-time", "steps": [ { "type": "configure", "name": "blinkbench-cpu-time" }, { "type": "build", "name": "blinkbench-cpu-time" } ] }
+  ]
+}

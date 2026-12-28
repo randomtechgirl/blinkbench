@@ -1,0 +1,439 @@
+// devices.js
+// The things that take part in the simulated network, built from the WiFi radio of
+// wifi.js and the IP stack of ip.js:
+//
+//   ChipNet   the WiFi side of one board: one radio, a station interface and an access
+//             point interface on it, ESP-NOW, and the IP stack with its DHCP client
+//   Router    a WiFi router from the parts shelf: an access point on 2.4 GHz and one on
+//             5 GHz, bridged with its cable ports, a DHCP server and a name server
+//   Laptop    the computer whose browser the Network tab is: on a cable to every router,
+//             and joining the network of a board when a page is asked for there
+//
+// No DOM in here. sim.js creates and removes these; runtime.js talks to ChipNet.
+
+(function (PG) {
+'use strict';
+
+const { M_PER_UNIT } = PG.radio;
+const { Radio, ApIf, StaIf, CHANNELS, REASON, BROADCAST, macAdd, isGroup, bandOf } = PG.wifi;
+const { Stack, DhcpServer, DhcpClient, toBytes, toText, sameNet, ANY } = PG.ip;
+
+const AP_IP = '192.168.4.1';
+const MASK = '255.255.255.0';
+const NOW_MAX = 250;          // bytes in one ESP-NOW message
+const NOW_PEERS = 20;
+
+/* ------------------------------------------------------------------ */
+/* The WiFi chip of a board                                           */
+/* ------------------------------------------------------------------ */
+
+class ChipNet {
+  // o: { id, label, mac, pos(), bands, hostname, notify(name, info) }
+  constructor(air, o) {
+    this.air = air;
+    this.o = o;
+    this.label = o.label;
+    this.notify = o.notify || (() => {});
+    // the antenna printed on the module loses a few dB against a proper one
+    this.radio = new Radio(air, { id: o.id, label: o.label, pos: o.pos, bands: o.bands, gain: -5 });
+    this.sta = new StaIf(this.radio, o.mac, o.label);
+    this.ap = new ApIf(this.radio, macAdd(o.mac, 1), o.label + ' (access point)');
+    this.sta.enabled = false;
+    this.ap.enabled = false;
+    this.stack = new Stack(air, o.hostname);
+    this.staNet = this.stack.addIf(this.sta, 'sta');
+    this.apNet = this.stack.addIf(this.ap, 'ap');
+    this.mode = 0;              // WIFI_OFF, WIFI_STA, WIFI_AP, WIFI_AP_STA
+    this.bandMode = this.radio.bands.includes(5) ? 3 : 1;
+    this.fixed = null;          // { ip, mask, gw, dns } from WiFi.config()
+    this.apAddr = { ip: AP_IP, mask: MASK, gw: AP_IP };
+    this.apServer = null;
+    this.apCh = 1;
+    this.autoReconnect = true;
+    this.status = 'idle';       // idle | joining | up | failed | lost | none
+    this.reason = 0;
+    this.keyFails = 0;
+    this.since = 0;             // when the address arrived
+    this.now = { on: false, peers: new Map(), onRecv: null, onSent: null, last: null, sent: 0, failed: 0, got: 0 };
+    this.dhcp = new DhcpClient(this.stack, this.staNet, (cfg) => this.gotIp(cfg), () => this.lostIp());
+
+    this.sta.onEvent = (name, info) => this.notify('sta-' + name, info);
+    this.sta.onLink = (up, reason) => (up ? this.linkUp() : this.linkDown(reason));
+    // a wrong password is not tried for ever
+    this.sta.again = (reason) => this.autoReconnect && reason !== REASON.ASSOC_LEAVE && reason !== REASON.AUTH_FAIL;
+    this.ap.onStation = (mac, joined, s) => this.notify(joined ? 'ap-sta-connected' : 'ap-sta-disconnected', { mac, aid: s.aid });
+    this.sta.onAction = this.ap.onAction = (f, rssi) => this.nowInput(f, rssi);
+  }
+
+  destroy() {
+    this.dhcp.stop();
+    this.sta.cancel();
+    this.ap.stop();
+    this.air.remove(this.radio);
+  }
+
+  /* ---- the radio ---- */
+
+  // The channels the radio may use, in the order a scan goes through them.
+  channels() {
+    return this.radio.bands.filter((b) => this.bandMode === 3 || (b === 2 ? 1 : 2) === this.bandMode).flatMap((b) => CHANNELS[b]);
+  }
+
+  setMode(m) {
+    m &= 3;
+    if (m === this.mode) return;
+    const had = this.mode;
+    this.mode = m;
+    if (m !== 0) this.radio.setOn(true);
+    if ((had & 1) && !(m & 1)) this.disconnect();
+    if ((had & 2) && !(m & 2)) this.softAPstop();
+    this.sta.enabled = !!(m & 1);
+    this.ap.enabled = !!(m & 2);
+    if (!(had & 1) && (m & 1)) this.notify('sta-start', {});
+    if (m === 0) {
+      this.now.on = false;
+      // the goodbye frames still go out, then the radio is off
+      this.air.after(30000, () => { if (this.mode === 0) this.radio.setOn(false); });
+    }
+  }
+
+  setChannel(ch) {
+    if (!this.radio.on || this.sta.state !== 'idle' || !this.channels().includes(ch)) return false;
+    this.radio.tune(ch);
+    this.apCh = ch;
+    return true;
+  }
+
+  /* ---- station ---- */
+
+  begin(ssid, pass, channel, bssid) {
+    this.setMode(this.mode | 1);
+    this.dhcp.stop();
+    if (this.staNet.up) this.stack.clearAddr(this.staNet);
+    this.status = 'joining';
+    this.reason = 0;
+    this.keyFails = 0;
+    this.sta.connect({ ssid, pass, channel: channel || 0, bssid: bssid || null, channels: this.channels() });
+  }
+
+  disconnect() {
+    this.dhcp.stop();
+    const had = this.staNet.up;
+    this.sta.leave(REASON.ASSOC_LEAVE, true);
+    if (had) { this.stack.clearAddr(this.staNet); this.notify('sta-lost-ip', {}); }
+    this.status = 'idle';
+  }
+
+  linkUp() {
+    this.keyFails = 0;
+    if (this.fixed) this.gotIp(this.fixed);
+    else this.dhcp.start();
+  }
+
+  linkDown(reason) {
+    this.dhcp.stop();
+    const had = this.staNet.up;
+    if (had) { this.stack.clearAddr(this.staNet); this.notify('sta-lost-ip', {}); }
+    this.reason = reason;
+    if (reason === REASON.HANDSHAKE_4WAY_TIMEOUT && ++this.keyFails >= 2) {
+      // the same refusal twice: the chip reports a wrong password and stops trying
+      this.reason = REASON.AUTH_FAIL;
+      this.sta.want = null;
+      this.notify('sta-disconnected', { reason: REASON.AUTH_FAIL, ssid: this.sta.ssid, bssid: '', rssi: 0 });
+    }
+    this.status = this.reason === REASON.NO_AP_FOUND ? 'none' : this.reason === REASON.AUTH_FAIL ? 'failed'
+      : this.reason === REASON.BEACON_TIMEOUT || this.reason === REASON.HANDSHAKE_TIMEOUT ? 'lost' : 'down';
+  }
+
+  gotIp(cfg) {
+    this.stack.setAddr(this.staNet, cfg);
+    this.status = 'up';
+    this.since = this.air.t;
+    this.notify('sta-got-ip', { ...cfg });
+  }
+
+  lostIp() {
+    this.stack.clearAddr(this.staNet);
+    this.status = 'joining';
+    this.notify('sta-lost-ip', {});
+  }
+
+  get connected() { return this.status === 'up' && this.sta.state === 'run'; }
+
+  scan(done) { return this.sta.scan(this.channels(), done); }
+
+  /* ---- access point ---- */
+
+  // o: { ssid, pass, channel, hidden, max }
+  softAP(o) {
+    this.setMode(this.mode | 2);
+    // one radio: while the station is joined somewhere, the access point is on that channel
+    if (this.sta.state === 'idle') { const ch = this.channels().includes(o.channel) ? o.channel : this.channels()[0]; this.radio.tune(ch); this.apCh = ch; }
+    const fresh = !this.ap.up;
+    if (!fresh && (this.ap.ssid !== o.ssid || this.ap.pass !== (o.pass || ''))) this.ap.stop();
+    this.ap.start(o);
+    if (!this.apNet.up) {
+      this.stack.setAddr(this.apNet, this.apAddr);
+      this.apServer = new DhcpServer(this.stack, this.apNet, { first: PG.ip.ipStr(PG.ip.ipNum(this.apAddr.ip) + 1), count: 12, lease: 7200, shout: true });
+      this.apServer.onLease = (mac, ip) => this.notify('ap-sta-ip', { mac, ip });
+    }
+    if (fresh) this.notify('ap-start', {});
+    return true;
+  }
+
+  softAPstop() {
+    if (!this.ap.up) return;
+    this.ap.stop();
+    if (this.apServer) { this.apServer.stop(); this.apServer = null; }
+    this.stack.clearAddr(this.apNet);
+    this.notify('ap-stop', {});
+  }
+
+  /* ---- ESP-NOW ---- */
+
+  // Sends to one peer, or with mac null to all of them. Returns an esp_err_t name.
+  nowSend(mac, bytes) {
+    const now = this.now;
+    if (!now.on) return 'NOT_INIT';
+    if (!bytes.length || bytes.length > NOW_MAX) return 'ARG';
+    const list = mac ? [mac] : [...now.peers.keys()];
+    if (!list.length) return 'NOT_FOUND';
+    for (const to of list) {
+      const peer = now.peers.get(to);
+      if (!peer) return 'NOT_FOUND';
+      const via = peer.ifidx === 1 ? this.ap : this.sta;
+      if (!via.enabled) return 'IF';
+      if (peer.channel && peer.channel !== this.radio.ch) return 'CHAN';
+    }
+    for (const to of list) {
+      const peer = now.peers.get(to);
+      const via = peer.ifidx === 1 ? this.ap : this.sta;
+      const ok = via.tx({ kind: 'action', ra: to, bssid: BROADCAST, data: bytes, len: 43 + bytes.length }, (sent) => {
+        if (sent) now.sent++; else now.failed++;
+        if (now.onSent) now.onSent(to, sent);
+      });
+      if (!ok) return 'NO_MEM';
+    }
+    return 'OK';
+  }
+
+  nowInput(f, rssi) {
+    const now = this.now;
+    if (!now.on || now.last === f) return;      // a broadcast reaches both interfaces: once is enough
+    now.last = f;
+    now.got++;
+    if (now.onRecv) now.onRecv(f.ta, f.data, Math.round(rssi), f.ra);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* A router                                                           */
+/* ------------------------------------------------------------------ */
+
+class Router {
+  // o: { id, label, mac, pos(), subnet }: subnet is the third number of its addresses
+  constructor(air, o) {
+    this.air = air;
+    this.o = o;
+    this.label = o.label;
+    this.ip = `192.168.${o.subnet}.1`;
+    this.radios = {};
+    this.aps = {};
+    for (const [band, n] of [[2, 1], [5, 2]]) {
+      const radio = new Radio(air, { id: o.id + '/' + band, label: o.label, pos: o.pos, bands: [band], gain: 2, maxDbm: 20 });
+      radio.tune(band === 5 ? 36 : 6);
+      const ap = new ApIf(radio, macAdd(o.mac, n), `${o.label} (${band === 5 ? '5' : '2.4'} GHz)`);
+      ap.max = 32;
+      ap.bridge = (dst, src, proto, pkt, from) => this.bridge(dst, src, proto, pkt, from);
+      this.radios[band] = radio;
+      this.aps[band] = ap;
+    }
+    this.cables = [];           // links of the devices on its cable ports
+    this.stack = new Stack(air, 'router');
+    this.stack.arpQueue = 16;
+    this.self = { mac: o.mac, l2send: (dst, proto, pkt, done) => { this.bridge(dst, o.mac, proto, pkt, this.self); if (done) done(true); return true; } };
+    this.lan = this.stack.addIf(this.self, 'lan');
+    this.stack.setAddr(this.lan, { ip: this.ip, mask: MASK });
+    this.server = new DhcpServer(this.stack, this.lan, { first: `192.168.${o.subnet}.100`, count: 100, lease: 86400, dns: this.ip, names: true });
+    this.cfg = null;
+  }
+
+  // cfg: { power, ssid, pass, band ('both' | '2' | '5'), ch2, ch5 }
+  apply(cfg) {
+    const key = JSON.stringify(cfg);
+    if (key === this.key) return;
+    this.key = key;
+    this.cfg = cfg;
+    for (const band of [2, 5]) {
+      const on = cfg.power && (cfg.band === 'both' || Number(cfg.band) === band) && cfg.ssid !== '';
+      const ap = this.aps[band], radio = this.radios[band];
+      const ch = band === 5 ? cfg.ch5 : cfg.ch2;
+      // switched off at the wall: it falls silent, and the stations notice by the missing beacons
+      if (ap.up && !cfg.power) { ap.stop(true); radio.setOn(false); continue; }
+      // another name, password or channel: the stations are sent away and have to find the network again
+      if (ap.up && (!on || ap.ssid !== cfg.ssid || ap.pass !== cfg.pass || radio.ch !== ch)) ap.stop();
+      if (on) {
+        // a change of channel waits until the goodbye is out
+        const go = () => { radio.setOn(true); radio.tune(ch); ap.start({ ssid: cfg.ssid, pass: cfg.pass, max: 32 }); };
+        if (radio.on && radio.ch !== ch && (radio.cur || radio.queue.length)) this.air.after(20000, () => { if (this.cfg === cfg) go(); }); else go();
+      } else this.air.after(20000, () => { if (!ap.up) radio.setOn(false); });
+    }
+  }
+
+  bands() { return [2, 5].filter((b) => this.aps[b].up); }
+  stations() { return [2, 5].flatMap((b) => [...this.aps[b].stations].filter(([, s]) => s.state === 'ok').map(([mac, s]) => ({ mac, band: b, rssi: s.rssi, since: s.since }))); }
+
+  // A frame that has to go on: to a station, to a cable port, to the router itself, or to all.
+  bridge(dst, src, proto, pkt, from) {
+    if (isGroup(dst)) {
+      for (const b of [2, 5]) if (this.aps[b] !== from) this.aps[b].data(dst, src, proto, pkt);
+      for (const c of this.cables) if (c !== from) c.deliver(src, dst, proto, pkt);
+      if (from !== this.self) this.self.input(src, dst, proto, pkt);
+      return;
+    }
+    if (dst === this.o.mac) { if (from !== this.self) this.self.input(src, dst, proto, pkt); return; }
+    for (const b of [2, 5]) if (this.aps[b].stations.has(dst)) { this.aps[b].data(dst, src, proto, pkt); return; }
+    const c = this.cables.find((x) => x.mac === dst);
+    if (c && c !== from) c.deliver(src, dst, proto, pkt);
+  }
+
+  // A cable port: returns the link for the stack of the device on the other end.
+  cable(mac) {
+    const air = this.air;
+    const link = {
+      mac, input: null,
+      l2send: (dst, proto, pkt, done) => { air.after(30, () => this.bridge(dst, mac, proto, pkt, link)); if (done) done(true); return true; },
+      deliver: (src, dst, proto, pkt) => { air.after(30, () => { if (link.input) link.input(src, dst, proto, pkt); }); },
+    };
+    this.cables.push(link);
+    return link;
+  }
+
+  destroy() {
+    for (const b of [2, 5]) { this.aps[b].stop(); this.air.remove(this.radios[b]); }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* The computer of the Network tab                                    */
+/* ------------------------------------------------------------------ */
+
+class Laptop {
+  constructor(air) {
+    this.air = air;
+    this.mac = '3C:22:FB:10:20:30';
+    this.stack = new Stack(air, 'computer');
+    this.stack.arpQueue = 16;
+    this.wired = new Map();     // Router -> iface
+    this.wifi = new Map();      // ChipNet -> { radio, sta, iface, dhcp }
+    this.n = 0;
+  }
+
+  plug(router) {
+    if (this.wired.has(router)) return this.wired.get(router);
+    const iface = this.stack.addIf(router.cable(macAdd(this.mac, 16 + this.wired.size)), 'cable to ' + router.label);
+    this.stack.setAddr(iface, { ip: `192.168.${router.o.subnet}.2`, mask: MASK, dns: router.ip });
+    this.wired.set(router, iface);
+    return iface;
+  }
+
+  // Joins the network a board has opened, the way a phone next to it would. Returns the
+  // record { sta, iface, state() }.
+  join(net) {
+    let w = this.wifi.get(net);
+    if (w) {
+      // the board may have changed the name or the password since
+      if (w.sta.state === 'idle' && (!w.sta.want || w.sta.want.ssid !== net.ap.ssid || w.sta.want.pass !== net.ap.pass)) this.dial(w, net);
+      return w;
+    }
+    const n = ++this.n;
+    // one and a half metres to the side, whatever the scale of the bench
+    const away = () => { const p = net.radio.pos(); return { x: p.x + 1.5 / (M_PER_UNIT * this.air.scale), y: p.y }; };
+    const radio = new Radio(this.air, { id: 'computer/' + n, label: 'This computer', pos: away, bands: [2, 5] });
+    radio.setOn(true);
+    const sta = new StaIf(radio, macAdd(this.mac, n), 'This computer');
+    const iface = this.stack.addIf(sta, 'WiFi of ' + net.label);
+    w = { net, radio, sta, iface, dhcp: null };
+    w.dhcp = new DhcpClient(this.stack, iface, (cfg) => this.stack.setAddr(iface, cfg), () => this.stack.clearAddr(iface));
+    sta.onLink = (up) => { if (up) w.dhcp.start(); else { w.dhcp.stop(); if (iface.up) this.stack.clearAddr(iface); } };
+    this.wifi.set(net, w);
+    this.dial(w, net);
+    return w;
+  }
+
+  dial(w, net) {
+    w.sta.connect({ ssid: net.ap.ssid, pass: net.ap.pass, channels: CHANNELS[bandOf(net.radio.ch)], channel: net.radio.ch });
+  }
+
+  leave(net) {
+    const w = this.wifi.get(net);
+    if (!w) return;
+    w.dhcp.stop();
+    w.sta.leave();
+    this.stack.clearAddr(w.iface);
+    this.stack.ifs.splice(this.stack.ifs.indexOf(w.iface), 1);
+    // let the goodbye frame out before the radio goes
+    this.air.after(50000, () => this.air.remove(w.radio));
+    this.wifi.delete(net);
+  }
+
+  unplug(router) {
+    const iface = this.wired.get(router);
+    if (!iface) return;
+    this.stack.clearAddr(iface);
+    this.stack.ifs.splice(this.stack.ifs.indexOf(iface), 1);
+    this.wired.delete(router);
+  }
+
+  // One HTTP request over a real connection. o: { method, host, port, path, body, via }
+  // done(error, { status, headers, type, text }). Returns a function that gives up.
+  fetch(o, done) {
+    const air = this.air;
+    let over = false, timer = null, conn = null;
+    const end = (err, res) => {
+      if (over) return;
+      over = true;
+      air.cancel(timer);
+      if (conn && conn.state !== 'closed') { if (err) conn.abort(); else conn.close(); }
+      done(err, res);
+    };
+    conn = this.stack.connect(o.host, o.port, o.via);
+    if (!conn) { end('noroute'); return () => {}; }
+    const head = `${o.method} ${o.path} HTTP/1.1\r\nHost: ${o.host}${o.port === 80 ? '' : ':' + o.port}\r\nUser-Agent: Blinkbench\r\nAccept: */*\r\nConnection: close\r\n`
+      + (o.method === 'POST' ? `Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${toBytes(o.body).length}\r\n` : '') + '\r\n';
+    timer = air.after(8e6, () => end(conn.state === 'syn-sent' ? 'connect-timeout' : 'timeout'));
+    conn.onOpen = () => {
+      const bytes = toBytes(head + (o.method === 'POST' ? o.body : ''));
+      let sent = conn.write(bytes);
+      conn.onSpace = () => { if (sent < bytes.length) sent += conn.write(bytes.subarray(sent)); };
+    };
+    const got = [];
+    const parse = (final) => {
+      got.push(conn.read(conn.inq.length));
+      const all = new Uint8Array(got.reduce((n, c) => n + c.length, 0));
+      let at = 0;
+      for (const c of got) { all.set(c, at); at += c.length; }
+      got.length = 0; got.push(all);
+      const text = toText(all);
+      const cut = text.indexOf('\r\n\r\n');
+      if (cut < 0) { if (final) end(all.length ? 'garbled' : 'empty'); return; }
+      const lines = text.slice(0, cut).split('\r\n');
+      const m = /^HTTP\/1\.[01] (\d{3})/.exec(lines[0]);
+      if (!m) { end('garbled'); return; }
+      const headers = lines.slice(1).map((l) => { const i = l.indexOf(':'); return [l.slice(0, i).trim(), l.slice(i + 1).trim()]; });
+      const find = (name) => { const h = headers.find((x) => x[0].toLowerCase() === name); return h ? h[1] : null; };
+      const want = find('content-length');
+      const headBytes = toBytes(text.slice(0, cut + 4)).length;
+      const have = all.length - headBytes;
+      if (!final && (want === null || have < Number(want))) return;
+      end(null, { status: Number(m[1]), headers, type: find('content-type') || 'text/plain', text: toText(all.subarray(headBytes, want === null ? all.length : headBytes + Number(want))) });
+    };
+    conn.onData = () => parse(false);
+    conn.onEnd = () => parse(true);
+    conn.onClose = (err) => { if (!over) { if (err === 'refused') end('refused'); else if (err) end(conn.opened ? 'reset' : err); else parse(true); } };
+    return () => end('gone');
+  }
+}
+
+PG.devices = { ChipNet, Router, Laptop, AP_IP, MASK, NOW_MAX, NOW_PEERS, sameNet, ANY };
+})(globalThis.PG = globalThis.PG || {});
