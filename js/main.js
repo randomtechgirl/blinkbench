@@ -245,6 +245,7 @@ function start(hot, stored, kept) {
       scheduleSave();
     },
     onGutter: (line) => toggleBreak(line),
+    getBoard: () => { const chip = cur(); return chip ? chip.board : undefined; },
   });
 
   /* ---------------------------------------------------------------- */

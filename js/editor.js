@@ -2,6 +2,7 @@
 // A small code editor: a transparent <textarea> on top of a highlighted <pre>.
 // The textarea does the editing, so selection, undo and mobile keyboards behave
 // natively; the <pre> underneath only paints colours.
+// While you type, a list next to the caret offers what fits there (complete.js).
 
 (function (PG) {
 'use strict';
@@ -17,6 +18,10 @@ const BUILTIN_CONST = new Set([...Object.keys(CONSTS), ...PIN_CONSTS, ...Object.
 const BUILTIN_OBJ = new Set(Object.keys(OBJECTS));
 
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// The letter in front of an entry of the completion list.
+const KIND_LETTER = { function: 'f', method: 'f', variable: 'v', field: 'v', constant: 'c', pin: 'p', object: 'o', class: 't', type: 't', keyword: 'k', header: 'h', directive: '#' };
+const PAGE = 8;       // entries the list shows at once
 
 // 1 comment · 2 string, a raw string R"x( ... )x" over several lines included (3 is its marker) ·
 // 4 preprocessor line · 5 number · 6 word
@@ -48,17 +53,19 @@ function highlight(code) {
 }
 
 class Editor {
-  constructor(root, { onChange, onGutter } = {}) {
+  // getBoard returns the board the sketch is for, so the list offers the pin names it has.
+  constructor(root, { onChange, onGutter, getBoard } = {}) {
     this.root = root;
     this.onChange = onChange;
     this.onGutter = onGutter;
+    this.getBoard = getBoard;
     root.classList.add('editor');
     root.innerHTML = `
       <div class="ed-gutter" aria-hidden="true" title="Click a line number to stop the sketch there (F9)"></div>
       <div class="ed-main">
         <div class="ed-band" hidden></div>
         <pre class="ed-hl" aria-hidden="true"><code></code></pre>
-        <textarea id="code-input" class="ed-input" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="Sketch code"></textarea>
+        <textarea id="code-input" class="ed-input" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="Sketch code" aria-autocomplete="list" aria-controls="ed-complete-list"></textarea>
       </div>`;
     this.gutter = root.querySelector('.ed-gutter');
     this.pre = root.querySelector('.ed-hl');
@@ -72,9 +79,13 @@ class Editor {
     this.breaks = new Set();
     this.lineCount = 0;
 
-    this.ta.addEventListener('input', () => { this.paint(); if (this.onChange) this.onChange(this.value); });
-    this.ta.addEventListener('scroll', () => this.syncScroll());
+    this.ta.addEventListener('input', (e) => { this.paint(); this.afterInput(e); if (this.onChange) this.onChange(this.value); });
+    this.ta.addEventListener('scroll', () => { this.syncScroll(); this.placeComplete(); });
     this.ta.addEventListener('keydown', (e) => this.onKey(e));
+    this.ta.addEventListener('mousedown', () => this.closeComplete());
+    this.ta.addEventListener('blur', () => this.closeComplete());
+    window.addEventListener('resize', () => this.closeComplete());
+    this.initComplete();
     this.gutter.addEventListener('click', (e) => {
       const ln = e.target.closest('.ln');
       if (ln && this.onGutter) this.onGutter(Number(ln.dataset.line));
@@ -88,6 +99,7 @@ class Editor {
 
   get value() { return this.ta.value; }
   set value(v) {
+    this.closeComplete();
     this.ta.value = v;
     this.ta.scrollTop = 0;
     this.paint();
@@ -178,7 +190,9 @@ class Editor {
     // execCommand keeps the browser's own undo history intact
     this.ta.focus();
     let ok = false;
+    this.inserting = true;      // not typed by hand: the completion list stays out of it
     try { ok = document.execCommand('insertText', false, text); } catch (_) { ok = false; }
+    this.inserting = false;
     if (!ok) {
       const { selectionStart: a, selectionEnd: b } = this.ta;
       this.ta.setRangeText(text, a, b, 'end');
@@ -189,6 +203,13 @@ class Editor {
   onKey(e) {
     const ta = this.ta;
     const { selectionStart: a, selectionEnd: b, value } = ta;
+
+    if (this.ac && this.completeKey(e)) return;
+    if (e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'Space' || e.key === ' ')) {
+      e.preventDefault();
+      this.complete(true);
+      return;
+    }
 
     if (e.key === 'F9') {
       e.preventDefault();
@@ -250,6 +271,180 @@ class Editor {
       this.insert(changed);
       ta.setSelectionRange(lineStart, lineStart + changed.length);
     }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Completion                                                       */
+  /* ---------------------------------------------------------------- */
+
+  // The list lives in <body>, so the edge of the editor does not cut it off.
+  initComplete() {
+    const box = document.createElement('div');
+    box.className = 'ed-complete';
+    box.hidden = true;
+    box.innerHTML = '<ul id="ed-complete-list" role="listbox" aria-label="Suggestions"></ul><div class="ac-doc" hidden></div>';
+    document.body.appendChild(box);
+    this.acBox = box;
+    this.acList = box.firstChild;
+    this.acDoc = box.lastChild;
+    this.ac = null;            // { from, to, typed, items, member, index, manual } while the list is open
+    // a click must not take the caret out of the sketch
+    box.addEventListener('mousedown', (e) => e.preventDefault());
+    box.addEventListener('click', (e) => {
+      const li = e.target.closest('li');
+      if (li && this.ac) this.acceptComplete(Number(li.dataset.i));
+    });
+  }
+
+  // After every change of the text: typing opens the list or narrows it, deleting narrows it,
+  // and anything else (paste, undo, an example being loaded) closes it.
+  afterInput(e) {
+    const type = (e && e.inputType) || '';
+    const typed = !this.inserting && (type === 'insertText' || type === 'insertCompositionText');
+    if (typed) this.complete(this.ac ? this.ac.manual : false);
+    else if (this.ac && type.startsWith('delete')) this.complete(this.ac.manual, true);
+    else this.closeComplete();
+  }
+
+  // Asks what fits at the caret and shows it. manual: asked for with Ctrl+Space.
+  // deleting: the list is open and a character was just removed.
+  complete(manual, deleting) {
+    const { selectionStart: a, selectionEnd: b, value } = this.ta;
+    const open = !!this.ac;
+    const r = a === b ? PG.complete.suggest(value, a, { board: this.getBoard && this.getBoard(), manual, open }) : null;
+    // deleting back past the word the list was for closes it, and so does deleting all of
+    // a word the list was asked for
+    if (!r || (deleting && (r.from !== this.ac.from || (manual && !r.typed && !r.member)))) { this.closeComplete(); return; }
+    this.ac = { ...r, index: 0, manual };
+    const mark = (label) => {
+      const at = r.typed ? label.toLowerCase().indexOf(r.typed.toLowerCase()) : -1;
+      if (at < 0) return esc(label);
+      return `${esc(label.slice(0, at))}<b>${esc(label.slice(at, at + r.typed.length))}</b>${esc(label.slice(at + r.typed.length))}`;
+    };
+    this.acList.innerHTML = r.items.map((it, i) =>
+      `<li id="ed-ac-${i}" role="option" data-i="${i}" aria-selected="false"><i class="k-${it.kind}">${KIND_LETTER[it.kind] || ''}</i><span>${mark(it.label)}</span><small>${esc(it.detail || '')}</small></li>`).join('');
+    this.acBox.hidden = false;
+    this.acList.scrollTop = 0;
+    this.selectComplete(0);
+    this.placeComplete();
+  }
+
+  closeComplete() {
+    if (!this.ac) return;
+    this.ac = null;
+    this.acBox.hidden = true;
+    this.acList.innerHTML = '';
+    this.ta.removeAttribute('aria-activedescendant');
+  }
+
+  selectComplete(index) {
+    const ac = this.ac;
+    const old = this.acList.children[ac.index];
+    if (old) { old.classList.remove('sel'); old.setAttribute('aria-selected', 'false'); }
+    ac.index = Math.max(0, Math.min(ac.items.length - 1, index));
+    const li = this.acList.children[ac.index];
+    li.classList.add('sel');
+    li.setAttribute('aria-selected', 'true');
+    this.ta.setAttribute('aria-activedescendant', li.id);
+    // keep the selected entry inside the part of the list that shows
+    const list = this.acList;
+    if (li.offsetTop < list.scrollTop) list.scrollTop = li.offsetTop - 3;
+    else if (li.offsetTop + li.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = li.offsetTop + li.offsetHeight - list.clientHeight + 3;
+
+    const it = ac.items[ac.index];
+    this.acDoc.hidden = !(it.sig || it.doc);
+    this.acDoc.innerHTML = (it.sig ? `<code>${esc(it.sig)}</code>` : '') + (it.doc ? `<p>${esc(it.doc)}</p>` : '');
+    // the note under the list changes height, and a list above the caret has to stay there
+    if (this.acAbove) this.placeComplete();
+  }
+
+  // Puts the selected entry in place of what was typed.
+  acceptComplete(index) {
+    const { from, to, items } = this.ac;
+    const it = items[index];
+    this.closeComplete();
+    let text = it.insert;
+    if (this.ta.value[to] === '(') text = text.replace(/\(\)?$/, '');      // the bracket is there already
+    this.ta.setSelectionRange(from, to);
+    this.insert(text);
+    if (it.then) this.complete(false);        // #include <  goes straight on to the headers
+  }
+
+  // The keys the open list takes for itself. Returns true when the key is used up.
+  completeKey(e) {
+    const ac = this.ac;
+    const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+    const n = ac.items.length;
+    switch (e.key) {
+      case 'ArrowDown': if (!plain) break; e.preventDefault(); this.selectComplete((ac.index + 1) % n); return true;
+      case 'ArrowUp': if (!plain) break; e.preventDefault(); this.selectComplete((ac.index + n - 1) % n); return true;
+      case 'PageDown': e.preventDefault(); this.selectComplete(ac.index + PAGE); return true;
+      case 'PageUp': e.preventDefault(); this.selectComplete(ac.index - PAGE); return true;
+      case 'Escape': e.preventDefault(); e.stopPropagation(); this.closeComplete(); return true;
+      case 'Enter': case 'Tab': {
+        if (!plain || e.shiftKey) break;
+        // nothing to add: the key does what it always does
+        if (ac.items[ac.index].insert === ac.typed) break;
+        e.preventDefault();
+        this.acceptComplete(ac.index);
+        return true;
+      }
+      case 'Shift': case 'Control': case 'Alt': case 'Meta': case 'CapsLock': return false;
+      default:
+        // typing goes on and narrows the list; anything else moves the caret away from it
+        if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Process' || e.key === 'Unidentified') return false;
+    }
+    this.closeComplete();
+    return false;
+  }
+
+  // Where a character of the sketch is on the screen: { x, top, bottom }.
+  // The <pre> under the textarea holds the same text in the same place, so it is asked.
+  charBox(pos) {
+    const code = this.ta.value;
+    const lineStart = code.lastIndexOf('\n', pos - 1) + 1;
+    const end = pos < code.length && code[pos] !== '\n';
+    const a = end ? pos : pos - 1;
+    if (a >= lineStart) {
+      const walker = document.createTreeWalker(this.codeEl, NodeFilter.SHOW_TEXT);
+      let node, left = a;
+      while ((node = walker.nextNode()) && left >= node.length) left -= node.length;
+      if (node) {
+        const range = document.createRange();
+        range.setStart(node, left);
+        range.setEnd(node, left + 1);
+        const rect = range.getClientRects()[0];
+        if (rect && rect.height) return { x: end ? rect.left : rect.right, top: rect.top, bottom: rect.bottom };
+      }
+    }
+    // an empty line, or a browser that does not answer: count lines and columns
+    const box = this.pre.getBoundingClientRect();
+    const lh = this.lineHeight();
+    if (!this.cw) {
+      const probe = document.createElement('span');
+      probe.textContent = '0'.repeat(40);
+      this.codeEl.appendChild(probe);
+      this.cw = probe.getBoundingClientRect().width / 40 || 7.5;
+      probe.remove();
+    }
+    const cols = code.slice(lineStart, pos).replace(/\t/g, '  ').length;
+    const top = box.top + 10 + (code.slice(0, pos).split('\n').length - 1) * lh - this.ta.scrollTop;
+    return { x: box.left + 12 + cols * this.cw - this.ta.scrollLeft, top, bottom: top + lh };
+  }
+
+  // Under the word being typed, its entries in line with the word; above it when there is no room below.
+  placeComplete() {
+    if (!this.ac) return;
+    const box = this.acBox;
+    const at = this.charBox(this.ac.from);
+    const ed = this.ta.getBoundingClientRect();
+    if (at.bottom < ed.top || at.top > ed.bottom) { this.closeComplete(); return; }     // scrolled out of sight
+    const w = box.offsetWidth, h = box.offsetHeight;
+    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+    const lead = this.acList.firstChild ? this.acList.firstChild.children[1].offsetLeft : 0;
+    this.acAbove = at.bottom + 4 + h > vh && at.top - 4 - h >= 0;
+    box.style.left = Math.max(4, Math.min(vw - w - 4, at.x - lead - 1)) + 'px';
+    box.style.top = (this.acAbove ? at.top - 4 - h : at.bottom + 4) + 'px';
   }
 }
 

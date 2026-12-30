@@ -62,6 +62,12 @@ ring draws what its colours ask for, so a large ring at full white overloads the
 There is a serial monitor (it takes input too), a speed control from 0.1× to 5×, undo and
 redo, and a light and a dark theme.
 
+The editor completes what you type: the functions and constants of the Arduino core, the
+functions of an object after a dot (`Serial.`, `dht.`, `WiFi.`), the pin names of the board
+the sketch is for, `#include`, `#define` and the other lines that start with `#`, the headers
+after `#include <`, and the variables, functions and struct fields of the sketch itself.
+`Enter` or `Tab` takes the selected entry and `Esc` closes the list.
+
 ## The boards
 
 The bench starts with one board. **Boards**, at the top of the parts list, adds more, of any
@@ -303,6 +309,7 @@ What the SDK declares:
 | `F`                                  | fit everything into view                |
 | `Del`                                | remove the selection                    |
 | `Ctrl+Enter`                         | compile and run the sketch              |
+| `Ctrl+Space`                         | in the editor: list what fits here      |
 
 No wheel button? `Alt` + drag does the same, and so does the turn button in the bar above a
 selected part. A turned part keeps the nearest quarter turn when you let go. Turning works
