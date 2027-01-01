@@ -12,7 +12,7 @@
 'use strict';
 
 const { cstr, fmtValue, sprintf, isBox, CStr } = PG.runtime;
-const { REASON, CHANNELS } = PG.wifi;
+const { REASON, CHANNELS, WEAK_DBM } = PG.wifi;
 const { toBytes, toText, isIp, ipNum, ipStr, netBroadcast, ANY, TCP_SND_BUF } = PG.ip;
 const { NOW_PEERS, NOW_MAX } = PG.devices;
 
@@ -253,6 +253,7 @@ const EV = {
 };
 const WL = { none: 1, up: 3, failed: 4, lost: 5, down: 6, joining: 6, idle: 6 };
 const dbm = (x) => `${Math.round(x)} dBm`;
+const FAR_DBM = -95;          // an access point whose signal is weaker than this on average is out of range
 
 class WiFiClass {
   constructor(rt) {
@@ -300,11 +301,17 @@ class WiFiClass {
     const host = this.rt.host, name = info.ssid, board = this.rt.board;
     const r = info.reason;
     if (r === REASON.ASSOC_LEAVE) return;
+    const mine = this.dev.channels();
+    // The strongest access point with that name is in reach, but only just: say so once.
+    const weak = () => {
+      const a = host.accessPoints().filter((x) => x.ssid === name && mine.includes(x.ch)).sort((x, y) => y.level - x.level)[0];
+      if (!a || a.level >= WEAK_DBM) return;
+      host.warn('wifi-weak', `"${name}" is at the edge of its range: ${a.label} is ${a.metres < 10 ? a.metres.toFixed(1) : Math.round(a.metres)} m from this board, and its signal arrives at about ${dbm(a.level)}, going up and down by several dB. Below roughly ${WEAK_DBM} dBm frames get lost and are repeated, joining can take several attempts, and the connection may drop and come back. Move the two closer together, or change the scale of the bench in the Network tab.`, 'info');
+    };
     if (r === REASON.NO_AP_FOUND) {
       const all = host.accessPoints().filter((a) => a.ssid === name);
-      const mine = this.dev.channels();
       const heard = all.filter((a) => mine.includes(a.ch));
-      const near = heard.filter((a) => a.level > -96);
+      const near = heard.filter((a) => a.level > FAR_DBM);
       if (!all.length) {
         const others = [...new Set(host.accessPoints().map((a) => a.ssid))];
         host.warn('wifi-none', `WiFi.begin("${name}"): no access point with that name is on the air, so WiFi.status() is WL_NO_SSID_AVAIL and the board keeps scanning. ${others.length ? `The networks on this bench are ${others.map((s) => `"${s}"`).join(', ')}: the name must match letter for letter.` : 'There is no network on this bench at all: put a WiFi router on it (parts shelf, under Radio) and give it that name, or let another board open the network with WiFi.softAP().'}`);
@@ -313,16 +320,19 @@ class WiFiClass {
           ? `"${name}" is sending on ${all[0].band === 5 ? '5 GHz' : '2.4 GHz'} only, and WiFi.setBandMode() keeps this radio on the other band. The board cannot see the network until one of the two changes.`
           : `"${name}" is sending on 5 GHz only, and the ${board.chip} has a 2.4 GHz radio: it cannot see this network at all. Switch the router to 2.4 GHz, or use the ESP32-C5 board, which has both bands.`);
       } else if (!near.length) {
-        host.warn('wifi-far', `"${name}" is too far away: ${heard[0].label} is ${heard[0].metres < 10 ? heard[0].metres.toFixed(1) : Math.round(heard[0].metres)} m from this board, and its signal arrives at about ${dbm(heard[0].level)}. Below roughly -95 dBm a WiFi chip hears nothing. Move the two closer together, or change the scale of the bench in the Network tab.`);
+        host.warn('wifi-far', `"${name}" is too far away: ${heard[0].label} is ${heard[0].metres < 10 ? heard[0].metres.toFixed(1) : Math.round(heard[0].metres)} m from this board, and its signal arrives at about ${dbm(heard[0].level)}. Below roughly ${FAR_DBM} dBm a WiFi chip hears next to nothing. Move the two closer together, or change the scale of the bench in the Network tab.`);
       } else if (this.dev.sta.mismatch) {
         host.warn('wifi-open', this.dev.sta.mismatch === 'open'
           ? `"${name}" is an open network, but the sketch gave WiFi.begin() a password. A station that expects a protected network does not join an open one: leave the password out, or give the access point one.`
           : `"${name}" is protected with a password, but WiFi.begin() was called without one. Pass it as the second argument.`);
-      }
+      } else weak();
     } else if (r === REASON.HANDSHAKE_4WAY_TIMEOUT || r === REASON.AUTH_FAIL) {
       host.warn('wifi-key', `"${name}" refused the password of this sketch. The access point and the station must have exactly the same one, capital letters included. ${r === REASON.AUTH_FAIL ? 'After two refusals the board gives up: WiFi.status() is now WL_CONNECT_FAILED.' : ''}`.trim());
     } else if (r === REASON.BEACON_TIMEOUT) {
       host.warn('wifi-lost', `The board has lost "${name}": no beacon of the access point arrived for six seconds${info.rssi ? `, and the last ones came in at ${dbm(info.rssi)}` : ''}. It is out of range or switched off. The board keeps looking and joins again when the network is back.`, 'info');
+    } else if (r === REASON.AUTH_EXPIRE || r === REASON.ASSOC_EXPIRE || r === REASON.HANDSHAKE_TIMEOUT) {
+      // no answer in the middle of joining: on a weak signal that is the distance
+      weak();
     } else if (r === REASON.ASSOC_TOOMANY) {
       host.warn('wifi-full', `"${name}" has no room for another station. An access point opened with WiFi.softAP() takes four stations unless its fifth argument says otherwise (ten at most).`);
     } else if (r === REASON.AUTH_LEAVE || r === REASON.NOT_ASSOCED || r === REASON.NOT_AUTHED) {

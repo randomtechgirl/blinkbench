@@ -1,7 +1,9 @@
 // Wire.h
 // The I2C bus. The simulator knows which parts are wired to the bus and answers for
-// their addresses (the usual I2C scanner works), but it does not carry raw bytes: the
-// LCD and the OLED are driven through their libraries.
+// their addresses (the usual I2C scanner works). The MPU6050, the DS3231 and the BME280
+// have their registers: what is written here reaches them, and requestFrom() brings
+// their bytes back. The LCD and the OLED take no raw bytes and are driven through
+// their libraries.
 
 #pragma once
 

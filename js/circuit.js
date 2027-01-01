@@ -20,8 +20,12 @@
 // Pins that are joined without any resistance (a breadboard strip, a pin pushed into a
 // breadboard hole, both GND pins of the board) are merged into one node first.
 //
-// PWM outputs switch far faster than anything we draw, so each PWM pin is solved twice,
-// once HIGH and once LOW, and the results are blended by duty cycle.
+// A supply rail is a V that gives no more than a certain current: up to that limit it holds
+// its voltage, beyond it the voltage falls to whatever the load leaves of it.
+//
+// PWM outputs switch far faster than anything we draw, so the circuit is solved once for
+// every stretch of the PWM cycle, each with its own pins HIGH and LOW, and the results are
+// blended by how long each stretch lasts (see blend).
 
 (function (PG) {
 'use strict';
@@ -114,6 +118,8 @@ function expm(M, n) {
 }
 
 const clamp01 = (x) => Math.max(0, Math.min(1, x));
+// the elements whose state the solver has to find: diodes, transistors, supplies with a limit
+const hasState = (e) => e.t === 'D' || e.t === 'Q' || e.t === 'M' || (e.t === 'V' && !!e.lim);
 
 class Circuit {
   constructor() {
@@ -130,7 +136,8 @@ class Circuit {
     this.caps = [];                   // V elements that are capacitors, in order
     this.nonlinear = false;           // true with a diode or transistor in the circuit
     this.Vall = null;                 // solution with every PWM pin HIGH
-    this.Vp = [];                     // one solution per PWM pin, with that pin LOW
+    this.sols = new Map();            // the solutions so far, by which PWM pins are LOW in them
+    this.mix = [];                    // the stretches of the PWM cycle: [{ sol, w }], the w add up to 1
     this.Vavg = null;
     this.floating = null;
     this.solved = false;
@@ -157,6 +164,23 @@ class Circuit {
     this.elements.push(e);
     return e;
   }
+  // A voltage source that follows the PWM of a GPIO: v behind r while that pin is in the HIGH
+  // part of its cycle, and low.v behind low.r in the LOW part (low.r Infinity: let go).
+  // follow: { part, gpio } of the pin. Without PWM on that pin it is a plain source.
+  addVFollow(a, b, v, r, ref, follow, low) {
+    const e = this.addV(a, b, v, r, ref, null);
+    e.follow = { part: follow.part, gpio: follow.gpio, v: low.v, g: Number.isFinite(low.r) ? 1 / Math.max(low.r, 1e-6) : 0 };
+    e.leader = null;
+    return e;
+  }
+
+  // A supply rail: v behind r, and never more than `limit` amperes out of a.
+  addSupply(a, b, v, r, limit, ref) {
+    const e = this.addV(a, b, v, r, ref, null);
+    e.lim = limit;
+    return e;
+  }
+
   // A capacitor of `farads` that holds `volts` right now, a positive towards b.
   addC(a, b, farads, volts, ref) {
     const e = this.addV(a, b, volts, CAP_ESR, ref);
@@ -199,8 +223,13 @@ class Circuit {
     for (const e of this.elements) { e.na = idx(e.a); e.nb = idx(e.b); if (e.c !== undefined) e.nc = idx(e.c); }
     this.n = n;
     this.pwm = this.elements.filter((e) => e.t === 'V' && e.pwm);
+    this.pwm.forEach((e, i) => { e.pi = i; });
+    // a source that follows the PWM of a pin switches with it, in the same half of the cycle
+    for (const e of this.elements) {
+      if (e.t === 'V' && e.follow) e.leader = this.pwm.find((p) => p.pwm.part === e.follow.part && p.pwm.gpio === e.follow.gpio) || null;
+    }
     this.caps = this.elements.filter((e) => e.cap);
-    this.nonlinear = this.elements.some((e) => e.t === 'D' || e.t === 'Q' || e.t === 'M');
+    this.nonlinear = this.elements.some(hasState);
 
     // signal nets: everything a logic signal passes through unchanged
     const sig = uf.clone();
@@ -222,7 +251,7 @@ class Circuit {
 
   // The conductance matrix and the right-hand side for one setting of the diodes and
   // transistors (see solveVariant for what a state is).
-  assemble(lowPwm, states) {
+  assemble(low, states) {
     const n = this.n;
     const G = new Float64Array(n * n);
     const b = new Float64Array(n);
@@ -242,9 +271,13 @@ class Circuit {
     for (const e of this.elements) {
       if (e.t === 'R') stampG(e.na, e.nb, e.g);
       else if (e.t === 'V') {
-        const v = e === lowPwm ? 0 : e.v;
-        stampG(e.na, e.nb, e.g);
-        stampI(e.na, e.nb, e.g * v);
+        // a supply at its limit gives that current and no more, whatever the voltage
+        if (e.lim && states[si++]) { stampI(e.na, e.nb, e.lim); continue; }
+        const lo = !!low && (low.has(e) || (!!e.leader && low.has(e.leader)));
+        const v = !lo ? e.v : e.follow ? e.follow.v : 0;
+        const g = lo && e.follow ? e.follow.g : e.g;
+        stampG(e.na, e.nb, g);
+        stampI(e.na, e.nb, g * v);
       } else if (e.t === 'D') {
         if (states[si]) { stampG(e.na, e.nb, e.g); stampI(e.na, e.nb, e.g * e.vf); }
         si++;
@@ -274,24 +307,30 @@ class Circuit {
     return { G, b };
   }
 
-  solveVariant(lowPwm) {
+  // low: the PWM pins that are in the LOW part of their cycle, as a Set, or null for none
+  solveVariant(low) {
     const n = this.n;
-    // diodes and transistors each have a state that the loop below settles:
+    // diodes, transistors and supplies each have a state that the loop below settles:
+    //   V  false | true           a supply: at its current limit or not
     //   D  false | true           conducting or not
     //   Q  0 off, 1 active, 2 saturated, 3 base conducts but the collector has nothing to give
     //   M  { vgs, vds }           the voltages its channel was last worked out for
-    const nl = this.elements.filter((e) => e.t === 'D' || e.t === 'Q' || e.t === 'M');
-    const states = nl.map((e) => (e.t === 'D' ? false : e.t === 'Q' ? 0 : { vgs: 0, vds: 0 }));
+    const nl = this.elements.filter(hasState);
+    const states = nl.map((e) => (e.t === 'D' || e.t === 'V' ? false : e.t === 'Q' ? 0 : { vgs: 0, vds: 0 }));
     const hasFet = nl.some((e) => e.t === 'M');
     const at = (V, i) => (i >= 0 ? V[i] : 0);
     let V = new Float64Array(n);
     for (let iter = 0; iter < (hasFet ? 60 : 32); iter++) {
-      const { G, b } = this.assemble(lowPwm, states);
+      const { G, b } = this.assemble(low, states);
       V = solveLinear(G, b, n);
       // re-check every diode and transistor against the new voltages
       let changed = false;
       nl.forEach((e, i) => {
-        if (e.t === 'D') {
+        if (e.t === 'V') {
+          // limited while the load would take more than the limit at the full voltage
+          const want = e.v - (at(V, e.na) - at(V, e.nb)) > e.lim / e.g;
+          if (want !== states[i]) { states[i] = want; changed = true; }
+        } else if (e.t === 'D') {
           const vd = at(V, e.na) - at(V, e.nb);
           const want = states[i] ? (vd - e.vf) * e.g > 0 : vd > e.vf;
           if (want !== states[i]) { states[i] = want; changed = true; }
@@ -320,27 +359,68 @@ class Circuit {
     return { V, states };
   }
 
+  // The solution with the PWM pins of `low` (a list of their elements) in the LOW part of
+  // their cycle. Worked out when it is first asked for and kept until the next solve().
+  sol(low) {
+    const key = low.map((p) => p.pi).sort((a, b) => a - b).join(',');
+    let s = this.sols.get(key);
+    if (!s) {
+      const set = low.length ? new Set(low) : null;
+      s = this.solveVariant(set);
+      s.low = set;
+      this.sols.set(key, s);
+    }
+    return s;
+  }
+
   solve() {
-    const all = this.solveVariant(null);
-    this.all = all;
-    this.Vall = all.V;
-    this.variants = this.pwm.map((p) => this.solveVariant(p));
-    this.Vp = this.variants.map((v) => v.V);
+    this.sols = new Map();
+    this.ohms = new Map();
+    this.all = this.sol([]);
+    this.Vall = this.all.V;
     this.blend();
     this.findFloating();
     this.solved = true;
   }
 
-  // Recomputes duty-weighted averages. Cheap: call it when only a duty cycle changed.
+  // Which pins are LOW for which share of the time, and the average that makes. Call it
+  // alone when only a duty cycle changed.
+  //
+  // The PWM timers of a chip start their cycles together, so pins at the same frequency
+  // go HIGH at the same moment and LOW one after the other, the shortest duty first: two
+  // pins at 50 % are both on for half of the time and both off for the other half.
+  // Pins at different frequencies slide past each other, so every combination comes up,
+  // for as long as the two shares multiply to.
   blend() {
     const n = this.n;
-    const avg = new Float64Array(this.Vall);
-    this.pwm.forEach((p, k) => {
-      const w = 1 - clamp01(p.pwm.duty);
-      if (w === 0) return;
-      const Vp = this.Vp[k];
-      for (let i = 0; i < n; i++) avg[i] -= w * (this.Vall[i] - Vp[i]);
-    });
+    const groups = new Map();
+    for (const p of this.pwm) {
+      if (!groups.has(p.pwm.freq)) groups.set(p.pwm.freq, []);
+      groups.get(p.pwm.freq).push(p);
+    }
+    let lists = [...groups.values()];
+    // more combinations than are worth solving: then all of them count as one group
+    if (lists.reduce((count, g) => count * (g.length + 1), 1) > 48) lists = [this.pwm.slice()];
+    let mix = [{ low: [], w: 1 }];
+    for (const g of lists) {
+      const order = g.slice().sort((a, b) => clamp01(a.pwm.duty) - clamp01(b.pwm.duty));
+      const parts = [];
+      let at = 0;
+      order.forEach((p, k) => {
+        const d = clamp01(p.pwm.duty);
+        if (d > at) { parts.push({ low: order.slice(0, k), w: d - at }); at = d; }
+      });
+      if (at < 1) parts.push({ low: order, w: 1 - at });
+      const next = [];
+      for (const m of mix) for (const q of parts) next.push({ low: m.low.concat(q.low), w: m.w * q.w });
+      mix = next;
+    }
+    this.mix = mix.map((m) => ({ sol: this.sol(m.low), w: m.w }));
+    const avg = new Float64Array(n);
+    for (const m of this.mix) {
+      const V = m.sol.V;
+      for (let i = 0; i < n; i++) avg[i] += m.w * V[i];
+    }
     this.Vavg = avg;
   }
 
@@ -364,7 +444,8 @@ class Circuit {
         continue;
       }
       let conducts = true;
-      if (e.t === 'D') conducts = this.all.states[si++];
+      if (e.t === 'V' && e.lim) si++;
+      else if (e.t === 'D') conducts = this.all.states[si++];
       else if (e.t === 'R') conducts = e.g >= 1e-7;
       if (conducts) link(e.na, e.nb);
     }
@@ -402,9 +483,8 @@ class Circuit {
   capJacobian() {
     const caps = this.caps, m = caps.length, n = this.n;
     const J = new Float64Array(m * m);
-    const add = (sol, lowPwm, weight) => {
-      if (weight === 0) return;
-      const { G } = this.assemble(lowPwm, sol.states);
+    const add = (sol, weight) => {
+      const { G } = this.assemble(sol.low, sol.states);
       for (let j = 0; j < m; j++) {
         const b = new Float64Array(n);
         if (caps[j].na >= 0) b[caps[j].na] += caps[j].g;
@@ -416,9 +496,7 @@ class Circuit {
         }
       }
     };
-    let rest = 1;
-    this.pwm.forEach((p, k) => { const w = 1 - clamp01(p.pwm.duty); rest -= w; add(this.variants[k], p, w); });
-    add(this.all, null, rest);
+    for (const m of this.mix) add(m.sol, m.w);
     return J;
   }
 
@@ -465,6 +543,26 @@ class Circuit {
 
   vAt(V, i) { return i < 0 ? 0 : V[i]; }
 
+  // The resistance of everything that holds a node where it is, as an input that takes a
+  // sip of current from it sees it: 100 ohms behind a pin that drives it, half a megohm in
+  // the middle of a divider of two 1 M resistors. Diodes and transistors count as they
+  // are in the solution of this moment.
+  resistanceAt(key) {
+    const a = this.node(key);
+    if (a === null || a < 0 || !this.solved) return 0;
+    let r = this.ohms.get(a);
+    if (r === undefined) {
+      const sol = this.mix[0].sol;
+      const { G } = this.assemble(sol.low, sol.states);
+      const b = new Float64Array(this.n);
+      b[a] = 1;
+      const V = solveLinear(G.slice(), b, this.n);
+      r = V && Number.isFinite(V[a]) ? Math.max(0, V[a]) : 0;
+      this.ohms.set(a, r);
+    }
+    return r;
+  }
+
   // Average voltage at a pin, or null when the pin is not part of any circuit.
   voltage(key) {
     const i = this.node(key);
@@ -481,8 +579,17 @@ class Circuit {
   peakVoltage(key) {
     const i = this.node(key);
     if (i === null) return null;
-    let v = this.vAt(this.Vall, i);
-    for (const Vp of this.Vp) v = Math.max(v, this.vAt(Vp, i));
+    let v = -Infinity;
+    for (const m of this.mix) v = Math.max(v, this.vAt(m.sol.V, i));
+    return v;
+  }
+
+  // The lowest voltage at a pin in any stretch of the PWM cycle.
+  minVoltage(key) {
+    const i = this.node(key);
+    if (i === null) return null;
+    let v = Infinity;
+    for (const m of this.mix) v = Math.min(v, this.vAt(m.sol.V, i));
     return v;
   }
 
@@ -497,21 +604,25 @@ class Circuit {
     const i = this.node(key);
     if (i === null) return null;
     if (i < 0) return 0;
-    let v = this.Vall[i];
-    for (let k = 0; k < this.pwm.length; k++) {
-      const p = this.pwm[k].pwm;
-      const phase = (t * p.freq) / 1e6;
-      const high = phase - Math.floor(phase) < p.duty;
-      if (!high) v -= this.Vall[i] - this.Vp[k][i];
-    }
-    return v;
+    if (!this.pwm.length) return this.Vall[i];
+    const low = this.pwm.filter((e) => {
+      const phase = (t * e.pwm.freq) / 1e6;
+      return phase - Math.floor(phase) >= e.pwm.duty;
+    });
+    return this.sol(low).V[i];
   }
 
-  // Current through an element for one solution, flowing from a to b.
-  currentIn(e, sol, lowPwm, which) {
+  // Current through an element for one solution, flowing from a to b. low: the PWM pins
+  // that are LOW in that solution (sol.low).
+  currentIn(e, sol, low, which) {
     const va = this.vAt(sol.V, e.na), vb = this.vAt(sol.V, e.nb);
     if (e.t === 'R') return (va - vb) * e.g;
-    if (e.t === 'V') return (va - vb - (e === lowPwm ? 0 : e.v)) * e.g;     // negative = source delivers current into a
+    if (e.t === 'V') {
+      // negative = source delivers current into a
+      if (e.lim && sol.states[this.stateIndex(e)]) return -e.lim;
+      if (low && e.leader && low.has(e.leader)) return (va - vb - e.follow.v) * e.follow.g;
+      return (va - vb - (low && low.has(e) ? 0 : e.v)) * e.g;
+    }
     const st = sol.states[this.stateIndex(e)];
     if (e.t === 'D') return st ? (va - vb - e.vf) * e.g : 0;
     const vc = this.vAt(sol.V, e.nc);
@@ -528,7 +639,7 @@ class Circuit {
   stateIndex(e) {
     if (e.si === undefined) {
       let i = 0;
-      for (const x of this.elements) if (x.t === 'D' || x.t === 'Q' || x.t === 'M') x.si = i++;
+      for (const x of this.elements) if (hasState(x)) x.si = i++;
     }
     return e.si;
   }
@@ -536,27 +647,22 @@ class Circuit {
   // { avg, peak } current through an element, from its a pin to its b pin. For a transistor
   // it is the current into the collector or drain, and with which = 'b' the one into the base.
   current(e, which) {
-    const iAll = this.currentIn(e, this.all, null, which);
-    let avg = iAll, peak = iAll;
-    this.pwm.forEach((p, k) => {
-      const ip = this.currentIn(e, this.variants[k], p, which);
-      avg -= (1 - clamp01(p.pwm.duty)) * (iAll - ip);
-      if (Math.abs(ip) > Math.abs(peak)) peak = ip;
-    });
+    let avg = 0, peak = 0;
+    for (const m of this.mix) {
+      const i = this.currentIn(e, m.sol, m.sol.low, which);
+      avg += m.w * i;
+      if (Math.abs(i) > Math.abs(peak)) peak = i;
+    }
     return { avg, peak };
   }
 
-  // The duty-weighted average of fn(solution) over the phases of every PWM pin, for values
+  // The average of fn(solution, read, low) over the stretches of the PWM cycle, for values
   // that are not linear in the voltages, such as the heat in a transistor. vAt(key) inside
   // fn reads a voltage of that solution.
   mean(fn) {
     const read = (sol) => (key) => { const i = this.node(key); return i === null ? null : this.vAt(sol.V, i); };
-    const all = fn(this.all, read(this.all), null);
-    let avg = all;
-    this.pwm.forEach((p, k) => {
-      const low = fn(this.variants[k], read(this.variants[k]), p);
-      avg -= (1 - clamp01(p.pwm.duty)) * (all - low);
-    });
+    let avg = 0;
+    for (const m of this.mix) avg += m.w * fn(m.sol, read(m.sol), m.sol.low);
     return avg;
   }
 
@@ -565,11 +671,12 @@ class Circuit {
     const a = this.node(keyA), b = this.node(keyB);
     if (a === null || b === null) return [];
     const out = [];
-    this.pwm.forEach((p, k) => {
+    for (const p of this.pwm) {
+      const V = this.sol([p]).V;
       const hi = this.vAt(this.Vall, a) - this.vAt(this.Vall, b);
-      const lo = this.vAt(this.Vp[k], a) - this.vAt(this.Vp[k], b);
+      const lo = this.vAt(V, a) - this.vAt(V, b);
       out.push({ pwm: p.pwm, ref: p.ref, swing: hi - lo });
-    });
+    }
     return out;
   }
 

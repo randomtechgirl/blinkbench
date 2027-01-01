@@ -15,10 +15,10 @@ const { buildExample, exampleById } = PG.examples;
 const { PART_DOCS } = PG.partdocs;
 const BRD = PG.board;
 const { BOARDS } = BRD;
-const { BuzzerAudio } = PG.audio;
+const { BenchAudio } = PG.audio;
 const { Scope, Plotter } = PG.scope;
 const { NetPanel } = PG.net;
-const { esc, renderExamples, renderReference, bindReference, pinoutTable, renderInspectEmpty, renderInspectPart, renderInspectLive, renderInspectPin, renderPinLive, renderInspectWire, renderWireLive, pinInfo } = PG.panels;
+const { esc, renderExamples, renderExampleItems, renderCard, fileSize, renderReference, bindReference, pinoutTable, renderInspectEmpty, renderInspectPart, renderInspectLive, renderInspectPin, renderPinLive, renderInspectWire, renderWireLive, pinInfo } = PG.panels;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -27,6 +27,30 @@ const DEFAULT_EXAMPLE = 'led';
 const SAFE_ID = /^[A-Za-z0-9_-]{1,40}$/;   // ids of parts and wires
 const LONG_LINK = 6000;                    // characters; beyond this, chat and mail programs may cut a link
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+
+// A sketch is a list of files, [{ name, code }], with the sketch itself first. The other
+// files are headers, .cpp and .c files and more .ino tabs, as in the Arduino IDE.
+const MAIN_FILE = PG.compiler.MAIN_FILE;
+const FILE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,39}\.(ino|h|hpp|cpp|c)$/;
+const MAX_FILES = 24;
+const oneFile = (code) => [{ name: MAIN_FILE, code }];
+const copyFiles = (files) => files.map((f) => ({ name: f.name, code: f.code }));
+const sameFiles = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((f, i) => f.name === b[i].name && f.code === b[i].code);
+// The sketch stays in front; the rest is in the order of the alphabet, as the Arduino IDE shows its tabs.
+// The small picture in front of a file's name: a chip for a part of the sketch, an H for a
+// header, C++ and C for the files that are compiled on their own.
+const FILE_ICONS = {
+  ino: '<rect x="4.5" y="4.5" width="7" height="7" rx="1.2"/><path d="M6.5 2v2.5M9.5 2v2.5M6.5 11.5V14M9.5 11.5V14M2 6.5h2.5M2 9.5h2.5M11.5 6.5H14M11.5 9.5H14"/>',
+  header: '<path d="M4.5 3v10M11.5 3v10M4.5 8h7"/>',
+  cpp: '<path d="M9.6 5.2a4.6 4.6 0 1 0 0 5.6"/><path class="thin" d="M11 8h3.4M12.7 6.3v3.4M16 8h3.4M17.7 6.3v3.4"/>',
+  c: '<path d="M11.6 5.2a4.6 4.6 0 1 0 0 5.6"/>',
+};
+function fileIcon(name) {
+  const kind = PG.compiler.fileKind(name);
+  const icon = kind === 'source' ? (/\.c$/.test(name) ? 'c' : 'cpp') : kind || 'ino';
+  return `<span class="file-ico ${icon}"><svg viewBox="0 0 ${icon === 'cpp' ? 21 : 16} 16" aria-hidden="true">${FILE_ICONS[icon]}</svg></span>`;
+}
+const sortFiles = (files) => [files[0], ...files.slice(1).sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))];
 
 // Clipboard access can be missing or refused inside an embedded page.
 const copyText = (text) => (navigator.clipboard && navigator.clipboard.writeText
@@ -50,10 +74,13 @@ function start(hot, stored, kept) {
   let hIndex = -1;
   let saveTimer = 0;
 
-  // Every board has a sketch of its own. The one of the current board is in the editor;
-  // `sketches` holds the others, and that one too after flush().
-  const sketches = new Map();                    // board id -> sketch
-  const breakSets = new Map();                   // board id -> Set of lines with a breakpoint
+  // Every board has a sketch of its own, made of one file or several. One file of the
+  // current board is in the editor; `sketches` holds all the others, and that one too
+  // after flush().
+  const sketches = new Map();                    // board id -> the files of its sketch, [{ name, code }]
+  const shownFile = new Map();                   // board id -> the name of its file that the editor shows
+  const breakSets = new Map();                   // board id -> Map(file name -> Set of lines with a breakpoint)
+  const fileScroll = new Map();                  // board id + '/' + file name -> how far the editor was scrolled
   let curId = 'esp';                             // the board whose sketch is in the editor
 
   // A board runs its sketch, or a firmware file in place of it (firmware.js).
@@ -69,14 +96,19 @@ function start(hot, stored, kept) {
   let serialPending = [];
   let serialChars = 0;
   const serialLogs = new Map();                  // board id -> { chunks: [[text, kind]], chars }
+  let monitorBaud = 115200;                      // the speed the serial monitor listens at
+  const rubbish = new Map();                     // board id, or board id + '/in' -> where in the rubbish that line is: { acc, h }
 
   const sim = new Simulator({
-    serial(text, kind, chip) { serialPending.push([text, kind, chip ? chip.id : curId]); },
+    serial(text, kind, chip) {
+      text = heard(text, kind, chip);
+      if (text) serialPending.push([text, kind, chip ? chip.id : curId]);
+    },
     state() { stateChanged = true; },
   });
   let stateChanged = true;
 
-  const audio = new BuzzerAudio();
+  const audio = new BenchAudio();
 
   // The editor follows the bench: selecting one board shows its sketch, and with it the
   // serial output and the pins of that board.
@@ -98,7 +130,8 @@ function start(hot, stored, kept) {
     // a new board starts with a sketch of its own; a copy of a board takes the sketch along
     onAdd: (part, from) => {
       if (!isBoardPart(part)) return;
-      sketches.set(part.id, from && isBoardPart(from) ? codeOf(from.id) : freshSketch('ESP' + boards().length));
+      sketches.set(part.id, from && isBoardPart(from) ? copyFiles(filesOf(from.id)) : oneFile(freshSketch('ESP' + boards().length)));
+      shownFile.delete(part.id);
       fwErrors.delete(part.id);
       if (from && fwInfo.has(from.id)) fwInfo.set(part.id, { ...fwInfo.get(from.id) }); else fwInfo.delete(part.id);
       breakSets.delete(part.id);
@@ -246,6 +279,8 @@ function start(hot, stored, kept) {
     },
     onGutter: (line) => toggleBreak(line),
     getBoard: () => { const chip = cur(); return chip ? chip.board : undefined; },
+    // the other files of the sketch: their names are offered too, and the headers after #include "
+    getFiles: () => (sketches.get(curId) || []).filter((f) => f.name !== shownFile.get(curId)),
   });
 
   /* ---------------------------------------------------------------- */
@@ -260,24 +295,36 @@ function start(hot, stored, kept) {
   // The board whose sketch, serial output and pins the page shows.
   const cur = () => sim.chip(curId) || sim.chipList[0] || null;
   const curState = () => { const c = cur(); return c ? c.state : 'stopped'; };
-  const flush = () => { sketches.set(curId, editor.value); };
-  const codeOf = (id) => (id === curId ? editor.value : sketches.get(id) || '');
-  const breaksOf = (id) => { if (!breakSets.has(id)) breakSets.set(id, new Set()); return breakSets.get(id); };
-  // The sketches of the boards on the bench: { board id: sketch }
+  // The file of the current board that is in the editor.
+  const curFile = () => { const files = sketches.get(curId); return files.find((f) => f.name === shownFile.get(curId)) || files[0]; };
+  const flush = () => { if (sketches.has(curId)) curFile().code = editor.value; };
+  // The files of a board's sketch, with what is being typed.
+  const filesOf = (id) => { if (id === curId) flush(); return sketches.get(id) || oneFile(''); };
+  // The breakpoints of one file of a board: a Set of lines.
+  function breaksOf(id, name) {
+    if (!breakSets.has(id)) breakSets.set(id, new Map());
+    const byFile = breakSets.get(id);
+    if (!byFile.has(name)) byFile.set(name, new Set());
+    return byFile.get(name);
+  }
+  // All breakpoints of a board, the way the simulator takes them: [[file name, line]]
+  const breakList = (id) => [...(breakSets.get(id) || [])].flatMap(([name, lines]) => [...lines].map((line) => [name, line]));
+  // The sketches of the boards on the bench: { board id: files }, as a copy
   function allCodes() {
     flush();
     const out = {};
-    for (const b of boards()) out[b.id] = sketches.get(b.id) || '';
+    for (const b of boards()) out[b.id] = copyFiles(sketches.get(b.id) || oneFile(''));
     return out;
   }
 
   // The sketches of a project that was saved or pasted: the first board's is `code`, the
-  // others are in `sketches`.
+  // others are in `sketches`, and what a sketch has besides its .ino file is in `files`.
   function codesOf(data) {
     const out = {};
     data.parts.filter(isBoardPart).forEach((b, i) => {
       const own = data.sketches && typeof data.sketches[b.id] === 'string' ? data.sketches[b.id] : null;
-      out[b.id] = own !== null ? own : i === 0 ? data.code : freshSketch('ESP' + (i + 1));
+      const more = data.files && Array.isArray(data.files[b.id]) ? data.files[b.id] : [];
+      out[b.id] = sortFiles([...oneFile(own !== null ? own : i === 0 ? data.code : freshSketch('ESP' + (i + 1))), ...copyFiles(more)]);
     });
     return out;
   }
@@ -290,13 +337,117 @@ function start(hot, stored, kept) {
   function exportProject() {
     const codes = allCodes();
     const [first, ...rest] = boards().map((b) => b.id);
-    const out = { v: 1, example: exampleId, parts: project.parts, wires: project.wires, code: codes[first] || '' };
-    if (rest.length) out.sketches = Object.fromEntries(rest.map((id) => [id, codes[id]]));
+    const sketch = (id) => (codes[id] ? codes[id][0].code : '');
+    const out = { v: 1, example: exampleId, parts: project.parts, wires: project.wires, code: sketch(first) };
+    if (rest.length) out.sketches = Object.fromEntries(rest.map((id) => [id, sketch(id)]));
+    // headers, .cpp files and further tabs, for the boards whose sketch has any
+    const more = Object.entries(codes).filter(([, files]) => files.length > 1).map(([id, files]) => [id, files.slice(1)]);
+    if (more.length) out.files = Object.fromEntries(more);
     // the firmware files themselves are kept apart (firmware.js: store); the bench names them
     const fw = boards().filter((b) => fwInfo.has(b.id)).map((b) => [b.id, fwInfo.get(b.id)]);
     if (fw.length) out.firmware = Object.fromEntries(fw);
     if (sim.radioScale !== 100) out.scale = sim.radioScale;      // what a centimetre of the bench is for the radios
+    const cards = cardsOut();
+    if (cards) out.cards = cards;
+    const tags = tagsOut();
+    if (tags) out.tags = tags;
     return out;
+  }
+
+  /* ---- what is on the SD cards ---- */
+
+  const CARD_KEEP = 256 * 1024;         // bytes of files, all cards together, that are saved with the bench
+  const toB64 = (bytes) => {
+    let t = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) t += String.fromCharCode.apply(null, bytes.slice(i, i + 0x8000));
+    return btoa(t);
+  };
+  const fromB64 = (text) => Array.from(atob(text), (c) => c.charCodeAt(0));
+  const cardParts = () => project.parts.filter((p) => p.type === 'sdcard');
+  const cardFs = (part, make) => {
+    const st = sim.simOf(part);
+    if (!st.fs && make) st.fs = new PG.runtime.CardFs();
+    return st.fs || null;
+  };
+  // whether the cards are small enough to be saved with the bench
+  const cardsKept = () => cardParts().reduce((n, p) => n + (cardFs(p) ? cardFs(p).bytes : 0), 0) <= CARD_KEEP;
+  // { part id: [[path, base64 or null for a folder], ...] } or null. A card is packed again only after it changed.
+  const cardCache = new Map();
+  function cardsOut() {
+    if (!cardsKept()) return null;
+    const out = {};
+    for (const part of cardParts()) {
+      const fs = cardFs(part);
+      if (!fs || fs.files.size < 2) continue;
+      let c = cardCache.get(part.id);
+      if (!c || c.fs !== fs || c.seq !== fs.seq) {
+        c = { fs, seq: fs.seq, list: fs.entries().map(([path, bytes]) => [path, bytes === null ? null : toB64(bytes)]) };
+        cardCache.set(part.id, c);
+      }
+      out[part.id] = c.list;
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  // Puts the cards of a project into the modules on the bench; a module without one gets an empty card.
+  function setCards(cards) {
+    cardCache.clear();
+    for (const part of cardParts()) {
+      const list = cards && cards[part.id];
+      let fs = null;
+      try { if (list) fs = PG.runtime.CardFs.from(list.map(([path, data]) => [path, data === null ? null : fromB64(data)])); } catch (_) { fs = null; }
+      sim.simOf(part).fs = fs;
+    }
+    cardStamp = cardStampNow();
+  }
+  /* ---- what is on the RFID tags ---- */
+
+  const TAG_KINDS = ['card', 'fob'];
+  const TAG_B64 = 1368;                 // the 1024 bytes of a tag as base64
+  const tagParts = () => project.parts.filter((p) => p.type === 'rc522');
+  // { part id: { card: base64, fob: base64 } } or null: the tags a sketch has written to.
+  // A tag nobody wrote to is made anew from the id of its reader.
+  function tagsOut() {
+    const out = {};
+    for (const part of tagParts()) {
+      const tags = sim.simOf(part).tags || {};
+      for (const kind of TAG_KINDS) if (tags[kind] && tags[kind].writes) (out[part.id] = out[part.id] || {})[kind] = toB64(tags[kind].mem);
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  function setTags(tags) {
+    for (const part of tagParts()) {
+      const st = sim.simOf(part);
+      st.tags = {};
+      for (const kind of TAG_KINDS) {
+        const data = tags && tags[part.id] && tags[part.id][kind];
+        try { if (data) st.tags[kind] = PG.sensors.MifareTag.from(part.id, kind, Uint8Array.from(fromB64(data))); } catch (_) { /* a blank tag then */ }
+      }
+    }
+    cardStamp = cardStampNow();
+  }
+  // Back to a blank tag with the same number.
+  function tagReset() {
+    const part = wb.selection().parts.length === 1 ? wb.selection().parts[0] : null;
+    if (!part || part.type !== 'rc522') return;
+    if (!window.confirm('Put a blank tag in its place? Everything a sketch has written to this one is gone then.')) return;
+    const st = sim.simOf(part);
+    delete st.tags[part.props.tag === 'fob' ? 'fob' : 'card'];
+    st.stamp = (st.stamp || 0) + 1;
+    sim.touch();
+    renderInspectLiveNow();
+    scheduleSave();
+  }
+
+  // A sketch that writes to a card or a tag changes the bench without anyone touching it: save now and then.
+  const cardStampNow = () => cardParts().map((p) => `${p.id}:${cardFs(p) ? cardFs(p).seq : '-'}`).join(' ')
+    + '|' + tagParts().map((p) => TAG_KINDS.map((k) => { const t = (sim.simOf(p).tags || {})[k]; return t ? t.writes : '-'; }).join('/')).join(' ');
+  let cardStamp = '';
+  let cardTimer = null;
+  function watchCards() {
+    const stamp = cardStampNow();
+    if (stamp === cardStamp) return;
+    cardStamp = stamp;
+    if (!cardTimer) cardTimer = setTimeout(() => { cardTimer = null; scheduleSave(); }, 3000);
   }
 
   // The settings of a part, as its definition allows them: anything else becomes the default.
@@ -331,6 +482,22 @@ function start(hot, stored, kept) {
     }
     if (!p.parts.some((x) => BOARDS[x.type])) return 'The bench has no ESP32 board.';
     if (p.sketches !== undefined && (!p.sketches || typeof p.sketches !== 'object' || Array.isArray(p.sketches))) return 'The sketches of this bench cannot be read.';
+    // the other files of the sketches: only for boards, only names this page gives a file, only text
+    const files = {};
+    if (p.files && typeof p.files === 'object' && !Array.isArray(p.files)) {
+      for (const [id, list] of Object.entries(p.files)) {
+        if (!BOARDS[types.get(id)] || !Array.isArray(list)) continue;
+        const taken = new Set([MAIN_FILE.toLowerCase()]);
+        const keep = [];
+        for (const f of list) {
+          if (keep.length >= MAX_FILES - 1 || !f || typeof f.name !== 'string' || typeof f.code !== 'string' || !FILE_NAME.test(f.name) || taken.has(f.name.toLowerCase())) continue;
+          taken.add(f.name.toLowerCase());
+          keep.push({ name: f.name, code: f.code });
+        }
+        if (keep.length) files[id] = keep;
+      }
+    }
+    if (Object.keys(files).length) p.files = files; else delete p.files;
     // which board runs a firmware file: only the fields this page writes, and only for boards
     const fw = {};
     if (p.firmware && typeof p.firmware === 'object' && !Array.isArray(p.firmware)) {
@@ -341,6 +508,31 @@ function start(hot, stored, kept) {
       }
     }
     if (Object.keys(fw).length) p.firmware = fw; else delete p.firmware;
+    // the files of the SD cards: [path, base64 or null for a folder], for card modules only
+    const cards = {};
+    if (p.cards && typeof p.cards === 'object' && !Array.isArray(p.cards)) {
+      let size = 0;
+      const entry = (e) => Array.isArray(e) && e.length === 2 && typeof e[0] === 'string' && /^\/[\x20-\x7e]{1,200}$/.test(e[0]) && !e[0].includes('//')
+        && (e[1] === null || (typeof e[1] === 'string' && /^[A-Za-z0-9+/]*={0,2}$/.test(e[1]) && e[1].length % 4 === 0));
+      for (const [id, list] of Object.entries(p.cards)) {
+        if (types.get(id) !== 'sdcard' || !Array.isArray(list) || list.length > 2000 || !list.every(entry)) continue;
+        size += list.reduce((n, e) => n + (e[1] ? e[1].length : 0), 0);
+        cards[id] = list.map(([path, data]) => [path, data]);
+      }
+      if (size > CARD_KEEP * 1.4) for (const id of Object.keys(cards)) delete cards[id];
+    }
+    if (Object.keys(cards).length) p.cards = cards; else delete p.cards;
+    // the RFID tags that were written to: 1024 bytes each as base64, for readers only
+    const tags = {};
+    if (p.tags && typeof p.tags === 'object' && !Array.isArray(p.tags)) {
+      for (const [id, set] of Object.entries(p.tags)) {
+        if (types.get(id) !== 'rc522' || !set || typeof set !== 'object') continue;
+        const keep = {};
+        for (const kind of TAG_KINDS) if (typeof set[kind] === 'string' && set[kind].length === TAG_B64 && /^[A-Za-z0-9+/]*={0,2}$/.test(set[kind])) keep[kind] = set[kind];
+        if (Object.keys(keep).length) tags[id] = keep;
+      }
+    }
+    if (Object.keys(tags).length) p.tags = tags; else delete p.tags;
     const wireIds = new Set();
     for (let i = 0; i < p.wires.length; i++) {
       const w = p.wires[i];
@@ -434,22 +626,20 @@ function start(hot, stored, kept) {
     $('#btn-redo').disabled = hIndex >= history.length - 1;
   }
 
-  // Replaces the sketch of the current board.
-  function setCode(code) {
-    breaksOf(curId).clear();
-    applyBreaks();
-    sketches.set(curId, code);
-    editor.value = code;
-    checkCode();
-    updateCodeStatus();
+  // Replaces the sketch of the current board, all its files, by the files given.
+  function setCode(files) {
+    breakSets.delete(curId);
+    sketches.set(curId, copyFiles(files));
+    shownFile.delete(curId);
+    showSketch();
   }
 
-  // Replaces the sketches of all boards: { board id: sketch }
+  // Replaces the sketches of all boards: { board id: files }
   function setCodes(codes) {
-    for (const [id, code] of Object.entries(codes)) { sketches.set(id, code); breaksOf(id).clear(); }
-    for (const chip of sim.chipList) sim.setBreakpoints(chip, breaksOf(chip.id));
+    for (const [id, files] of Object.entries(codes)) { sketches.set(id, copyFiles(files)); breakSets.delete(id); }
     if (!sketches.has(curId) || !sim.chip(curId)) curId = (sim.chipList[0] || { id: curId }).id;
     showSketch();
+    for (const chip of sim.chipList) sim.setBreakpoints(chip, breakList(chip.id));
   }
 
   /* ---------------------------------------------------------------- */
@@ -473,18 +663,206 @@ function start(hot, stored, kept) {
   // Makes another board the one the editor, the serial monitor and the pin views show.
   function setCurrent(id) {
     if (id === curId || !sim.chip(id)) return;
-    flush();
+    leaveFile();
     curId = id;
     showSketch();
   }
 
-  // Puts the sketch of the current board into the editor, with everything that goes with it.
-  function showSketch() {
-    if (!sketches.has(curId)) sketches.set(curId, freshSketch(wb.labels[curId] || 'the board'));
-    editor.value = sketches.get(curId);
-    editor.setBreaks(breaksOf(curId));
+  /* ---------------------------------------------------------------- */
+  /* The files of a sketch                                            */
+  /* ---------------------------------------------------------------- */
+
+  const fileTabs = $('#file-tabs');
+  let fileEdit = null;                           // the name being typed: { rename: the file's old name, or null for a new file }
+
+  // What is in the editor goes back into its file, and the place it was scrolled to is kept.
+  function leaveFile() {
+    flush();
+    if (sketches.has(curId)) fileScroll.set(curId + '/' + shownFile.get(curId), editor.scrollTop);
+  }
+
+  // The row of file names above the editor. The file with the compile error is marked.
+  function renderFiles() {
+    const files = sketches.get(curId) || [];
+    const shown = shownFile.get(curId);
+    const bad = !codeCheck.ok ? codeCheck.error.file : null;
+    const warned = new Set(codeCheck.ok ? codeCheck.warnings.map((w) => w.file) : []);
+    const field = (value) => `<input class="file-name" type="text" value="${esc(value)}" spellcheck="false" autocomplete="off" maxlength="44" placeholder="name.h" aria-label="${fileEdit.rename ? 'New name of the file' : 'Name of the new file'}" title="A header (.h), a source file (.cpp or .c) or one more tab of the sketch (.ino)">`;
+    let html = '';
+    for (const f of files) {
+      if (fileEdit && fileEdit.rename === f.name) { html += field(f.name); continue; }
+      const on = f.name === shown;
+      const main = f === files[0];
+      const mark = f.name === bad ? ' err' : warned.has(f.name) ? ' warn' : '';
+      const what = main ? 'The sketch itself' : PG.compiler.fileKind(f.name) === 'header' ? 'A header: it is compiled wherever a file includes it' : PG.compiler.fileKind(f.name) === 'ino' ? 'One more part of the sketch: all .ino files are joined into one' : 'A source file: it is compiled on its own';
+      html += `<span class="file-tab${mark}${on ? ' on' : ''}"><button role="tab" aria-selected="${on}" data-file="${esc(f.name)}" title="${what}${f.name === bad ? '. The compile error is in this file' : ''}${on && !main ? '. Double-click to rename it' : ''}">${fileIcon(f.name)}${esc(f.name)}</button>${on && !main
+        ? `<button class="file-x" data-remove="${esc(f.name)}" title="Remove ${esc(f.name)} from the sketch" aria-label="Remove ${esc(f.name)}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg></button>` : ''}</span>`;
+    }
+    if (fileEdit && !fileEdit.rename) html += field('');
+    html += `<button class="file-add" id="file-add" title="Add a file to this sketch: a header (.h), a source file (.cpp) or one more tab (.ino)" aria-label="Add a file to this sketch"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg></button>`;
+    if (fileTabs._html === html) return;
+    fileTabs._html = html;
+    fileTabs.innerHTML = html;
+    const input = $('.file-name', fileTabs);
+    if (input) {
+      input.focus();
+      const dot = input.value.lastIndexOf('.');
+      input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
+    } else {
+      const tab = $('.file-tab.on', fileTabs);
+      if (tab && tab.scrollIntoView) tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  // Shows another file of the current board's sketch. Returns false when it has no such file.
+  function showFile(name) {
+    const files = sketches.get(curId) || [];
+    if (!files.some((f) => f.name === name)) return false;
+    if (name === shownFile.get(curId)) return true;
+    leaveFile();
+    shownFile.set(curId, name);
+    editor.value = curFile().code;
+    editor.scrollTop = fileScroll.get(curId + '/' + name) || 0;
+    editor.setBreaks(breaksOf(curId, name));
     editor.setStopLine(null);
     editor.setExecLine(null);
+    markCheck();
+    return true;
+  }
+
+  // Opens a file of the current board at a line: where an error, a warning or a problem is.
+  function jumpTo(file, line) {
+    if (file && !showFile(file)) return;
+    editor.goToLine(line);
+  }
+
+  // What is wrong with a name for a file, or null. `old` is the file that is being renamed.
+  function fileNameProblem(name, old) {
+    const files = sketches.get(curId) || [];
+    if (!name) return 'A file needs a name, for example motor.h or motor.cpp.';
+    if (!/\.(ino|h|hpp|cpp|c)$/i.test(name)) return `A sketch holds .ino, .h, .hpp, .cpp and .c files, so "${name}" needs one of those endings.`;
+    if (!FILE_NAME.test(name)) return 'A file name is made of letters, digits, "_" and "-", is at most 40 characters long, and ends in .ino, .h, .hpp, .cpp or .c in small letters.';
+    if (files.some((f) => f.name !== old && f.name.toLowerCase() === name.toLowerCase())) return `This sketch already has a file called ${files.find((f) => f.name.toLowerCase() === name.toLowerCase()).name}.`;
+    if (PG.compiler.isLibraryHeader(name)) return `${name} is the name of a built-in library. Give your own file another name.`;
+    if (!old && files.length >= MAX_FILES) return `A sketch can have up to ${MAX_FILES} files here.`;
+    return null;
+  }
+
+  // What a new file starts with: the line that keeps a header from being read twice, and
+  // the include that a .cpp file needs and an .ino file gets by itself.
+  function fileStart(name, files) {
+    const kind = PG.compiler.fileKind(name);
+    if (kind === 'header') return '#pragma once\n\n';
+    if (kind !== 'source') return '';
+    const stem = name.replace(/\.\w+$/, '');
+    const own = files.find((f) => PG.compiler.fileKind(f.name) === 'header' && f.name.replace(/\.\w+$/, '') === stem);
+    return (/\.c$/.test(name) ? '' : '#include <Arduino.h>\n') + (own ? `#include "${own.name}"\n` : '') + '\n';
+  }
+
+  // Takes the name that was typed for a new file or for a file that is being renamed.
+  function commitFileName(typed) {
+    const edit = fileEdit;
+    if (!edit) return;
+    let name = typed.trim();
+    // as in the Arduino IDE, a name without an ending is one more tab of the sketch
+    if (name && !name.includes('.')) name += '.ino';
+    if (!name || name === edit.rename) { fileEdit = null; renderFiles(); return; }
+    const problem = fileNameProblem(name, edit.rename);
+    if (problem) { toast(problem); const input = $('.file-name', fileTabs); if (input) input.focus(); return; }
+    fileEdit = null;
+    const files = sketches.get(curId);
+    if (edit.rename) {
+      flush();
+      const file = files.find((f) => f.name === edit.rename);
+      const byFile = breakSets.get(curId);
+      if (byFile && byFile.has(file.name)) { byFile.set(name, byFile.get(file.name)); byFile.delete(file.name); }
+      const users = files.filter((f) => f !== file && new RegExp(`#[ \\t]*include[ \\t]*"${file.name.replace(/[.]/g, '\\.')}"`).test(f.code));
+      if (shownFile.get(curId) === file.name) shownFile.set(curId, name);
+      fileScroll.delete(curId + '/' + file.name);
+      file.name = name;
+      sketches.set(curId, sortFiles(files));
+      if (users.length) toast(`Renamed. ${users.map((f) => f.name).join(', ')} still ${users.length === 1 ? 'includes' : 'include'} it under its old name.`);
+    } else {
+      leaveFile();
+      files.push({ name, code: fileStart(name, files) });
+      sketches.set(curId, sortFiles(files));
+      shownFile.set(curId, name);
+      editor.value = curFile().code;
+      editor.setBreaks([]);
+      editor.setStopLine(null);
+      editor.setExecLine(null);
+      editor.focusEnd();
+    }
+    applyBreaks();
+    checkCode();
+    scheduleSave();
+  }
+
+  // Takes a file out of the current board's sketch. Undo brings it back.
+  function removeFile(name) {
+    const files = sketches.get(curId);
+    const at = files.findIndex((f) => f.name === name);
+    if (at < 1) return;
+    if (hIndex >= 0) keepCodes();
+    files.splice(at, 1);
+    if (breakSets.has(curId)) breakSets.get(curId).delete(name);
+    fileScroll.delete(curId + '/' + name);
+    if (shownFile.get(curId) === name) {
+      // the editor still holds the text of the file that is gone: nothing of it is kept
+      shownFile.set(curId, files[Math.max(0, at - 1)].name);
+      showSketch();
+    } else { renderFiles(); checkCode(); }
+    applyBreaks();
+    commit({ load: true });
+    toast(`Removed ${name} from the sketch. Undo brings it back.`);
+  }
+
+  fileTabs.addEventListener('click', (e) => {
+    const t = e.target.closest('button');
+    if (!t) return;
+    if (t.dataset.remove) removeFile(t.dataset.remove);
+    else if (t.dataset.file) { if (fileEdit) { fileEdit = null; renderFiles(); } showFile(t.dataset.file); }
+    else if (t.id === 'file-add') { fileEdit = { rename: null }; renderFiles(); }
+  });
+  fileTabs.addEventListener('dblclick', (e) => {
+    const t = e.target.closest('button[data-file]');
+    if (!t || t.dataset.file === MAIN_FILE) return;
+    fileEdit = { rename: t.dataset.file };
+    renderFiles();
+  });
+  fileTabs.addEventListener('keydown', (e) => {
+    if (e.target.classList.contains('file-name')) {
+      if (e.key === 'Enter') { e.preventDefault(); commitFileName(e.target.value); }
+      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); fileEdit = null; renderFiles(); }
+    } else if (e.key === 'F2' && e.target.dataset.file && e.target.dataset.file !== MAIN_FILE) {
+      e.preventDefault();
+      fileEdit = { rename: e.target.dataset.file };
+      renderFiles();
+    }
+  });
+  // leaving the field for the editor takes a name that is fine, and gives up on any other
+  fileTabs.addEventListener('focusout', (e) => {
+    if (!fileEdit || !e.target.classList.contains('file-name')) return;
+    const typed = e.target.value.trim();
+    setTimeout(() => {
+      if (!fileEdit || fileTabs.contains(document.activeElement)) return;
+      const name = typed && !typed.includes('.') ? typed + '.ino' : typed;
+      if (fileNameProblem(name, fileEdit.rename)) { fileEdit = null; renderFiles(); } else commitFileName(typed);
+    }, 0);
+  });
+
+  // Puts the sketch of the current board into the editor, with everything that goes with it:
+  // the file of it that was shown last, or the sketch itself.
+  function showSketch() {
+    if (!sketches.has(curId)) sketches.set(curId, oneFile(freshSketch(wb.labels[curId] || 'the board')));
+    const file = curFile();
+    shownFile.set(curId, file.name);
+    editor.value = file.code;
+    editor.scrollTop = fileScroll.get(curId + '/' + file.name) || 0;
+    editor.setBreaks(breaksOf(curId, file.name));
+    editor.setStopLine(null);
+    editor.setExecLine(null);
+    renderFiles();
     renderMode();
     checkCode();
     renderSerial();
@@ -528,6 +906,7 @@ function start(hot, stored, kept) {
     $('#mode-sketch').setAttribute('aria-pressed', String(!on));
     $('#mode-firmware').setAttribute('aria-pressed', String(on));
     $('#editor').hidden = on;
+    fileTabs.hidden = on;
     $('#fw-pane').hidden = !on;
     if (!on) return;
     const info = fwInfo.get(curId), image = fwImage(curId), failed = fwErrors.get(curId);
@@ -630,7 +1009,47 @@ function start(hot, stored, kept) {
     toast(`${wb.labels[curId] || 'The board'} has no firmware file any more.${curState() !== 'stopped' ? ' What is running goes on until the next Compile.' : ''}`);
   });
 
-  // A file dropped anywhere on the page becomes the firmware of the board that is picked.
+  // Files of a sketch that were dropped on the page (.ino, .h, .hpp, .cpp, .c) join the
+  // sketch of the board that is picked. A file whose name is there already is replaced, and
+  // a single .ino file with a setup() in it becomes the sketch itself. Undo takes it all back.
+  function addSketchFiles(list) {
+    const id = curId;
+    const picked = list.slice(0, MAX_FILES);
+    return Promise.all(picked.map((f) => (f.size > 400000 ? null : f.text().catch(() => null)))).then((texts) => {
+      if (id !== curId || !sketches.has(id)) return;
+      if (hIndex >= 0) keepCodes();
+      const files = sketches.get(id);
+      const inos = picked.filter((f) => /\.ino$/i.test(f.name));
+      const done = [], skipped = [];
+      picked.forEach((f, i) => {
+        if (texts[i] === null) { skipped.push(f.name); return; }
+        const code = texts[i].replace(/\r\n?/g, '\n');
+        // the names a computer allows are more than a sketch takes: keep what fits
+        let name = f.name.replace(/\.(\w+)$/, (m) => m.toLowerCase()).replace(/[^A-Za-z0-9_.-]/g, '_').replace(/^[.-]+/, '_');
+        if (inos.length === 1 && f === inos[0] && /\bvoid\s+setup\s*\(/.test(code)) name = MAIN_FILE;
+        const old = files.find((x) => x.name.toLowerCase() === name.toLowerCase());
+        if (old) { old.code = code; done.push(old.name); return; }
+        if (!FILE_NAME.test(name) || PG.compiler.isLibraryHeader(name) || files.length >= MAX_FILES) { skipped.push(f.name); return; }
+        files.push({ name, code });
+        done.push(name);
+      });
+      if (done.length) {
+        sketches.set(id, sortFiles(files));
+        shownFile.set(id, done.find((n) => n !== MAIN_FILE) || done[0]);
+        for (const n of done) { if (breakSets.has(id)) breakSets.get(id).delete(n); fileScroll.delete(id + '/' + n); }
+        fileEdit = null;
+        if (usesFirmware(id)) setMode(false);
+        showSketch();
+        applyBreaks();
+        commit({ load: true });
+      }
+      const names = (l) => (l.length > 3 ? `${l.slice(0, 3).join(', ')} and ${l.length - 3} more` : l.join(', '));
+      toast((done.length ? `${names(done)} ${done.length === 1 ? 'is' : 'are'} in the sketch of ${wb.labels[id] || 'the board'} now. Undo brings back the sketch as it was.` : '')
+        + (skipped.length ? `${done.length ? ' ' : ''}Left out: ${names(skipped)} (${list.length > MAX_FILES ? 'too many files, ' : ''}a name the sketch cannot take, or a file that is not text).` : ''));
+    });
+  }
+
+  // Anything else that is dropped becomes the firmware of the board that is picked.
   // Without this the browser would leave the page and show the file instead.
   let dragDepth = 0;
   const dragsFile = (e) => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');
@@ -647,7 +1066,8 @@ function start(hot, stored, kept) {
     if (!file) return;
     if (dialogOpen()) closeDialog();
     setSide('code');
-    loadFirmware(file, curId);
+    const sources = [...e.dataTransfer.files].filter((f) => PG.compiler.fileKind(f.name));
+    if (sources.length) addSketchFiles(sources); else loadFirmware(file, curId);
   });
 
   /* ---------------------------------------------------------------- */
@@ -667,7 +1087,7 @@ function start(hot, stored, kept) {
       setCurrent(e.chip);
       setSide('code');
       setConsole('problems');
-      if (!e.firmware) { editor.setError(e.line); editor.goToLine(e.line); }
+      if (!e.firmware) { codeCheck = { ok: false, error: e }; jumpTo(e.file, e.line); markCheck(); }
     } else {
       editor.setError(null);
       if (consoleTab === 'problems' && !sim.problems().some((p) => p.level !== 'info')) setConsole('serial');
@@ -690,49 +1110,69 @@ function start(hot, stored, kept) {
     const chip = cur();
     if (usesFirmware(curId)) {
       // the sketch in the editor is not what this board runs: nothing in it can be wrong
-      editor.setError(null);
-      editor.setWarnings([]);
       codeCheck = { ok: true, warnings: [] };
+      markCheck();
       updateCodeStatus();
       return;
     }
-    const r = sim.check(editor.value, chip ? chip.board : undefined);
+    const r = sim.check(filesOf(curId), chip ? chip.board : undefined);
     if (r.ok) {
-      editor.setError(null);
-      editor.setWarnings(r.warnings.map((w) => w.line));
       if (compileErrors.delete(curId)) refreshProblems(true);
-      codeCheck = { ok: true, warnings: r.warnings, lines: r.res.lines };
+      codeCheck = { ok: true, warnings: r.warnings, lines: r.res.lines, files: r.res.files };
       // a breakpoint only makes sense on a line that still holds a statement
-      const breaks = breaksOf(curId);
-      const keep = [...breaks].filter((l) => r.res.lines.includes(l));
-      if (keep.length !== breaks.size) { breakSets.set(curId, new Set(keep)); applyBreaks(); }
+      let dropped = false;
+      for (const [name, lines] of breakSets.get(curId) || []) {
+        const real = stopLines(name);
+        for (const l of [...lines]) if (!real.includes(l)) { lines.delete(l); dropped = true; }
+      }
+      if (dropped) applyBreaks();
     } else {
-      editor.setError(r.error.line);
-      editor.setWarnings([]);
       codeCheck = { ok: false, error: r.error };
     }
+    markCheck();
     updateCodeStatus();
   }
   let codeCheck = { ok: true, warnings: [] };
+
+  // The lines of one file of the current sketch that hold a statement. The compiler gives
+  // them as places: the position of the file among the files, and the line (compiler.js).
+  function stopLines(name) {
+    const at = codeCheck.ok && codeCheck.files ? codeCheck.files.indexOf(name) : -1;
+    if (at < 0) return [];
+    return codeCheck.lines.map((pos) => PG.compiler.locate(pos)).filter((w) => w.file === at).map((w) => w.line);
+  }
+
+  // Marks what the last check found, as far as it is in the file the editor shows.
+  function markCheck() {
+    const name = shownFile.get(curId);
+    editor.setError(!codeCheck.ok && codeCheck.error.file === name ? codeCheck.error.line : null);
+    editor.setWarnings(codeCheck.ok ? codeCheck.warnings.filter((w) => w.file === name).map((w) => w.line) : []);
+    renderFiles();
+  }
 
   /* ---------------------------------------------------------------- */
   /* Debugger: breakpoints, stepping, variables                       */
   /* ---------------------------------------------------------------- */
 
   function applyBreaks() {
-    const breaks = breaksOf(curId);
-    editor.setBreaks(breaks);
-    if (cur()) sim.setBreakpoints(cur(), breaks);
+    editor.setBreaks(breaksOf(curId, shownFile.get(curId)));
+    if (cur()) sim.setBreakpoints(cur(), breakList(curId));
   }
 
   // A click on a line number. The breakpoint lands on the next line that holds a statement.
   function toggleBreak(line) {
+    const name = shownFile.get(curId);
     let target = line;
     if (codeCheck.ok && codeCheck.lines) {
-      target = codeCheck.lines.find((l) => l >= line);
-      if (target === undefined) { toast('There is no statement on or below this line to stop at.'); return; }
+      target = stopLines(name).find((l) => l >= line);
+      if (target === undefined) {
+        toast(codeCheck.files.includes(name) && !stopLines(name).length && name !== MAIN_FILE
+          ? `No statement of ${name} is part of the program, so there is nothing to stop at.`
+          : 'There is no statement on or below this line to stop at.');
+        return;
+      }
     }
-    const breaks = breaksOf(curId);
+    const breaks = breaksOf(curId, name);
     if (breaks.has(target)) breaks.delete(target); else breaks.add(target);
     applyBreaks();
     if (breaks.has(target) && curState() === 'stopped') toast(`The sketch will stop at line ${target}. Press Compile.`);
@@ -779,7 +1219,7 @@ function start(hot, stored, kept) {
       const v = sim.variables(chip);
       if (v.locals) groups.push([`In ${v.fn}()`, v.locals, 'l:']);
       groups.push(['Global', v.globals, 'g:']);
-      if (chip.stopped) note = `Stopped at line ${chip.stopped.line}. F10 steps to the next line.`;
+      if (chip.stopped) note = `Stopped at ${chip.lineText(chip.stopped.line)}. F10 steps to the next line.`;
       else if (chip.state === 'paused') note = 'Paused. F10 steps to the next line.';
       else note = 'Click a line number to stop there and see the local variables too.';
     }
@@ -858,24 +1298,26 @@ function start(hot, stored, kept) {
       $('#btn-run').classList.toggle('attn', !!image && (stale || waiting));
       return;
     }
-    const edited = state !== 'stopped' && (editor.value !== chip.code || !!chip.image);
+    const edited = state !== 'stopped' && (!sameFiles(filesOf(curId), chip.code) || !!chip.image);
+    // where an error or a warning is: the line, and the file when it is not the one in the editor
+    const spot = (at) => `<button class="link" data-line="${at.line}" data-file="${esc(at.file || '')}">${at.file && at.file !== shownFile.get(curId) ? esc(at.file) + ', line' : 'Line'} ${at.line}</button>`;
     if (!codeCheck.ok) {
       box.dataset.level = 'error';
-      text.innerHTML = `<button class="link" data-line="${codeCheck.error.line}">Line ${codeCheck.error.line}</button> ${esc(codeCheck.error.message)}`;
+      text.innerHTML = `${spot(codeCheck.error)} ${esc(codeCheck.error.message)}`;
     } else if (edited) {
       box.dataset.level = 'edit';
       text.textContent = chip.image ? `The board is still running the firmware ${chip.image.name}. Press Compile to run this sketch instead.` : 'The board is still running the previous version. Press Compile to upload your changes.';
     } else if (codeCheck.warnings.length) {
       const w = codeCheck.warnings[0];
       box.dataset.level = 'warn';
-      text.innerHTML = `<button class="link" data-line="${w.line}">Line ${w.line}</button> ${esc(w.message)}`;
+      text.innerHTML = `${spot(w)} ${esc(w.message)}`;
     } else {
       box.dataset.level = 'ok';
       text.textContent = waiting ? 'No errors. This board is not running yet: press Compile to start all boards together.'
         : state === 'stopped' ? 'No errors. Press Compile to start it on the board.' : 'No errors. This version is running on the board.';
     }
-    const original = exampleCode(exampleId, curId);
-    $('#code-reset').hidden = original === null || original === editor.value;
+    const original = exampleFiles(exampleId, curId);
+    $('#code-reset').hidden = original === null || sameFiles(original, filesOf(curId));
     $('#btn-run').classList.toggle('attn', (edited || waiting) && codeCheck.ok);
   }
 
@@ -885,7 +1327,7 @@ function start(hot, stored, kept) {
 
   // Empties the serial monitor: of the current board, or of every board.
   function clearSerial(all) {
-    if (all) { serialLogs.clear(); serialPending = []; } else {
+    if (all) { serialLogs.clear(); serialPending = []; rubbish.clear(); } else {
       serialLogs.delete(curId);
       serialPending = serialPending.filter((p) => p[2] !== curId);
     }
@@ -948,14 +1390,76 @@ function start(hot, stored, kept) {
     if (stick) serialOut.scrollTop = serialOut.scrollHeight;
   }
 
+  // The monitor listens at a speed of its own, as a real one does. Text that was sent at
+  // another speed has its bits cut up differently, and rubbish comes out: more characters
+  // than were sent when the monitor is the faster one, fewer when it is the slower one.
+  // The same text gives the same rubbish. The Plotter reads what the sketch really printed.
+  const baudOf = (chip) => (chip && chip.rt && Number(chip.rt.serial.baud)) || 115200;
+
+  // The bytes that arrive when `text` is sent at one speed and read at another.
+  function mangle(key, text, from, to) {
+    let st = rubbish.get(key);
+    if (!st) { st = { acc: 0, h: 0x2a5 }; rubbish.set(key, st); }
+    const each = Math.min(3, to / from);
+    const out = [];
+    for (let i = 0; i < text.length; i++) {
+      st.h = (st.h * 33 + text.charCodeAt(i) * 73 + 151) & 0xffff;
+      for (st.acc += each; st.acc >= 1; st.acc -= 1) {
+        st.h = (st.h * 33 + 7) & 0xffff;
+        // a line that rests HIGH leaves the upper bits set more often than not
+        out.push(((st.h ^ (st.h >> 7)) & 255) | (st.h & 0x3000 ? 0x80 : 0));
+      }
+    }
+    return out;
+  }
+
+  // What the monitor shows for such a byte.
+  function glyph(b) {
+    if (b === 10) return '\n';
+    if (b > 0x20 && b < 0x7f) return String.fromCharCode(b);
+    return b > 0xa0 && b & 1 && b !== 0xad ? String.fromCharCode(b) : '\ufffd';
+  }
+
+  // What the monitor makes of text a board sent. The message of the chip's ROM after a
+  // reset always comes at 115200 baud, whatever the sketch asks for later.
+  function heard(text, kind, chip) {
+    if (!chip || (kind !== 'out' && kind !== 'sys' && kind !== 'err')) return text;
+    const from = kind === 'sys' ? 115200 : baudOf(chip);
+    if (from === monitorBaud) return text;
+    if (kind !== 'sys') baudHint(chip);
+    return mangle(chip.id, text, from, monitorBaud).map(glyph).join('');
+  }
+
+  // Says once after a start why the monitor shows rubbish.
+  function baudHint(chip) {
+    const key = chip.id + '/monitor-baud';
+    if (sim.sticky.has(key)) return;
+    const baud = baudOf(chip);
+    sim.addSticky(key, 'info', `The serial monitor listens at ${monitorBaud} baud, but ${sim.chipList.length > 1 ? chip.label : chip.image ? 'the firmware' : 'the sketch'} sends at ${baud}. At different speeds only rubbish arrives: set the monitor to ${baud} baud${chip.image ? '' : `, or write Serial.begin(${monitorBaud})`}.`, null, undefined, chip.id);
+  }
+
+  function setMonitorBaud(baud, keep) {
+    monitorBaud = baud;
+    $('#serial-baud').value = String(baud);
+    if (keep) { try { localStorage.setItem(STORE_KEY + ':baud', String(baud)); } catch (_) { /* optional */ } }
+    // what was said about the old speed no longer holds; rubbish at the new one says it again
+    for (const chip of sim.chipList) sim.dropSticky(chip.id + '/monitor-baud');
+    stateChanged = true;
+  }
+
   $('#serial-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const input = $('#serial-input');
     if (curState() === 'stopped') { toast('Press Compile first. A stopped board cannot receive anything.'); return; }
-    sim.serialInput(cur(), input.value + '\n');
+    const chip = cur(), to = baudOf(chip);
+    let text = input.value + '\n';
+    // sent at the wrong speed, the sketch gets rubbish too
+    if (chip && chip.rt && to !== monitorBaud) { baudHint(chip); text = String.fromCharCode(...mangle(chip.id + '/in', text, monitorBaud, to)); }
+    sim.serialInput(chip, text);
     input.value = '';
   });
   $('#serial-clear').addEventListener('click', () => clearSerial(false));
+  $('#serial-baud').addEventListener('change', (e) => setMonitorBaud(Number(e.target.value) || 115200, true));
 
   /* ---------------------------------------------------------------- */
   /* Problems                                                         */
@@ -968,13 +1472,18 @@ function start(hot, stored, kept) {
     if (!force && !sim.problemsChanged) return;
     sim.problemsChanged = false;
     const list = [];
-    for (const [id, e] of compileErrors) list.push({ level: 'error', message: e.message, line: e.line, compile: true, firmware: !!e.firmware, chip: id });
+    for (const [id, e] of compileErrors) list.push({ level: 'error', message: e.message, line: e.line, file: e.file, compile: true, firmware: !!e.firmware, chip: id });
     for (const [id, message] of fwErrors) if (sim.chip(id)) list.push({ level: 'error', message, line: 0, compile: true, firmware: true, chip: id });
-    for (const p of sim.problems()) list.push(p);
-    // with several boards a line number says which sketch it is in
+    // the simulator names a place in a sketch by one number: the board knows the file and the line
+    for (const p of sim.problems()) {
+      const chip = p.line ? sim.chip(p.chip) : null;
+      list.push(chip ? { ...p, ...chip.where(p.line) } : p.line ? { ...p, line: PG.compiler.locate(p.line).line } : p);
+    }
+    // with several boards a line number says which sketch it is in, and with several files which file
     const several = sim.chipList.length > 1;
+    const manyFiles = (p) => p.file && (sketches.get(p.chip) || []).length > 1;
     const what = [...fwInfo.values()].some((f) => f.on) ? 'firmware' : 'sketch';
-    const key = (sim.state === 'stopped') + what + JSON.stringify(list.map((p) => [p.level, p.message, p.line, p.partId, several && wb.labels[p.chip]]));
+    const key = (sim.state === 'stopped') + what + JSON.stringify(list.map((p) => [p.level, p.message, p.line, manyFiles(p) && p.file, p.partId, several && wb.labels[p.chip]]));
     if (key === problemKey) return;
     problemKey = key;
 
@@ -983,7 +1492,7 @@ function start(hot, stored, kept) {
       ul.innerHTML = `<li class="none">${sim.state === 'stopped' ? `No problems. The circuit is checked while the ${what} runs.` : `No problems found. The wiring and the ${what} look fine.`}</li>`;
     } else {
       ul.innerHTML = list.map((p, i) => {
-        const where = p.line ? `<span class="where">${several && wb.labels[p.chip] ? esc(wb.labels[p.chip]) + ' · ' : ''}line ${p.line}</span>`
+        const where = p.line ? `<span class="where">${several && wb.labels[p.chip] ? esc(wb.labels[p.chip]) + ' · ' : ''}${manyFiles(p) ? esc(p.file) + ' · ' : ''}line ${p.line}</span>`
           : p.partId && wb.labels[p.partId] ? `<span class="where">${esc(wb.labels[p.partId])}</span>`
             : p.firmware && several && wb.labels[p.chip] ? `<span class="where">${esc(wb.labels[p.chip])}</span>` : '';
         const jump = p.line || p.partId || p.firmware;
@@ -1004,7 +1513,7 @@ function start(hot, stored, kept) {
     const b = e.target.closest('button[data-i]');
     if (!b) return;
     const p = $('#problems')._list[Number(b.dataset.i)];
-    if (p.line) { if (p.chip) setCurrent(p.chip); setSide('code'); editor.goToLine(p.line); }
+    if (p.line) { if (p.chip) setCurrent(p.chip); setSide('code'); jumpTo(p.file, p.line); }
     else if (p.firmware) { setCurrent(p.chip); setSide('code'); }
     else if (p.partId && wb.part(p.partId)) { wb.select({ parts: [p.partId] }); setSide('inspect'); }
   });
@@ -1086,6 +1595,7 @@ function start(hot, stored, kept) {
     for (const b of $$('[data-console]')) b.setAttribute('aria-selected', String(b.dataset.console === tab));
     for (const p of $$('.console-pane')) p.hidden = p.dataset.pane !== tab;
     $('#serial-clear').hidden = tab !== 'serial';
+    $('.serial-baud').hidden = tab !== 'serial';
     if (tab === 'pins') renderPins();
     if (tab === 'serial') serialOut.scrollTop = serialOut.scrollHeight;
   }
@@ -1099,8 +1609,12 @@ function start(hot, stored, kept) {
 
   const paneExamples = $('#pane-examples');
 
+  let exQuery = '';             // what is typed into the search field
+  let exOpen = null;            // the group that is unfolded; null: the one of the example on the bench
   function renderExampleList() {
-    paneExamples.innerHTML = renderExamples(exampleId);
+    if (!paneExamples.querySelector('#ex-list')) paneExamples.innerHTML = renderExamples();
+    const cur = exampleId && exampleById(exampleId);
+    paneExamples.querySelector('#ex-list').innerHTML = renderExampleItems(exampleId, exQuery, exOpen === null ? (cur ? cur.group : '') : exOpen);
   }
 
   // The example a saved project started from. Older saves call it "lesson".
@@ -1109,17 +1623,19 @@ function start(hot, stored, kept) {
     return id && exampleById(id) ? id : null;
   }
 
-  // The sketch an example brings for a board, or null when it has none for it.
-  function exampleCode(id, boardId) {
+  // The sketch an example brings for a board, as its files, or null when it has none for it.
+  function exampleFiles(id, boardId) {
     const example = exampleById(id);
     if (!example) return null;
-    if (example.sketches && boardId in example.sketches) return example.sketches[boardId];
-    return boardId === 'esp' ? example.code : null;
+    const code = example.sketches && boardId in example.sketches ? example.sketches[boardId] : boardId === 'esp' ? example.code : null;
+    if (code === null) return null;
+    return sortFiles([...oneFile(code), ...copyFiles((example.files && example.files[boardId]) || [])]);
   }
 
   // Puts a project on the bench: parts, wires and the sketches of its boards.
   // firmware: which of the boards run a firmware file (see exportProject)
-  function place(parts, wires, codes, scale, firmware) {
+  // cards: what is on the SD cards of the bench (see cardsOut); tags: the RFID tags (see tagsOut)
+  function place(parts, wires, codes, scale, firmware, cards, tags) {
     fwInfo.clear();
     fwErrors.clear();
     for (const [bid, f] of Object.entries(firmware || {})) fwInfo.set(bid, { ...f });
@@ -1131,11 +1647,16 @@ function start(hot, stored, kept) {
     wb.select({});
     sim.setModel(project.parts, project.wires);
     sim.clearFlash();              // other boards: their flash memory starts empty
+    setCards(cards);
+    setTags(tags);
     sim.forgetProblems();
     compileErrors = new Map();
     flush();
-    for (const [bid, code] of Object.entries(codes)) sketches.set(bid, code);
+    for (const [bid, files] of Object.entries(codes)) sketches.set(bid, copyFiles(files));
     breakSets.clear();
+    shownFile.clear();
+    fileScroll.clear();
+    fileEdit = null;
     curId = (boards()[0] || { id: 'esp' }).id;
     showSketch();
     commit({ load: true });
@@ -1147,7 +1668,8 @@ function start(hot, stored, kept) {
     if (hIndex >= 0) keepCodes();    // so undo can bring the old sketches back
     const built = buildExample(example);
     exampleId = id;
-    place(built.parts, built.wires, { esp: example.code, ...(example.sketches || {}) }, example.scale);
+    exOpen = example.group;
+    place(built.parts, built.wires, Object.fromEntries(built.parts.filter(isBoardPart).map((b) => [b.id, exampleFiles(id, b.id)]).filter(([, files]) => files)), example.scale);
     wb.fit();
     renderExampleList();
     renderInspect();
@@ -1158,6 +1680,14 @@ function start(hot, stored, kept) {
   // Opens the list of examples with one of them in view.
   function showExample(id) {
     setSide('examples');
+    const example = exampleById(id);
+    if (example) {
+      // out of a search, and into the group it is in
+      exQuery = ''; exOpen = example.group;
+      const find = paneExamples.querySelector('#ex-find');
+      if (find) find.value = '';
+      renderExampleList();
+    }
     const card = paneExamples.querySelector(`[data-example="${id}"]`);
     if (card) { card.scrollIntoView({ block: 'center' }); card.focus(); }
   }
@@ -1167,6 +1697,18 @@ function start(hot, stored, kept) {
     if (t) loadExample(t.dataset.example);
     else if (e.target.closest('[data-empty]')) emptyBench();
   });
+  paneExamples.addEventListener('input', (e) => {
+    if (e.target.id !== 'ex-find') return;
+    exQuery = e.target.value;
+    renderExampleList();
+  });
+  // which group is unfolded outlasts a new list. "toggle" does not bubble, hence the capture.
+  paneExamples.addEventListener('toggle', (e) => {
+    const g = e.target.dataset && e.target.dataset.group;
+    if (!g) return;
+    if (e.target.open) exOpen = g;
+    else if (exOpen === g || (exOpen === null && e.target.classList.contains('has-current'))) exOpen = '';
+  }, true);
 
   /* ---------------------------------------------------------------- */
   /* Inspect                                                          */
@@ -1221,6 +1763,12 @@ function start(hot, stored, kept) {
     else if (sel.pin && wb.part(sel.pin.part)) html = renderPinLive(wb.part(sel.pin.part), sel.pin.pin, sim);
     else if (sel.parts.length === 1) html = renderInspectLive(sel.parts[0], sim);
     if (box._html !== html) { box._html = html; box.innerHTML = html; }
+    const card = $('#inspect-card', paneInspect);
+    if (card && sel.parts.length === 1 && sel.parts[0].type === 'sdcard') {
+      const fs = cardFs(sel.parts[0]);
+      const key = `${sel.parts[0].id}:${fs ? fs.seq : '-'}:${cardsKept()}`;
+      if (card._key !== key) { card._key = key; card.innerHTML = renderCard(sel.parts[0], fs, cardsKept()); }
+    }
   }
 
   paneInspect.addEventListener('click', (e) => {
@@ -1232,11 +1780,109 @@ function start(hot, stored, kept) {
       copyText(code).then(() => toast('Copied.'), () => toast('Copying was blocked by the browser. Select the code and copy it by hand.'));
     } else if (t.dataset.useDoc) {
       if (hIndex >= 0) keepCodes();
-      setCode(PART_DOCS[t.dataset.useDoc].code + '\n');
+      setCode(oneFile(PART_DOCS[t.dataset.useDoc].code + '\n'));
       commit({ load: true });
       setSide('code');
       toast('The example is in the editor. Undo brings back your previous sketch.');
+    } else if (t.dataset.tagReset !== undefined) tagReset();
+    else cardAction(t);
+  });
+
+  /* ---- the files of an SD card: look at them, save them, add some ---- */
+
+  const fileDialog = $('#file-dialog');
+  const cardInput = $('#card-file');
+  let shownCardFile = null;              // { name, bytes } of the file in the dialog
+  const selectedCard = () => { const sel = wb.selection(); return sel.parts.length === 1 && sel.parts[0].type === 'sdcard' ? sel.parts[0] : null; };
+  const baseName = (path) => path.slice(path.lastIndexOf('/') + 1) || 'file';
+  function saveBytes(name, bytes, type = 'application/octet-stream') {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([Uint8Array.from(bytes)], { type }));
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+  // Text when the bytes are text, otherwise the bytes in rows of sixteen.
+  function fileAsText(bytes) {
+    const TEXT_MAX = 400000, HEX_MAX = 16384;
+    const plain = bytes.every((c) => c === 9 || c === 10 || c === 13 || c >= 32);
+    if (plain) {
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bytes.slice(0, TEXT_MAX)));
+        return { text, note: bytes.length > TEXT_MAX ? `Only the first ${fileSize(TEXT_MAX)} are shown. Save as file has all of it.` : '' };
+      } catch (_) { /* not text after all */ }
     }
+    const rows = [];
+    for (let i = 0; i < Math.min(bytes.length, HEX_MAX); i += 16) {
+      const row = bytes.slice(i, i + 16);
+      rows.push(`${i.toString(16).padStart(6, '0')}  ${row.map((c) => c.toString(16).padStart(2, '0')).join(' ').padEnd(47)}  ${row.map((c) => (c >= 32 && c < 127 ? String.fromCharCode(c) : '.')).join('')}`);
+    }
+    return { text: rows.join('\n'), note: `This is not text, so its bytes are shown${bytes.length > HEX_MAX ? `, the first ${fileSize(HEX_MAX)} of them` : ''}.` };
+  }
+  function cardAction(t) {
+    const part = selectedCard();
+    if (!part) return;
+    const d = t.dataset, fs = cardFs(part);
+    const changed = () => { sim.touch(); renderInspectLiveNow(); scheduleSave(); };
+    if (d.cardAdd !== undefined) { cardInput.value = ''; cardInput.click(); return; }
+    if (!fs) return;
+    const file = (path) => { const e = fs.files.get(path); return e && !e.dir ? e : null; };
+    if (d.cardView !== undefined && file(d.cardView)) {
+      const bytes = file(d.cardView).data.slice();
+      const shown = fileAsText(bytes);
+      shownCardFile = { name: baseName(d.cardView), bytes };
+      $('#file-title').textContent = d.cardView;
+      $('#file-meta').textContent = `${fileSize(bytes.length)} on the card of ${wb.labels[part.id] || 'the module'}, as it is now.`;
+      $('#file-text').textContent = shown.text;
+      $('#file-note').textContent = shown.note;
+      showDialog(fileDialog, t.isConnected ? t : null);
+      $('#file-close').focus();
+    } else if (d.cardSave !== undefined && file(d.cardSave)) {
+      saveBytes(baseName(d.cardSave), file(d.cardSave).data);
+      toast(`Saved ${baseName(d.cardSave)}, where your browser keeps its downloads.`);
+    } else if (d.cardDel !== undefined) {
+      fs.drop(d.cardDel);
+      changed();
+    } else if (d.cardZip !== undefined) {
+      const files = fs.entries().filter(([, bytes]) => bytes !== null).map(([path, bytes]) => ({ name: path.slice(1), bytes }));
+      const name = `sd-card-${wb.labels[part.id] || part.id}.zip`;
+      saveBytes(name, PG.zip.pack(files), 'application/zip');
+      toast(`Saved as ${name}, where your browser keeps its downloads.`);
+    } else if (d.cardClear !== undefined) {
+      if (!window.confirm('Remove every file and folder from the card? This cannot be undone.')) return;
+      for (const [path] of fs.entries()) fs.drop(path);
+      changed();
+    }
+  }
+  cardInput.addEventListener('change', () => {
+    const part = selectedCard();
+    const picked = [...cardInput.files];
+    if (!part || !picked.length) return;
+    const fs = cardFs(part, true);
+    Promise.all(picked.map((f) => f.arrayBuffer().then((buf) => [f.name, new Uint8Array(buf)]))).then((list) => {
+      let added = 0;
+      const left = [];
+      for (const [name, bytes] of list) {
+        // a name the card and the page can both live with
+        const clean = name.replace(/[^\x21-\x7e]|[\/\\]/g, '_').slice(0, 120) || 'file';
+        if (fs.bytes + bytes.length > PG.runtime.CARD_MAX || !fs.add('/' + clean, bytes)) left.push(name);
+        else added++;
+      }
+      sim.touch();
+      renderInspectLiveNow();
+      scheduleSave();
+      toast(left.length
+        ? `${added ? `${added} file${added === 1 ? '' : 's'} added. ` : ''}Left out: ${left.join(', ')}. The simulated card takes 16 MB, and a file cannot have the name of a folder.`
+        : `${added} file${added === 1 ? ' is' : 's are'} on the card.`);
+    }, () => toast('The browser could not read the file.'));
+  });
+  $('#file-close').addEventListener('click', closeDialog);
+  $('#file-save').addEventListener('click', () => {
+    if (!shownCardFile) return;
+    saveBytes(shownCardFile.name, shownCardFile.bytes);
+    $('#file-note').textContent = `Saved as ${shownCardFile.name}, where your browser keeps its downloads.`;
   });
 
   /* ---------------------------------------------------------------- */
@@ -1326,7 +1972,7 @@ function start(hot, stored, kept) {
         text = c ? formatAmps(Math.abs(c.avg)) : '';
       } else if (sel.parts.length === 1) {
         const p = sel.parts[0], s = sim.simOf(p);
-        if (p.type === 'led') text = s.burned ? 'burned out' : formatAmps(s.i || 0);
+        if (p.type === 'led' || p.type === 'irled') text = s.burned ? 'burned out' : formatAmps(s.i || 0);
         else if (p.type === 'resistor') text = formatAmps(Math.abs(s.i || 0));
         else if (DEFS[p.type].cap) text = s.burst ? 'burst' : formatVolts(s.vc || 0);
         else if (p.type === 'servo') text = Math.round(s.angle || 0) + '°';
@@ -1590,13 +2236,13 @@ function start(hot, stored, kept) {
   // The bench has changed: boards may have come, gone or become another kind.
   function syncBoards() {
     const list = boards();
-    for (const [i, b] of list.entries()) if (!sketches.has(b.id)) sketches.set(b.id, freshSketch('ESP' + (i + 1)));
-    for (const chip of sim.chipList) sim.setBreakpoints(chip, breaksOf(chip.id));
+    for (const [i, b] of list.entries()) if (!sketches.has(b.id)) sketches.set(b.id, oneFile(freshSketch('ESP' + (i + 1))));
+    for (const chip of sim.chipList) sim.setBreakpoints(chip, breakList(chip.id));
     for (const id of [...compileErrors.keys()]) if (!sim.chip(id)) compileErrors.delete(id);
     for (const id of [...fwErrors.keys()]) if (!sim.chip(id)) fwErrors.delete(id);
     if (!sim.chip(curId) && list.length) {
       // the board whose sketch was in the editor is gone: its text is kept in case Undo brings it back
-      flush();
+      leaveFile();
       curId = list[0].id;
       showSketch();
     } else {
@@ -1642,7 +2288,7 @@ function start(hot, stored, kept) {
     try { localStorage.setItem(STORE_KEY + ':theme', root.dataset.theme); } catch (_) { /* optional */ }
   });
   $('#code-reset').addEventListener('click', () => {
-    const original = exampleCode(exampleId, curId);
+    const original = exampleFiles(exampleId, curId);
     if (original === null) return;
     if (hIndex >= 0) keepCodes();
     setCode(original);
@@ -1651,7 +2297,7 @@ function start(hot, stored, kept) {
   });
   $('#code-status').addEventListener('click', (e) => {
     const b = e.target.closest('[data-line]');
-    if (b) editor.goToLine(Number(b.dataset.line));
+    if (b) jumpTo(b.dataset.file, Number(b.dataset.line));
   });
 
   function updateStatus() {
@@ -1671,7 +2317,7 @@ function start(hot, stored, kept) {
     } else if (chip && chip.rt && state !== 'stopped') {
       const t = chip.rt.t / 1e6;
       detail = t < 100 ? t.toFixed(1) + ' s' : Math.round(t) + ' s';
-      if (chip.stopped && state === 'paused') detail = `line ${chip.stopped.line} · ${detail}`;
+      if (chip.stopped && state === 'paused') detail = `${chip.lineText(chip.stopped.line)} · ${detail}`;
       if (state === 'running' && sim.realSpeed < sim.speed * 0.8) detail += ` · ${sim.realSpeed.toFixed(2)}× real time`;
     }
     $('span', box).textContent = detail;
@@ -1728,19 +2374,21 @@ function start(hot, stored, kept) {
 
   const shareDialog = $('#share-dialog');
   const importDialog = $('#import-dialog');
-  const dialogOpen = () => !shareDialog.hidden || !importDialog.hidden;
+  const downloadDialog = $('#download-dialog');
+  const dialogs = [shareDialog, importDialog, downloadDialog, $('#file-dialog')];
+  const dialogOpen = () => dialogs.some((d) => !d.hidden);
   let dialogFrom = null;                 // the button that opened the dialog gets the focus back
   function showDialog(dialog, from) {
-    shareDialog.hidden = importDialog.hidden = true;
+    for (const d of dialogs) d.hidden = true;
     dialogFrom = from;
     dialog.hidden = false;
   }
   function closeDialog() {
-    shareDialog.hidden = importDialog.hidden = true;
+    for (const d of dialogs) d.hidden = true;
     if (dialogFrom) dialogFrom.focus();
     dialogFrom = null;
   }
-  for (const d of [shareDialog, importDialog]) d.addEventListener('pointerdown', (e) => { if (e.target === d) closeDialog(); });
+  for (const d of dialogs) d.addEventListener('pointerdown', (e) => { if (e.target === d) closeDialog(); });
 
   // Share: the bench as a link, as text and as a file. All three hold the same thing.
   let shareLink = '';
@@ -1757,6 +2405,11 @@ function start(hot, stored, kept) {
     $('#share-firmware').textContent = withFw.length
       ? `${withFw.map((b) => `${wb.labels[b.id] || 'The board'} runs the firmware file ${fwInfo.get(b.id).name}`).join(', ')}. Firmware files are not part of what is shared here: send ${withFw.length > 1 ? 'them' : 'the file'} along, to be loaded in the Code tab on the other side.`
       : '';
+    if (cardParts().some((p) => cardFs(p) && cardFs(p).files.size > 1)) {
+      $('#share-firmware').textContent += (withFw.length ? ' ' : '') + (data.cards
+        ? 'The files on the SD card are part of it.'
+        : 'The SD card holds more than 256 KB of files, so they are not part of what is shared: send the ones that matter along.');
+    }
     showDialog(shareDialog, $('#btn-share'));
     $('#share-copy-link').focus();
     storage.link(data).then((link) => {
@@ -1787,6 +2440,81 @@ function start(hot, stored, kept) {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
     $('#share-msg').textContent = `Saved as ${name}, where your browser keeps its downloads.`;
+  });
+
+  // Download: the sketch files of the boards as one .zip archive, a folder for each board.
+  // A board that is unticked stays unticked until the page is reloaded.
+  const downloadSkip = new Set();        // ids of the boards whose files are left out
+  let downloadSets = [];                 // what the list offers: [{ id, label, folder, files: [{ name, text }] }]
+
+  // The folders the archive would hold. As the Arduino IDE wants it, the sketch itself is
+  // named after its folder: ESP1/ESP1.ino. Its other files keep their names.
+  function downloadFolders() {
+    const codes = allCodes();
+    const taken = new Set();
+    return boards().map((b) => {
+      const label = wb.labels[b.id] || 'ESP';
+      const files = codes[b.id];
+      const others = new Set(files.slice(1).map((f) => f.name.toLowerCase()));
+      const base = label.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^[_-]+/, '') || 'board';
+      let folder = base;
+      for (let n = 2; taken.has(folder.toLowerCase()) || others.has(folder.toLowerCase() + '.ino'); n++) folder = base + '_' + n;
+      taken.add(folder.toLowerCase());
+      return {
+        id: b.id, label, folder, type: BOARDS[b.type].name,
+        files: files.map((f, i) => ({ name: folder + '/' + (i ? f.name : folder + '.ino'), text: f.code })),
+      };
+    });
+  }
+
+  function renderDownload() {
+    const picked = downloadSets.filter((s) => !downloadSkip.has(s.id));
+    const count = picked.reduce((n, s) => n + s.files.length, 0);
+    $('#download-list').innerHTML = downloadSets.map((s) => {
+      const on = !downloadSkip.has(s.id);
+      return `<li class="${on ? '' : 'off'}"><label><input type="checkbox" data-board="${esc(s.id)}"${on ? ' checked' : ''}>`
+        + `<span class="dl-board"><b>${esc(s.label)}</b> ${esc(s.type)}</span>`
+        + `<span class="dl-files">${s.files.map((f) => esc(f.name)).join('<br>')}</span></label></li>`;
+    }).join('') || '<li class="none">There is no board on the bench.</li>';
+    const go = $('#download-go');
+    go.disabled = !count;
+    go.textContent = count ? `Download ${count} ${count === 1 ? 'file' : 'files'}` : 'Download';
+    const withFw = picked.filter((s) => usesFirmware(s.id) && fwInfo.get(s.id).hash);
+    $('#download-note').textContent = withFw.length
+      ? `${withFw.map((s) => `${s.label} runs the firmware file ${fwInfo.get(s.id).name}`).join(', ')}. The archive holds the sketch of ${withFw.length > 1 ? 'these boards' : 'this board'}, not the firmware file.`
+      : '';
+  }
+
+  $('#btn-download').addEventListener('click', () => {
+    downloadSets = downloadFolders();
+    for (const id of [...downloadSkip]) if (!downloadSets.some((s) => s.id === id)) downloadSkip.delete(id);
+    $('#download-msg').textContent = '';
+    renderDownload();
+    showDialog(downloadDialog, $('#btn-download'));
+    ($('#download-go').disabled ? $('#download-close') : $('#download-go')).focus();
+  });
+  $('#download-list').addEventListener('change', (e) => {
+    const id = e.target.dataset.board;
+    if (!id) return;
+    if (e.target.checked) downloadSkip.delete(id); else downloadSkip.add(id);
+    $('#download-msg').textContent = '';
+    renderDownload();
+    const box = $$('#download-list input').find((el) => el.dataset.board === id);
+    if (box) box.focus();
+  });
+  $('#download-close').addEventListener('click', closeDialog);
+  $('#download-go').addEventListener('click', () => {
+    const picked = downloadSets.filter((s) => !downloadSkip.has(s.id));
+    if (!picked.length) return;
+    const name = 'blinkbench-' + (exampleId || 'bench') + '.zip';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([PG.zip.pack(picked.flatMap((s) => s.files))], { type: 'application/zip' }));
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    $('#download-msg').textContent = `Saved as ${name}, where your browser keeps its downloads.`;
   });
 
   // Import: a share link, the text of a bench, or a file with that text in it.
@@ -1849,7 +2577,7 @@ function start(hot, stored, kept) {
     if (hIndex >= 0) keepCodes();
     stop();
     exampleId = exampleOf(data);
-    place(data.parts, data.wires, codesOf(data), data.scale, data.firmware);
+    place(data.parts, data.wires, codesOf(data), data.scale, data.firmware, data.cards, data.tags);
     wb.fit();
     renderExampleList();
     renderInspect();
@@ -1916,16 +2644,13 @@ function start(hot, stored, kept) {
     }
     flushSerial();
 
-    if (audio.enabled) {
-      const list = [];
-      if (sim.state === 'running') for (const p of project.parts) if (p.type === 'buzzer') { const s = sim.simOf(p); list.push({ id: p.id, freq: s.freq || 0, vol: s.vol || 0 }); }
-      audio.update(list);
-    }
+    audio.update(sim, project.parts);
 
     // a sketch has just stopped at a breakpoint or after a step: show that board and the line
     const hit = sim.state === 'paused' ? sim.chipList.find((c) => c.stopped) : null;
     if (hit && hit.stopped !== shownStop) {
       setCurrent(hit.id);
+      showFile(hit.where(hit.stopped.line).file);
       if (sideTab !== 'code') setSide('code');
       stateChanged = true;
     }
@@ -1937,10 +2662,12 @@ function start(hot, stored, kept) {
     net.update(consoleTab === 'network');
 
     if (sideTab === 'code') {
-      const pausedAt = state === 'paused' && chip.rt ? (chip.stopped ? chip.stopped.line : chip.rt.L) : null;
+      // a place in the running sketch is a line of the editor only when it is in the file shown there
+      const here = (pos) => { const at = pos ? chip.where(pos) : null; return at && at.file === shownFile.get(curId) ? at.line : null; };
+      const pausedAt = state === 'paused' && chip.rt ? here(chip.stopped ? chip.stopped.line : chip.rt.L) : null;
       editor.setStopLine(pausedAt);
       if (pausedAt || ++execTick % 4 === 0) {
-        editor.setExecLine(state === 'running' || state === 'paused' ? chip.rt && chip.rt.L : state === 'crashed' ? chip.crashLine : state === 'sleeping' && chip.sleep ? chip.sleep.line : null);
+        editor.setExecLine(here(state === 'running' || state === 'paused' ? chip.rt && chip.rt.L : state === 'crashed' ? chip.crashLine : state === 'sleeping' && chip.sleep ? chip.sleep.line : null));
       }
     }
 
@@ -1953,6 +2680,7 @@ function start(hot, stored, kept) {
       refreshProblems(false);
       updateCtxRead();
       renderInspectLiveNow();
+      watchCards();
       if (sideTab === 'code') renderVars();
       if (consoleTab === 'pins') renderPins();
     }
@@ -1966,6 +2694,8 @@ function start(hot, stored, kept) {
   try {
     const theme = localStorage.getItem(STORE_KEY + ':theme');
     if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+    const baud = Number(localStorage.getItem(STORE_KEY + ':baud'));
+    if ([...$('#serial-baud').options].some((o) => Number(o.value) === baud)) setMonitorBaud(baud, false);
   } catch (_) { /* optional */ }
 
   renderPalette();
@@ -1977,7 +2707,7 @@ function start(hot, stored, kept) {
   const savedOk = saved && !validProject(saved);
   if (savedOk) {
     exampleId = exampleOf(saved);
-    place(saved.parts, saved.wires, codesOf(saved), saved.scale, saved.firmware);
+    place(saved.parts, saved.wires, codesOf(saved), saved.scale, saved.firmware, saved.cards, saved.tags);
     renderExampleList();
     renderInspect();
     run();

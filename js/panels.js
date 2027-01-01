@@ -7,7 +7,7 @@
 
 const { DEFS, describeHole, formatAmps, formatVolts, formatOhms, pinById, LED_COLORS, isBoardPart, THERMAL, AMBIENT, formatTemp, formatWatts } = PG.parts;
 const { thumbnail } = PG.art;
-const { EXAMPLES, EXAMPLE_GROUPS } = PG.examples;
+const { EXAMPLES, EXAMPLE_GROUPS, buildExample } = PG.examples;
 const { PART_DOCS } = PG.partdocs;
 const BRD = PG.board;
 const { FUNCS, CLASSES } = PG.api;
@@ -21,24 +21,69 @@ const codeBlock = (code) => `<pre class="code"><code>${highlight(code)}</code></
 /* Examples                                                           */
 /* ------------------------------------------------------------------ */
 
-function renderExamples(currentId) {
-  let html = `
+// The kinds of part an example puts on the bench, for the search.
+// A board is among them only where there is more than one, which is then the point of it.
+const exampleParts = new Map();
+function partsOf(x) {
+  if (!exampleParts.has(x.id)) {
+    const parts = buildExample(x).parts;
+    const boards = parts.filter(isBoardPart).length;
+    exampleParts.set(x.id, [...new Set(parts.filter((p) => boards > 1 || !isBoardPart(p)).map((p) => p.type))]);
+  }
+  return exampleParts.get(x.id);
+}
+
+// what the search looks through, in lower case
+const exampleText = new Map();
+function textOf(x) {
+  if (!exampleText.has(x.id)) {
+    const group = EXAMPLE_GROUPS.find((g) => g.id === x.group);
+    exampleText.set(x.id, [x.title, x.about, group ? group.name : '', x.board ? BRD.BOARDS[x.board].name : '', ...partsOf(x).map((t) => DEFS[t].name)].join(' ').toLowerCase());
+  }
+  return exampleText.get(x.id);
+}
+
+function exampleRow(x, currentId, tag) {
+  const cur = x.id === currentId;
+  return `<li><button class="example-card${cur ? ' current' : ''}" data-example="${x.id}" title="${esc(x.about)}">
+    <span class="txt"><b>${esc(x.title)}</b><small>${esc(x.about)}</small>${x.board ? `<small class="on-board">Board: ${esc(BRD.BOARDS[x.board].name)}</small>` : ''}</span>
+    ${cur ? '<span class="tag">on the bench</span>' : tag ? `<span class="tag dim">${esc(tag)}</span>` : ''}
+  </button></li>`;
+}
+
+// The frame of the tab. The list below the search field is renderExampleItems().
+function renderExamples() {
+  return `
     <div class="pane-head">
       <h2>Examples</h2>
-      <p>${EXAMPLES.length} ready-made benches, each with its wiring and a sketch. Click one to put it on the bench and run it. It replaces what is there; Undo brings that back.</p>
-      <button class="btn" data-empty title="Clear the bench: only the board stays, with a fresh sketch">New empty bench</button>
-    </div>`;
+      <p>Click one to put it on the bench and run it. Undo brings the old bench back.</p>
+      <div class="ex-tools">
+        <input type="search" id="ex-find" placeholder="Find among ${EXAMPLES.length} examples: servo, OLED, WiFi" aria-label="Find an example" autocomplete="off" spellcheck="false">
+        <button class="btn" data-empty title="Clear the bench: only the board stays, with a fresh sketch">New empty bench</button>
+      </div>
+    </div>
+    <div id="ex-list"></div>`;
+}
+
+// query: what was typed into the search field. open: the id of the group that is unfolded.
+function renderExampleItems(currentId, query, open) {
+  const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length) {
+    // a search: one list across the groups
+    const found = EXAMPLES.filter((x) => words.every((w) => textOf(x).includes(w)));
+    if (!found.length) return `<p class="ex-none">No example matches “${esc(query.trim())}”.</p>`;
+    const name = (x) => (EXAMPLE_GROUPS.find((g) => g.id === x.group) || { name: '' }).name;
+    return `<ul class="example-list found">${found.map((x) => exampleRow(x, currentId, name(x))).join('')}</ul>`;
+  }
+  let html = '';
   for (const g of EXAMPLE_GROUPS) {
     const items = EXAMPLES.filter((x) => x.group === g.id);
     if (!items.length) continue;
-    html += `<h3 class="group">${esc(g.name)}</h3><ul class="example-list">`;
-    for (const x of items) {
-      html += `<li><button class="example-card${x.id === currentId ? ' current' : ''}" data-example="${x.id}">
-        <span class="txt"><b>${esc(x.title)}</b><small>${esc(x.about)}</small>${x.board ? `<small class="on-board">Board: ${esc(BRD.BOARDS[x.board].name)}</small>` : ''}</span>
-        ${x.id === currentId ? '<span class="tag">on the bench</span>' : ''}
-      </button></li>`;
-    }
-    html += '</ul>';
+    const here = items.some((x) => x.id === currentId);
+    html += `<details class="ex-group${here ? ' has-current' : ''}" name="ex-group" data-group="${g.id}"${g.id === open ? ' open' : ''}>
+      <summary><span class="ex-name">${esc(g.name)}</span><span class="ex-count">${items.length}</span></summary>
+      <ul class="example-list">${items.map((x) => exampleRow(x, currentId)).join('')}</ul>
+    </details>`;
   }
   return html;
 }
@@ -47,9 +92,11 @@ function renderExamples(currentId) {
 /* Inspect                                                            */
 /* ------------------------------------------------------------------ */
 
-const volts = (pv) => {
+// quiet: a data output on a bus, which lets go of its line while its part is not spoken to
+const volts = (pv, quiet) => {
   if (!pv) return '<span class="dim">not connected</span>';
   if (pv.v === null) return '<span class="dim">not connected</span>';
+  if (pv.floating && quiet) return '<span class="dim">silent: nobody is talking to the part right now</span>';
   return `<b class="num">${formatVolts(pv.v)}</b>${pv.floating ? ' <span class="chip warn">floating</span>' : ''}`;
 };
 
@@ -89,6 +136,7 @@ function renderInspectPart(part, label) {
       </div>
     </div>
     <div id="inspect-live" class="live"></div>`;
+  if (part.type === 'sdcard') html += '<div id="inspect-card"></div>';
   if (def.board) html += boardFacts(def.board);
   if (doc.what) html += `<h4>What it is</h4>${doc.what.map((p) => `<p>${esc(p)}</p>`).join('')}`;
   if (doc.wiring) {
@@ -121,6 +169,35 @@ function boardFacts(b) {
     <p class="dim">Another kind of board in its place: <b>Model</b>, in the bar above the bench. One more board next to it: <b>Boards</b>, at the top of the parts list. Each board has a sketch of its own. Select a board and the editor shows its sketch; the list above the editor switches between them too.</p>`;
 }
 
+const fileSize = (n) => (n < 2000 ? `${n} byte${n === 1 ? '' : 's'}` : n < 2e6 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+
+// What is on the card of an SD module, with what can be done to it. It is there whether a
+// sketch runs or not. fs: the card's CardFs or null; kept: whether it is saved with the bench.
+function renderCard(part, fs, kept) {
+  const list = fs ? [...fs.files].filter(([k]) => k !== '/') : [];
+  const SHOWN = 60;
+  let html = `<h4>On the card</h4>`;
+  if (list.length) {
+    html += `<table class="kv card-files"><tbody>${list.slice(0, SHOWN).map(([k, e]) => `<tr><th><code>${esc(k)}${e.dir ? '/' : ''}</code></th><td>${e.dir
+      ? '<span class="dim">folder</span>'
+      : `<span class="dim">${fileSize(e.data.length)}</span>`}<span class="file-acts">${e.dir ? '' : `<button class="link" data-card-view="${esc(k)}">View</button><button class="link" data-card-save="${esc(k)}">Save</button>`}<button class="link" data-card-del="${esc(k)}">Remove</button></span></td></tr>`).join('')}</tbody></table>`;
+    if (list.length > SHOWN) html += `<p class="dim">And ${list.length - SHOWN} more.</p>`;
+    const last = fs.last && fs.files.get(fs.last);
+    if (last && !last.dir && last.data.length) {
+      // the end of the file that was written last, as text: what a logger has just added
+      const tail = last.data.slice(-240).map((c) => (c === 10 || (c >= 32 && c < 127) ? String.fromCharCode(c) : c === 13 ? '' : '·')).join('');
+      html += `<p class="card-tail">The end of <code>${esc(fs.last)}</code>, which was written last:</p><pre class="file-tail">${esc(tail)}</pre>`;
+    }
+  } else html += '<p class="dim">The card is empty. A sketch makes files on it with SD.open(); Add files puts files from this computer on it.</p>';
+  html += `<div class="row"><button class="btn small" data-card-add title="Put files from this computer on the card">Add files…</button>${list.some(([, e]) => !e.dir)
+    ? '<button class="btn small" data-card-zip title="All files of the card in one .zip archive">Save all as .zip</button>' : ''}${list.length
+    ? '<button class="btn small" data-card-clear>Empty the card</button>' : ''}</div>`;
+  if (list.length) html += kept
+    ? '<p class="dim">The card is kept with the bench: it is still there after the page is reloaded, and it travels with Share.</p>'
+    : '<p class="dim">The card holds more than is kept with the bench (256 KB), so after the page is reloaded it is empty, and Share leaves it out. Save the files you need.</p>';
+  return html;
+}
+
 // Rows of measured values for the selected part. Returns [[label, html], ...].
 function readout(part, s, sim) {
   const rows = [];
@@ -134,12 +211,14 @@ function readout(part, s, sim) {
     rows.push(['Temperature', `<b class="num">${formatTemp(t)}</b>${mark} <span class="dim">gives up at ${th.max} °C</span>`]);
   };
   switch (part.type) {
-    case 'led': {
+    case 'led':
+    case 'irled': {
       rows.push(['Current', `<b class="num">${formatAmps(s.i || 0)}</b>${s.peak > (s.i || 0) * 1.05 + 1e-5 ? ` average, ${formatAmps(s.peak)} peak` : ''}`]);
       const d = drop('A', 'K');
       if (d !== null) rows.push(['Voltage across', `<b class="num">${formatVolts(d)}</b>`]);
       temp();
       rows.push(['State', s.burned ? '<span class="chip err">burned out</span>' : s.reversed ? '<span class="chip warn">reversed</span>' : state(s.bright > 0.02, 'lit', 'dark')]);
+      if (part.type === 'irled') rows.push(['Sent', s.marks ? `<b class="num">${s.marks}</b> <span class="dim">flashes at a carrier frequency, which is what a receiver sees</span>` : '<span class="dim">nothing yet: steady light means nothing to an IR receiver</span>']);
       break;
     }
     case 'rgbled': {
@@ -216,6 +295,176 @@ function readout(part, s, sim) {
       const sda = (s.sda || []).find((a) => (s.scl || []).some((b) => b.chip === a.chip));
       const scl = sda && s.scl.find((b) => b.chip === sda.chip);
       rows.push(['I2C', `address <b class="num">${addr}</b>${sda ? ` <span class="dim">SDA GPIO${sda.gpio}, SCL ${esc(scl.name)}</span>` : ' <span class="dim">bus not wired</span>'}`]);
+      break;
+    }
+    case 'mpu6050':
+    case 'bme280':
+    case 'ds3231': {
+      rows.push(['Power', s.fried ? '<span class="chip err">destroyed by 5 V</span>' : state(!!s.powered, 'ok', 'off')]);
+      const addr = '0x' + DEFS[part.type].i2c(part, s).toString(16).toUpperCase();
+      const sda = (s.sda || []).find((a) => (s.scl || []).some((b) => b.chip === a.chip));
+      const scl = sda && s.scl.find((b) => b.chip === sda.chip);
+      rows.push(['I2C', `address <b class="num">${addr}</b>${sda ? ` <span class="dim">SDA GPIO${sda.gpio}, SCL ${esc(scl.name)}</span>` : ' <span class="dim">bus not wired</span>'}`]);
+      if (part.type === 'mpu6050') {
+        const d = s.dev, m = d && s.powered ? d.measure() : null;
+        if (d && s.powered) rows.push(['Chip', d.asleep ? '<span class="chip">asleep</span> <span class="dim">until register 0x6B is cleared</span>' : '<span class="chip ok">measuring</span>']);
+        if (m) {
+          rows.push(['Acceleration', `<b class="num">${m.a.map((v) => v.toFixed(2)).join(' / ')} g</b> <span class="dim">x / y / z</span>`]);
+          rows.push(['Rotation', `<b class="num">${m.g.map((v) => v.toFixed(0)).join(' / ')} °/s</b>`]);
+        }
+        if (s.shaking) rows.push(['Motion', '<span class="chip warn">shaken</span>']);
+      } else if (part.type === 'bme280') {
+        rows.push(['Air around it', `<b class="num">${Number(part.props.temperature).toFixed(1)} °C</b>, <b class="num">${part.props.humidity} %</b>, <b class="num">${part.props.pressure} hPa</b>`]);
+      } else {
+        const d = s.dev, ck = s.clock;
+        if (d && s.sec !== undefined) rows.push(['Time', `<b class="num">${esc(PG.sensors.clockText(s.sec * 1000))}</b>`]);
+        rows.push(['Coin cell', part.props.battery !== false ? '<span class="chip ok">fitted</span> <span class="dim">keeps the time without supply</span>' : '<span class="chip">none</span> <span class="dim">the time is lost when the supply goes</span>']);
+        if (ck && ck.lost) rows.push(['Oscillator', '<span class="chip warn">has stopped</span> <span class="dim">rtc.lostPower() is true until the clock is set</span>']);
+        if (d && s.powered) rows.push(['SQW', (d.ctrl & 0x1C) === 0 ? '<b>1 Hz</b> square wave' : d.ctrl & 4 ? state(!!s.sqw, 'LOW: alarm', 'HIGH') : `<b>${[1, 1.024, 4.096, 8.192][(d.ctrl >> 3) & 3]} kHz</b> square wave`]);
+      }
+      break;
+    }
+    case 'keypad': {
+      const K = PG.parts.KEYPAD, held = [];
+      for (let i = 0; i < 16; i++) if ((s.down || 0) & (1 << i)) held.push(`<b>${esc(K.keys[i >> 2][i & 3])}</b> <span class="dim">joins row ${(i >> 2) + 1} and column ${(i & 3) + 1}</span>`);
+      rows.push(['Key held', held.length ? held.join(', ') : '<span class="dim">none</span>']);
+      break;
+    }
+    case 'sevenseg': {
+      const names = PG.parts.SEGMENTS;
+      const on = names.filter((_, i) => (s.lit ? s.lit[i] : 0) > 0.02);
+      rows.push(['Kind', `<b>common ${part.props.common === 'anode' ? 'anode' : 'cathode'}</b> <span class="dim">a segment lights while its pin is ${part.props.common === 'anode' ? 'LOW' : 'HIGH'}</span>`]);
+      rows.push(['Lit', on.length ? `<b>${on.join(' ')}</b>` : '<span class="dim">nothing</span>']);
+      const total = (s.cur || []).reduce((a, b) => a + b, 0);
+      if (total > 1e-6) rows.push(['Current', `<b class="num">${formatAmps(total)}</b> <span class="dim">through the common leg, ${formatAmps(Math.max(...s.cur))} in the brightest segment</span>`]);
+      const dead = names.filter((_, i) => s.seg && s.seg[i].burned);
+      if (dead.length) rows.push(['State', `<span class="chip err">burned out: ${dead.join(' ')}</span>`]);
+      else if (s.reversed) rows.push(['State', '<span class="chip warn">wired for the other kind</span>']);
+      break;
+    }
+    case 'tm1637': {
+      rows.push(['Power', state(!!s.powered, 'ok', 'off')]);
+      if (s.powered) rows.push(['Supply current', `<b class="num">${formatAmps(s.amps || 0)}</b>`]);
+      const m = s.model;
+      rows.push(['Display', m ? `<span class="chip ok">driven</span> <span class="dim">CLK GPIO${s.tm.clk}, DIO GPIO${s.tm.dio}</span>` : s.tm ? `<span class="chip warn">nothing shown</span> <span class="dim">${esc(s.why)}</span>` : '<span class="dim">no TM1637Display in a sketch has its CLK pin here</span>']);
+      if (m) rows.push(['Brightness', m.on ? `<b class="num">${m.bright}</b> <span class="dim">of 7</span>` : '<span class="dim">switched off by setBrightness()</span>']);
+      break;
+    }
+    case 'stepper': {
+      rows.push(['Power', state(!!s.powered, 'ok', 'needs 5 V')]);
+      if (s.powered) rows.push(['Supply current', `<b class="num">${formatAmps(s.amps || 0)}</b> <span class="dim">about 100 mA for every coil that is on</span>`]);
+      const coils = [0, 1, 2, 3].filter((i) => ((s.mask || 0) >> i) & 1).map((i) => 'IN' + (i + 1));
+      rows.push(['Coils on', coils.length ? `<b>${coils.join(' ')}</b>` : '<span class="dim">none: the shaft is held by the gearbox alone</span>']);
+      rows.push(['Shaft', `<b class="num">${(s.angle || 0).toFixed(1)}°</b> <span class="dim">${Math.round((s.rotor || 0) / 2)} steps from where it started</span>`]);
+      rows.push(['Speed', Math.abs(s.rpm || 0) >= 0.05 ? `<b class="num">${Math.abs(s.rpm).toFixed(1)}</b> turns a minute, ${s.rpm > 0 ? 'clockwise' : 'anticlockwise'}` : '<span class="dim">standing still</span>']);
+      if (s.lost) rows.push(['Steps', '<span class="chip warn">lost some</span> <span class="dim">the coils changed faster than the rotor could follow</span>']);
+      break;
+    }
+    case 'hc595': {
+      const bits = (v) => (v || 0).toString(2).padStart(8, '0');
+      rows.push(['Power', state(!!s.powered, 'ok', 'off')]);
+      rows.push(['Outputs', !s.powered ? '<span class="dim">off</span>' : s.oe
+        ? `<b class="num">${bits(s.out)}</b> <span class="dim">Q7 on the left, Q0 on the right; 0x${(s.out || 0).toString(16).toUpperCase().padStart(2, '0')}</span>`
+        : '<span class="chip warn">let go</span> <span class="dim">OE is not LOW</span>']);
+      if (s.powered) {
+        rows.push(['Shifted in', `<b class="num">${bits(s.sr)}</b> <span class="dim">${s.reset ? 'held at zero: MR is not HIGH' : s.sr === s.out ? 'the same as the outputs' : 'reaches the outputs at the next rising edge of STCP'}</span>`]);
+        rows.push(['Q7S', `<b class="num">${s.q7s ? 'HIGH' : 'LOW'}</b>`]);
+        if (s.amps > 0.0005) rows.push(['Output current', `<b class="num">${formatAmps(s.amps)}</b> <span class="dim">of 70 mA for the whole chip</span>`]);
+      }
+      break;
+    }
+    case 'max7219': {
+      rows.push(['Power', state(!!s.powered, 'ok', 'needs 5 V')]);
+      if (s.powered) {
+        const lit = s.test ? 64 : s.shut ? 0 : PG.parts.MATRIX.lit(s);
+        rows.push(['Display', s.test ? '<span class="chip warn">display test</span> <span class="dim">all LEDs on at full brightness</span>'
+          : s.shut ? '<span class="dim">asleep: the chip waits for shutdown(0, false)</span>'
+            : `<b class="num">${lit}</b> of 64 LEDs lit, brightness <b class="num">${s.bright}</b> <span class="dim">of 15</span>`]);
+        if (!s.shut && s.limit < 7) rows.push(['Rows driven', `<b class="num">${s.limit + 1}</b> <span class="dim">of 8: the scan limit</span>`]);
+        rows.push(['Supply current', `<b class="num">${formatAmps(s.amps || 0)}</b>`]);
+        rows.push(['Taken in', `<b class="num">${s.words || 0}</b> <span class="dim">times 16 bits at a rising CS</span>`]);
+      }
+      break;
+    }
+    case 'irrecv': {
+      rows.push(['Power', state(!!s.powered, 'ok', 'off')]);
+      const f = s.last, hex = (v) => '0x' + v.toString(16).toUpperCase().padStart(2, '0');
+      const key = f && !f.unknown ? PG.parts.IR.keys.find((k) => k.cmd === f.command) : null;
+      rows.push(['Last seen', !f ? '<span class="dim">nothing yet: press a key on an IR remote control</span>'
+        : f.unknown ? `<span class="dim">a code that fits no protocol,</span> <b class="num">${f.marks}</b> <span class="dim">marks and spaces</span>`
+        : `<b>${esc(PG.sensors.irCode.PROTOCOLS[f.protocol].name)}</b><span class="dim">, address</span> <b class="num">${hex(f.address)}</b><span class="dim">, command</span> <b class="num">${hex(f.command)}</b>${key ? ` <span class="dim">(${esc(key.label)} on the remote)</span>` : ''}${f.repeat ? ' <span class="dim">held down</span>' : ''}`]);
+      if (s.count) rows.push(['Frames', `<b class="num">${s.count}</b>`]);
+      break;
+    }
+    case 'irremote': {
+      const key = s.key >= 0 ? PG.parts.IR.keys[s.key] : null;
+      const kind = PG.parts.IR.remotes[part.props.protocol] ? part.props.protocol : 'nec';
+      const proto = PG.sensors.irCode.PROTOCOLS[kind];
+      rows.push(['Key', key ? `<b>${esc(key.label)}</b> <span class="dim">command</span> <b class="num">0x${key.cmd.toString(16).toUpperCase().padStart(2, '0')}</b>` : '<span class="dim">none pressed</span>']);
+      rows.push(['Sends', `<b>${esc(proto.name)}</b><span class="dim">, address</span> <b class="num">0x${PG.parts.IR.remotes[kind].address.toString(16).toUpperCase().padStart(2, '0')}</b><span class="dim">, at ${proto.khz} kHz, again every ${Math.round(proto.period / 1000)} ms while a key is held</span>`]);
+      if (s.sent) rows.push(['Frames sent', `<b class="num">${s.sent}</b>`]);
+      break;
+    }
+    case 'rc522': {
+      rows.push(['Power', s.fried ? '<span class="chip err">destroyed by more than 3.6 V</span>' : state(!!s.powered, 'ok', 'needs 3.3 V')]);
+      rows.push(['MFRC522 library', s.lib && !s.why ? '<span class="chip ok">talking to it</span>' : s.lib ? `<span class="chip warn">no answer</span> <span class="dim">${esc(s.why)}</span>` : '<span class="dim">not started: PCD_Init() has not run</span>']);
+      const on = part.props.present === true || s.held;
+      const tag = PG.sensors.tagOf(part, s);
+      rows.push(['Tag', `${part.props.tag === 'fob' ? 'Blue key fob' : 'White card'}, ${on ? '<b>on the reader</b>' : '<span class="dim">not on the reader: hold the mouse down on the antenna, or tick the box</span>'}`]);
+      rows.push(['Its number', `<b class="num">${tag.uidText()}</b> <span class="dim">MIFARE Classic 1K</span>`]);
+      if (s.reads) rows.push(['Read', `<b class="num">${s.reads}</b> <span class="dim">times</span>`]);
+      if (tag.writes) {
+        const dead = [];
+        for (let sector = 0; sector < 16; sector++) if (!tag.bits(sector * 4 + 3).ok) dead.push(sector);
+        rows.push(['Written to', `<span class="dim">by a sketch, and saved with the bench.</span> <button class="link" data-tag-reset title="A blank tag with the same number: every block empty, both keys FF FF FF FF FF FF">Reset the tag</button>`]);
+        if (dead.length) rows.push(['Locked', `<span class="chip warn">sector ${dead.join(', ')}</span> <span class="dim">its access bits are not valid</span>`]);
+      }
+      break;
+    }
+    case 'l298n': {
+      rows.push(['Power', s.burned ? '<span class="chip err">burned out</span>' : state(!!s.powered, 'ok', (s.vs || 0) < 4.5 ? 'needs 5 V or more at +12V' : 'needs 5 V at +5V')]);
+      rows.push(['Motor supply', `<b class="num">${formatVolts(s.vs || 0)}</b> <span class="dim">the chip keeps about 2 V of it</span>`]);
+      rows.push(['+5V', `<b class="num">${formatVolts(s.v5 || 0)}</b>`]);
+      const pct = (x) => `${Math.round(x * 100)} %`;
+      for (const ch of [0, 1]) {
+        const a = s.in[ch * 2], b = s.in[ch * 2 + 1], en = s.en[ch];
+        const what = !s.powered ? '<span class="dim">off</span>'
+          : en <= 0 ? '<span class="dim">off: its enable pin is not HIGH</span>'
+            : Math.abs(a - b) < 0.01 ? `<span class="dim">braking: both inputs ${a > 0.5 ? 'HIGH' : 'LOW'}</span>`
+              : `<b>${a > b ? 'forwards' : 'backwards'}</b>${en < 0.995 || Math.abs(a - b) < 0.995 ? ` at <b class="num">${pct(en * Math.abs(a - b))}</b>` : ''}, <b class="num">${formatAmps(Math.abs(s.cur[ch * 2] || 0))}</b>`;
+        rows.push([`Motor ${ch ? 'B' : 'A'}`, what]);
+      }
+      temp();
+      break;
+    }
+    case 'ds18b20': {
+      rows.push(['Power', s.fried ? '<span class="chip err">destroyed: it was in backwards</span>' : state(!!s.powered, 'ok', 'off')]);
+      rows.push(['Around it', `<b class="num">${Number(part.props.temperature).toFixed(1)} °C</b>`]);
+      const d = s.dev;
+      if (d) {
+        rows.push(['Address', `<b class="num">${Array.from(d.rom, (b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ')}</b>`]);
+        if (s.powered) rows.push(['Last measurement', `<b class="num">${((d.raw << 16 >> 16) / 16).toFixed(d.bits - 8)} °C</b> <span class="dim">at ${d.bits} bits${d.raw === 85 * 16 ? '; 85 °C is what the chip holds before its first one' : ''}</span>`]);
+      }
+      const dq = (s.dq || [])[0];
+      rows.push(['Data line', dq ? `<b>${esc(dq.name)}</b>` : '<span class="dim">no GPIO connected</span>']);
+      break;
+    }
+    case 'sdcard': {
+      rows.push(['Power', state(!!s.powered, 'ok', 'off')]);
+      rows.push(['Card', part.props.card === false ? '<span class="chip">none in the slot</span>' : `<b>${Number(part.props.size) || 8} GB</b>`]);
+      rows.push(['SD library', s.sd && !s.why ? (s.sd.mounted ? `<span class="chip ok">card found</span> <span class="dim">CS GPIO${s.sd.cs}</span>` : '<span class="chip">SD.begin() has not found it</span>') : s.sd ? `<span class="chip warn">no answer</span> <span class="dim">${esc(s.why)}</span>` : '<span class="dim">no SD.begin() with its CS pin</span>']);
+      break;
+    }
+    case 'encoder':
+      rows.push(['Position', `<b class="num">${s.pos || 0}</b> <span class="dim">clicks since the start, clockwise counts up</span>`]);
+      rows.push(['Contacts', `CLK ${state(!!(PG.parts.ENCODER_PHASES[s.phase] || [0])[0], 'closed', 'open')} DT ${state(!!(PG.parts.ENCODER_PHASES[s.phase] || [0, 0])[1], 'closed', 'open')}`]);
+      rows.push(['Button', state(!!s.pressed, 'pressed', 'released')]);
+      break;
+    case 'tft': {
+      rows.push(['Power', state(!!s.powered, 'ok', 'needs 3.3 V')]);
+      rows.push(['Backlight', s.lit ? `<b class="num">${Math.round(s.lit * 100)} %</b>` : '<span class="dim">off: LED pin is not HIGH</span>']);
+      rows.push(['Display', s.tft && !s.why ? `<span class="chip ok">driven</span> <span class="dim">CS GPIO${s.tft.cs}, DC GPIO${s.tft.dc}</span>` : s.tft ? `<span class="chip warn">no picture</span> <span class="dim">${esc(s.why)}</span>` : '<span class="dim">no sketch has started it</span>']);
+      rows.push(['Touch', s.touch ? `<b class="num">x ${s.touch.x}, y ${s.touch.y}</b> <span class="dim">pixels from the corner opposite the pins</span>` : '<span class="dim">not touched</span>']);
       break;
     }
     case 'joystick': {
@@ -366,7 +615,7 @@ function renderInspectLive(part, sim) {
   const s = sim.simOf(part);
   let html = '<table class="kv"><tbody>';
   for (const [k, v] of readout(part, s, sim)) html += `<tr><th>${k}</th><td>${v}</td></tr>`;
-  for (const pin of def.pins) html += `<tr><th>${esc(pin.label || pin.id)}</th><td>${volts(sim.pinVoltage(part, pin.id))}</td></tr>`;
+  for (const pin of def.pins) html += `<tr><th>${esc(pin.label || pin.id)}</th><td>${volts(sim.pinVoltage(part, pin.id), pin.quiet)}</td></tr>`;
   return html + '</tbody></table>';
 }
 
@@ -539,6 +788,7 @@ const SHORTCUTS = [
   ['Ctrl + Enter', 'Compile the sketch and run it'],
   ['F8', 'Pause the sketch, or let a paused one run on'],
   ['F9', 'In the editor: set or remove a breakpoint on the line of the cursor'],
+  ['F2', 'On the name of a file above the editor: rename the file'],
   ['F10', 'While paused: run one line (step)'],
   ['F11 / Shift + F11', 'While paused: step into a function, or run until it returns'],
   ['R', 'Rotate the selected parts by 90°'],
@@ -623,10 +873,32 @@ function renderReference(board = BRD.BOARDS[BRD.DEFAULT]) {
           <li>Raw strings, <code>R"rawliteral( ... )rawliteral"</code>, for long texts such as a web page.</li>
           <li>Functions written in place as a callback, <code>[]() { ... }</code>, as long as they take no parameters.</li>
           <li><code>RTC_DATA_ATTR</code> on global and <code>static</code> variables.</li>
-          <li><code>#include</code> lines are accepted for the bundled libraries: Wire, SPI, RF24, WiFi, WebServer, Preferences, Ticker, ESP32Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_GFX and Adafruit_SSD1306.</li>
+          <li><code>#include</code> lines are accepted for the bundled libraries: Wire, SPI, RF24, WiFi, WebServer, Preferences, Ticker, ESP32Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_GFX, Adafruit_SSD1306, Adafruit_ILI9341, XPT2046_Touchscreen, Adafruit_MPU6050, Adafruit_BME280, RTClib, Keypad, TM1637Display, Stepper, AccelStepper, OneWire, DallasTemperature, SD, LedControl, IRremote and MFRC522.</li>
           <li>A variable handed over by its address where a library asks for it, as in <code>radio.read(&amp;value, sizeof(value))</code>.</li>
+          <li>A sketch in several files, with <code>#include "file.h"</code>, <code>#pragma once</code>, include guards and <code>extern</code>: see “Several files” below.</li>
         </ul>
         <p>Not supported: your own <code>struct</code> and <code>class</code> types, pointers and references (apart from <code>const char*</code> text, <code>&amp;Wire</code> and the library calls above), templates, <code>goto</code>, and libraries other than the ones listed. The compiler says so in plain words when it meets one of these.</p>
+      </div>
+    </details>
+
+    <details class="ref">
+      <summary>Several files</summary>
+      <div class="ref-body">
+        <p>A sketch can be more than its <code>.ino</code> file. The row of names above the editor lists its files: the <b>+</b> adds one, a double-click on the name of the open file (or F2) renames it, the × next to it removes it, and files dropped on the page are added. Every board has its own files. They are compiled the way the Arduino IDE compiles a sketch folder:</p>
+        <table class="kv narrow"><tbody>
+          <tr><th><code>.ino</code></th><td>All <code>.ino</code> files are joined into one, the sketch first and the others in alphabetical order. Functions can be called before the place they are written at. A variable has to be declared above the line that uses it, also across the joined files.</td></tr>
+          <tr><th><code>.h</code> <code>.hpp</code></th><td>A header is read wherever <code>#include "name.h"</code> stands, once for every file that includes it. <code>#pragma once</code> on its first line, or an include guard, keeps one file from reading it twice.</td></tr>
+          <tr><th><code>.cpp</code> <code>.c</code></th><td>Compiled on its own. It knows only what it declares itself or includes, needs <code>#include &lt;Arduino.h&gt;</code> for the Arduino functions, and can call a function only below its declaration. A <code>.c</code> file is C: C++ files reach its functions through <code>extern "C"</code>.</td></tr>
+        </tbody></table>
+        <h4>What files share</h4>
+        <ul>
+          <li>A function: its body in one <code>.cpp</code> file, its prototype (<code>void motorBegin(int pin);</code>) in a header that the others include. Default values of parameters go into the prototype.</li>
+          <li>A variable: <code>extern int count;</code> in the header, <code>int count = 0;</code> in one <code>.cpp</code> file. That holds for objects too: <code>extern Servo arm;</code></li>
+          <li><code>#define</code>, <code>const</code> values, <code>enum</code>, <code>struct</code> and <code>typedef</code> in a header are there for every file that includes it; each file gets its own copy. A <code>const char*</code> text is a variable: write <code>const char* const</code>, or use <code>extern</code>.</li>
+          <li><code>static</code> in front of a global variable or a function keeps it to its file, so two files can use the same name.</li>
+        </ul>
+        <p>What is defined twice, declared but defined nowhere, or declared differently from its definition is reported with the files involved. Breakpoints, the Variables list and the Problems tab name the file along with the line.</p>
+        <p>Not available: folders such as <code>src/</code>, libraries from outside, and anything the single-file sketch cannot do either (see “Supported C++”).</p>
       </div>
     </details>
 
@@ -657,13 +929,17 @@ function renderReference(board = BRD.BOARDS[BRD.DEFAULT]) {
         <h4>Modelled</h4>
         <ul>
           <li><b>The circuit.</b> Every time something changes, the bench is solved as a DC network: supplies, resistors, diodes, the forward voltage of each LED colour, transistors, the 30 Ω output resistance of a GPIO and its 45 kΩ pull resistors. Voltages and currents you read are the result of that calculation.</li>
-          <li><b>Time.</b> The sketch runs on a simulated clock with microsecond resolution. <code>delay()</code>, <code>millis()</code>, <code>micros()</code>, <code>pulseIn()</code> and the serial baud rate all follow it, so timing is exact even when the browser is busy. The speed control stretches or compresses that clock.</li>
+          <li><b>Time.</b> The sketch runs on a simulated clock with microsecond resolution. <code>delay()</code>, <code>millis()</code>, <code>micros()</code>, <code>pulseIn()</code> and the serial baud rate all follow it, so timing does not depend on how busy the browser is. The speed control stretches or compresses that clock.</li>
           <li><b>PWM</b> as an average: brightness and current scale with the duty cycle.</li>
           <li><b>Transistors.</b> An NPN or PNP transistor is off, partly on or fully on, depending on its base current and its load; the MOSFET follows its gate voltage and has the diode from source to drain that every power MOSFET has. A battery pack has an internal resistance, so its voltage drops under load.</li>
-          <li><b>The motor.</b> It speeds up and slows down over a fraction of a second, generates a voltage of its own while it turns, and draws its full current when it starts or is held. With PWM its speed follows the duty cycle.</li>
+          <li><b>The motor.</b> It speeds up and slows down over a fraction of a second, generates a voltage of its own while it turns, and draws its full current when it starts or is held. With PWM its speed follows the duty cycle. With a diode across it, or at an L298N, its winding keeps the current going through the pauses of the PWM, so it draws what the average voltage makes it draw.</li>
           <li><b>Heat.</b> LEDs, resistors, potentiometers, diodes and transistors warm up with the power they turn into heat and cool down again. One that is overloaded slightly runs hot; one that is overloaded badly glows and burns out after a few seconds. The Inspect tab shows the temperature.</li>
-          <li><b>Capacitors.</b> A capacitor charges and discharges through the resistance around it, along the curve the time constant R × C gives, in the simulated time of the sketch. It keeps its charge through a reset of the board. An electrolytic one that is in backwards bursts after a moment.</li>
+          <li><b>Capacitors.</b> A capacitor charges and discharges through the resistance around it, along the curve the time constant R × C gives, in the simulated time of the sketch. It keeps its charge through a reset of the board. An electrolytic one that is in backwards bursts after some seconds.</li>
           <li><b>Supply current.</b> A servo draws about 10 mA holding still and about 220 mA while it turns. A NeoPixel ring draws up to 60 mA for each LED, depending on the colours it shows.</li>
+          <li><b>A supply with limits.</b> USB gives about 1 A at VIN and the regulator of the board 600 mA at 3V3. What asks for more pulls the voltage down, and below about 2.6 V the brownout detector restarts the chip. A GPIO does not stand 5 V: its protection diodes hold it near 3.9 V, and more than 20 mA through them damage the pin until the next Compile.</li>
+          <li><b>Starting up.</b> The sketch begins 0.3 s after a reset, with every pin let go until then. The boot pin held LOW in that moment puts the chip into download mode, and GPIO12 held HIGH keeps a classic ESP32 from starting, as GPIO45 does on the S3.</li>
+          <li><b>Contacts.</b> A push button, the slide switch and the buttons under the encoder knob and the joystick bounce for a millisecond or two when they change over. A relay takes about 8 ms to pull in and 4 ms to fall back.</li>
+          <li><b>The analog input of the chip.</b> Readings jitter by a few steps. The classic ESP32 reads 0 below about 0.14 V and 4095 from about 3.15 V on, the attenuation sets the range, and <code>analogReadMilliVolts()</code> corrects the curve. Behind more than some ten kilohms the readings scatter and come out low, and the pins of ADC2 read 0 while WiFi is on. Sensors do not give the same figure twice either.</li>
           <li><b>Mistakes.</b> Missing resistors, reversed LEDs, short circuits, 5 V on a GPIO, floating inputs, under-powered modules, wrong pins for analog or touch, and common coding slips all produce an explanation in the Problems tab.</li>
           <li><b>Protocols at the level a sketch sees them:</b> I2C addresses and the displays behind them, the DHT22 reading cycle, the HC-SR04 echo timing, NeoPixel data, servo pulses.</li>
           <li><b>Radio between boards.</b> Two boards with an nRF24L01 each send each other packets. A packet arrives when the receiver is powered, wired, listening, set to the same address, channel, data rate and packet length, and near enough: the signal follows from the distance between the two modules on the bench, from <code>setPALevel()</code> and from <code>setDataRate()</code>. The acknowledgement and every repeat are transmissions of their own, so <code>write()</code> takes as long as they do. When it returns false after its repeats, the Problems tab names what differs, or the distance and the level the packets arrive at. The modules share the air with the WiFi radios: an nRF24L01 channel inside a busy WiFi channel loses packets, and the WiFi frames need more repeats.</li>
@@ -680,7 +956,7 @@ function renderReference(board = BRD.BOARDS[BRD.DEFAULT]) {
         </ul>
         <h4>Simplified or left out</h4>
         <ul>
-          <li>Inductors, and anything that changes gradually over time apart from the charge of a capacitor, heat and the speed of the motor. A capacitor sees a PWM pin as its average voltage: the ripple a real one leaves on top is not shown. It has no leakage, and pulses that a sketch makes by hand thousands of times a frame are lumped together. There is no switch bounce and no supply noise, so a capacitor across the supply changes nothing. A motor or relay coil that is switched off produces no voltage spike here; the Problems tab reminds you of the diode a real one needs.</li>
+          <li>Inductors, and anything that changes gradually over time apart from the charge of a capacitor, heat and the speed of the motor. A capacitor sees a PWM pin as its average voltage: the ripple a real one leaves on top is not shown. It has no leakage, and pulses that a sketch makes by hand thousands of times a frame are lumped together. The supply gives way under a load that lasts, but it has no noise and no short dips, so a capacitor across the supply changes nothing. A motor or relay coil that is switched off produces no voltage spike here; the Problems tab reminds you of the diode a real one needs.</li>
           <li>The internet. The networks end at the bench: the routers, the boards and the computer of the Network tab are all there is, so there is no MQTT broker, no time server and no web site to fetch. There is no TLS, so no <code>https</code> and no <code>WiFiClientSecure</code>. Scripts inside a served page are not run, and its images are left out. There is no Bluetooth, Zigbee or Thread on any board.</li>
           <li>Inside the radio. Frames are whole things with a length and a rate, not modulated bits: whether one arrives is drawn from its signal-to-noise ratio and its length. WPA2 is the real exchange of four messages with a wrong password failing where it really fails, but nothing is encrypted, and the same goes for ESP-NOW with <code>encrypt</code> set. There is no power save, no frame aggregation, no RTS/CTS, no 40 MHz channels and no roaming logic beyond "the strongest access point with that name". The room has no walls: obstacles are a smooth few dB that depend on the place, not something you can draw.</li>
           <li>Inside the IP stack. Packets carry their fields as values, not as bytes with checksums, and nothing arrives corrupted: a frame is either received whole or not at all. There is no fragmentation, no IPv6, no multicast groups and no mDNS; a router knows the boards by their DHCP host name instead. A board does not route between its station side and its access point side.</li>
@@ -688,8 +964,8 @@ function renderReference(board = BRD.BOARDS[BRD.DEFAULT]) {
           <li>Waking from deep sleep by a pin on the C3, C5 and C6, which use other functions than <code>esp_sleep_enable_ext0_wakeup()</code>. The timer wake-up works on every board.</li>
           <li>The pull resistors of <code>pinMode()</code> are treated as switched off during deep sleep. Real boards differ here; an external resistor works on all of them.</li>
           <li>Burned parts are replaced when you press Compile. Real ones are not.</li>
-          <li>Heat stays inside each part: parts do not warm their neighbours, and the DHT22 does not feel them. The board itself is not damaged by an overloaded pin or supply, it only reports it, and its supply voltage never sags. Motors, relays and batteries do not wear out or run empty.</li>
-          <li>Execution speed. Each statement costs about a microsecond here. A real ESP32 is faster, but for sketches that wait on sensors and delays the difference does not show.</li>
+          <li>Heat stays inside each part: parts do not warm their neighbours, and the DHT22 does not feel them. An overloaded output pin is only reported, not damaged; a pin is damaged by a voltage above its supply alone. Motors, relays and batteries do not wear out or run empty.</li>
+          <li>Execution speed. A pass through a loop or a call of a function costs a quarter of a microsecond here, whatever is in it, and the functions of the core have typical times of their own. That is the right size for an ESP32, not a count of its instructions.</li>
           <li>The second processor core, light sleep, SPI devices other than the nRF24L01, and hardware timers (<code>hw_timer_t</code>). For timed work use <code>Ticker</code>.</li>
           <li>The debugger does not stop inside an interrupt handler or a Ticker function.</li>
         </ul>
@@ -749,5 +1025,5 @@ function bindReference(root) {
   });
 }
 
-PG.panels = { esc, renderExamples, renderInspectEmpty, renderInspectPart, renderInspectLive, pinInfo, renderInspectPin, renderPinLive, renderInspectWire, renderWireLive, renderReference, bindReference, pinoutTable };
+PG.panels = { esc, renderExamples, renderExampleItems, renderCard, fileSize, renderInspectEmpty, renderInspectPart, renderInspectLive, pinInfo, renderInspectPin, renderPinLive, renderInspectWire, renderWireLive, renderReference, bindReference, pinoutTable };
 })(globalThis.PG = globalThis.PG || {});

@@ -4,8 +4,8 @@
 // knows nothing about what is sent: wifi.js puts 802.11 on it, nrf24.js the nRF24L01+,
 // and another kind of radio would do the same.
 //
-//   Medium   positions and path loss, the transmissions in the air, carrier sense,
-//            interference, and a clock with events (microseconds of bench time)
+//   Medium   positions, path loss and fading, the transmissions in the air, carrier
+//            sense, interference, and a clock with events (microseconds of bench time)
 //
 // A radio system uses it like this:
 //   - a node is any object with { id, label, sys, pos(), gain }: pos() gives its place in
@@ -19,9 +19,10 @@
 //     the frame survives that is for the radio system to decide: modulation and
 //     sensitivity are its own.
 //
-// What is not simulated: reflections and the fading of single frequencies inside a
-// signal, antennas that favour a direction, and the shape of a real transmit spectrum,
-// which is one smooth curve here for every kind of signal.
+// What is not simulated: single reflections and the fading of single frequencies inside a
+// signal (the sum of all reflections is, as fading over time), antennas that favour a
+// direction, and the shape of a real transmit spectrum, which is one smooth curve here for
+// every kind of signal.
 
 (function (PG) {
 'use strict';
@@ -29,7 +30,22 @@
 // 20 bench units are one breadboard pitch of 2.54 mm
 const M_PER_UNIT = 0.00254 / 20;
 
-const FADE_DB = 1.2;          // how much the level of one transmission flutters around its mean
+const FLUTTER_DB = 1;          // how much the level of one transmission flutters around the level of the moment
+
+// Fading: the level between two radios that nobody moves still wanders, because the room
+// around them is never quite still. Two things are added up, both smooth in time:
+//   - a slow drift of a few dB over many seconds
+//   - the reflections, which add to the direct wave or take from it as they shift, within
+//     about a second. Close together the direct wave is by far the strongest and little
+//     happens; far apart there is hardly a direct wave left, and now and then the
+//     reflections cancel each other almost completely for a moment (a deep fade).
+const DRIFT_S = [9, 23, 57];  // the periods of the slow drift, in seconds (each pair of radios has its own, near these)
+const DRIFT_DB = [0.5, 1.4, 3.5];     // its size: at one metre, more per tenfold distance, at most
+const PATHS = 6;              // reflected waves that are added up
+const PATH_HZ = [0.15, 1.6];  // how fast each of them turns against the direct wave
+const DIRECT_DB = [16, 8, 20];        // the direct wave over all reflections: at one metre, less per tenfold distance, at most
+const FADE_FLOOR = 0.03;      // what is left in the deepest fade, as a share of the mean power (-15 dB): a
+                              // signal is many frequencies wide, and they never all cancel at once
 
 // A distance the way the panels show it.
 const metresText = (m) => (m < 1 ? `${Math.round(m * 100)} cm` : m < 10 ? `${m.toFixed(1)} m` : `${Math.round(m)} m`);
@@ -41,6 +57,16 @@ function hash32(text) {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
   return h >>> 0;
+}
+
+// Random numbers from 0 to 1 that follow from a seed (mulberry32).
+function seeded(a) {
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 // Path loss in dB over d metres at f MHz: free space up to five metres, then the steeper
@@ -99,6 +125,8 @@ class Medium {
     this.order = 0;
     this.nodes = [];
     this.sending = [];           // transmissions that are in the air or only just over
+    this.fades = new Map();      // node -> node -> the fading between the two
+    this.salt = Math.floor(this.rand() * 0xffffffff);    // makes the fading of every run its own
     this.log = [];               // captured transmissions
     this.logSeq = 0;
     this.stats = { frames: 0, lost: 0, retries: 0, collisions: 0 };
@@ -167,6 +195,8 @@ class Medium {
   remove(node) {
     const i = this.nodes.indexOf(node);
     if (i >= 0) this.nodes.splice(i, 1);
+    this.fades.delete(node);
+    for (const row of this.fades.values()) row.delete(node);
     if (node.shut) node.shut();
   }
 
@@ -186,11 +216,49 @@ class Medium {
     return s * Math.min(1, (w - 2) / 6);
   }
 
-  // The level in dBm at which `to` hears `from` sending with `dbm` at `mhz`, without the
-  // flutter of a single transmission.
+  // What the fading adds to the level between two radios right now, in dB: the same in
+  // both directions, smooth in time, and different for every pair and every run. It is a
+  // sum of waves whose speeds and starting points are drawn once per pair, so it has a
+  // value at any time without anything being stepped along.
+  fading(a, b) {
+    if (a.id > b.id) { const c = a; a = b; b = c; }
+    let row = this.fades.get(a);
+    if (!row) this.fades.set(a, row = new Map());
+    let f = row.get(b);
+    if (!f) {
+      const rnd = seeded(hash32(a.id + '|' + b.id) ^ this.salt);
+      const turn = () => 2 * Math.PI * rnd();
+      f = {
+        drift: DRIFT_S.map((s) => ({ w: 2 * Math.PI / (s * (0.7 + 0.6 * rnd())), p: turn() })),
+        paths: Array.from({ length: PATHS }, () => ({ w: 2 * Math.PI * (PATH_HZ[0] + (PATH_HZ[1] - PATH_HZ[0]) * rnd()) * (rnd() < 0.5 ? -1 : 1), p: turn() })),
+        t: -1, d: 0, db: 0,
+      };
+      row.set(b, f);
+    }
+    const d = this.metres(a, b);
+    if (f.t === this.t && f.d === d) return f.db;
+    const s = this.t / 1e6, far = Math.log10(Math.max(1, d));
+    let drift = 0;
+    for (const x of f.drift) drift += Math.sin(x.w * s + x.p);
+    drift *= Math.min(DRIFT_DB[2], DRIFT_DB[0] + DRIFT_DB[1] * far) * Math.sqrt(2 / DRIFT_S.length);
+    // the direct wave has the length 1 and does not turn; the reflections share 1/k of its power
+    const k = dbm2mw(Math.min(DIRECT_DB[2], DIRECT_DB[0] - DIRECT_DB[1] * far));
+    const each = Math.sqrt(1 / (k * PATHS));
+    let re = 1, im = 0;
+    for (const x of f.paths) { re += each * Math.cos(x.w * s + x.p); im += each * Math.sin(x.w * s + x.p); }
+    const power = (re * re + im * im) / (1 + 1 / k);
+    f.t = this.t; f.d = d;
+    return (f.db = drift + mw2dbm((power + FADE_FLOOR) / (1 + FADE_FLOOR)));
+  }
+
+  // The level in dBm at which `to` hears `from` sending with `dbm` at `mhz`, taken over
+  // some time: what the distance and the room make of it, without the fading.
   level(from, to, dbm, mhz) {
     return dbm + from.gain + to.gain - pathLoss(this.metres(from, to), mhz) - this.shadow(from, to);
   }
+
+  // The same at this moment, with the fading, but without the flutter of a single transmission.
+  levelNow(from, to, dbm, mhz) { return this.level(from, to, dbm, mhz) + this.fading(from, to); }
 
   gauss() {
     const u = Math.max(1e-9, this.rand()), v = this.rand();
@@ -218,7 +286,7 @@ class Medium {
       if (x.node === node) { if (x.end > end) end = x.end; continue; }
       const ov = overlapDb(x.mhz, x.bw, mhz, bw);
       if (ov === -Infinity) continue;
-      if (this.level(x.node, node, x.dbm, x.mhz) + ov >= (typeof limit === 'function' ? limit(x) : limit) && x.end > end) end = x.end;
+      if (this.levelNow(x.node, node, x.dbm, x.mhz) + ov >= (typeof limit === 'function' ? limit(x) : limit) && x.end > end) end = x.end;
     }
     return end;
   }
@@ -230,7 +298,7 @@ class Medium {
     for (const x of this.sending) {
       if (x.node === node || x.end <= from || x.start >= to) continue;
       const ov = overlapDb(x.mhz, x.bw, mhz, bw);
-      if (ov !== -Infinity) best = Math.max(best, this.level(x.node, node, x.dbm, x.mhz) + ov);
+      if (ov !== -Infinity) best = Math.max(best, this.levelNow(x.node, node, x.dbm, x.mhz) + ov);
     }
     return best;
   }
@@ -244,7 +312,7 @@ class Medium {
   //   deaf   rx was sending at the same time itself: one antenna cannot do both
   //   us     how long x was in the air
   receive(x, rx, tune) {
-    const rssi = this.level(x.node, rx, x.dbm, x.mhz) + overlapDb(x.mhz, x.bw, tune.mhz, tune.bw) + this.gauss() * FADE_DB;
+    const rssi = this.levelNow(x.node, rx, x.dbm, x.mhz) + overlapDb(x.mhz, x.bw, tune.mhz, tune.bw) + this.gauss() * FLUTTER_DB;
     const out = { rssi, rise: 0, sinr: rssi - tune.noise, by: null, deaf: false, us: x.end - x.start };
     let mw = 0, top = 0;
     for (const y of this.sending) {
@@ -252,7 +320,7 @@ class Medium {
       if (y.node === rx) { out.deaf = true; out.by = y; return out; }
       const ov = overlapDb(y.mhz, y.bw, tune.mhz, tune.bw);
       if (ov === -Infinity) continue;
-      const one = dbm2mw(this.level(y.node, rx, y.dbm, y.mhz) + ov);
+      const one = dbm2mw(this.levelNow(y.node, rx, y.dbm, y.mhz) + ov);
       mw += one;
       if (one > top) { top = one; out.by = y; }
     }

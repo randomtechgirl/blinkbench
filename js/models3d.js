@@ -11,12 +11,12 @@
 
 const THREE = globalThis.THREE;
 const { BOARDS, LIST: BOARD_LIST } = PG.board;
-const { DEFS, LED_COLORS, BB_ROWS, BB_COLS, PITCH, BATTERIES, CAPS, resistorBands, formatFarads, capCode, canSize, heatLevel } = PG.parts;
-const { lcdCanvas, oledCanvas, silkTint, rgbLook, antennaPoints } = PG.art;
+const { DEFS, LED_COLORS, IR_LED, BB_ROWS, BB_COLS, PITCH, BATTERIES, CAPS, KEYPAD, SEGMENTS, SEG_SHAPE, MATRIX, IR, resistorBands, formatFarads, capCode, canSize, heatLevel } = PG.parts;
+const { lcdCanvas, oledCanvas, tftCanvas, TFT_SCREEN, silkTint, rgbLook, antennaPoints } = PG.art;
 
 const BOARD_TOP = 30;      // height of a breadboard's surface above the mat
 
-const FONT = '"IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace';
+const FONT = 'ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace';
 const DEG = Math.PI / 180;
 
 /* ------------------------------------------------------------------ */
@@ -97,6 +97,7 @@ class Kit {
     this.pins = {};
     this.pinFn = null;
     this.update = null;
+    this.flow = null;         // the way a current takes through the part, from its first pin to its second
     this.acts = {};
   }
 
@@ -208,8 +209,10 @@ class Kit {
   }
 
   // A soft halo that always faces the viewer. Scale and opacity are set by update().
-  glow(color, x, y, z, size) {
-    const m = this.own(new THREE.SpriteMaterial({ map: glowTexture(), color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0 }));
+  // Light is added to what is behind it. On a pale bench that only bleaches: with `paint`
+  // the halo is laid over it in its own colour instead, and stays as strong as that colour.
+  glow(color, x, y, z, size, paint = false) {
+    const m = this.own(new THREE.SpriteMaterial({ map: glowTexture(), color, blending: paint ? THREE.NormalBlending : THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0 }));
     const s = new THREE.Sprite(m);
     s.position.set(x, y, z);
     s.scale.set(size, size, 1);
@@ -219,10 +222,10 @@ class Kit {
   }
 
   // Light spilling onto the surface below.
-  pool(color, x, z, r, y = 0.4) {
+  pool(color, x, z, r, y = 0.4, paint = false) {
     const geo = new THREE.PlaneGeometry(r * 2, r * 2);
     geo.rotateX(-Math.PI / 2);
-    const m = this.own(new THREE.MeshBasicMaterial({ map: glowTexture(), color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+    const m = this.own(new THREE.MeshBasicMaterial({ map: glowTexture(), color, blending: paint ? THREE.NormalBlending : THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
     const mesh = new THREE.Mesh(geo, m);
     mesh.position.set(x, y, z);
     mesh.userData.ghost = true;
@@ -248,6 +251,110 @@ function emissive(k, color, o = {}) {
 }
 
 const rgbOf = (c) => [((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255];
+
+// The lens of an LED. Lit, it shines in its colour, and paler in the middle of what the eye
+// sees of it: that core is added in the shader, where the lens faces the viewer.
+function ledLens(k, color, o = {}) {
+  const m = emissive(k, color, o);
+  const core = { value: new THREE.Color(0, 0, 0) };
+  m.onBeforeCompile = (shader) => {
+    shader.uniforms.ledCore = core;
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', 'uniform vec3 ledCore;\n#include <common>')
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+        { float facing = max(dot(normalize(vNormal), normalize(vViewPosition)), 0.0); totalEmissiveRadiance += ledCore * pow(facing, 5.0); }`);
+  };
+  m.customProgramCacheKey = () => 'ledLens';
+  m.userData.core = core.value;
+  return m;
+}
+
+// The colour of an LED's light with most of the white taken out of it. The glow colours of
+// the flat drawing are pale, because there they are blurred; a lens in that colour looks washed out.
+function pureColor(hex) {
+  const c = rgbOf(parseInt(hex.slice(1), 16));
+  const w = Math.min(c[0], c[1], c[2]) * 0.8;
+  return new THREE.Color().setRGB((c[0] - w) / (1 - w), (c[1] - w) / (1 - w), (c[2] - w) / (1 - w), THREE.SRGBColorSpace);
+}
+
+// What a lit LED adds to its model: the shining lens, a haze around it and a pool of its
+// colour on what it stands on. (x, y, z) is the middle of the dome, r its radius. The answer
+// sets all of it for a colour and a brightness of 0 to about 2.2, where 1 is the full glow.
+function ledLight(k, lens, x, y, z, r) {
+  // the haze twice: added light first, which shows on a dark bench, then the painted colour
+  const bloom = k.glow('#ffffff', x, y, z, r * 5);
+  const halo = k.glow('#ffffff', x, y, z, r * 5, true);
+  const pool = k.pool('#ffffff', x, z, r * 4.4, 0.4, true);
+  const white = new THREE.Color(1, 1, 1);
+  bloom.renderOrder = -1;
+  bloom.visible = halo.visible = pool.visible = false;
+  return (color, b) => {
+    const on = b > 0.004;
+    bloom.visible = halo.visible = pool.visible = on;
+    // a faint LED is still plainly on
+    lens.emissiveIntensity = Math.pow(Math.min(b, 1.3), 0.7) * 1.1;
+    if (!on) { lens.userData.core.setScalar(0); return; }
+    lens.emissive.copy(color);
+    lens.userData.core.copy(color).lerp(white, 0.5).multiplyScalar(b * b * 1.25);
+    // an overdriven LED cannot get more colourful than its colour: its light reaches further
+    halo.material.color.copy(color);
+    halo.material.opacity = Math.min(0.85, b * 0.75);
+    halo.scale.setScalar(r * (4.2 + 2.6 * Math.min(b, 2.2)));
+    bloom.material.color.copy(color);
+    bloom.material.opacity = Math.min(0.7, b * 0.55);
+    bloom.scale.copy(halo.scale);
+    pool.material.color.copy(color);
+    pool.material.opacity = Math.min(0.55, b * 0.4);
+    pool.scale.setScalar(0.62 + 0.3 * Math.min(b, 2.2));
+  };
+}
+
+
+// A breakout board on a pin header: the pins go down into a breadboard and the board lies
+// flat above them. draw paints the printing on its top, in the part's own coordinates.
+const PCB_TOP = 11.6;
+function breakout(k, def, color, x0, z0, x1, z1, draw) {
+  const P = def.pins;
+  k.legs(P, PCB_TOP + 1.6, -5, 1.2, gold());
+  k.box(blackPlastic(), P[0].x - 5, P[P.length - 1].x + 5, 3, 9, -5, 5);
+  k.slab(mat(color, { rough: 0.42, clearcoat: 0.6, ccRough: 0.25 }), x0, z0, x1, z1, 9, PCB_TOP, 5, 0.4);
+  const silk = k.tex(x1 - x0, z1 - z0, 5, (g) => {
+    g.translate(-x0, -z0);
+    for (const p of P) {
+      g.fillStyle = '#d9b45a'; g.beginPath(); g.arc(p.x, p.y, 5.2, 0, 7); g.fill();
+    }
+    draw(g);
+  });
+  k.decal(silk, x0, z0, x1, z1, PCB_TOP + 0.05, { rough: 0.5 });
+}
+// a mounting hole with its ring of copper, painted on the printing
+function ringHole(g, x, y, r = 4.6) {
+  g.fillStyle = '#c9b36a'; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+  g.fillStyle = '#0a0b0d'; g.beginPath(); g.arc(x, y, r * 0.6, 0, 7); g.fill();
+}
+// the small brown and black parts soldered around a chip
+function smallParts(k, list, color = '#b79a6a') {
+  for (const [x, z, w, d] of list) k.box(mat(color, { rough: 0.6 }), x, x + w, PCB_TOP, PCB_TOP + 2.6, z, z + d);
+}
+// a flat ring that lights up around a control while it is held
+function haloRing(k, shape, y, color = '#ffb070') {
+  const m = k.own(new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
+  const geo = new THREE.ShapeGeometry(shape, 24);
+  geo.rotateX(Math.PI / 2);
+  const ring = new THREE.Mesh(geo, m);
+  ring.position.y = y;
+  ring.userData.ghost = true;
+  ring.raycast = () => {};
+  return k.put(ring);
+}
+function circleRing(r0, r1) {
+  const s = new THREE.Shape();
+  s.absarc(0, 0, r1, 0, Math.PI * 2, false);
+  const h = new THREE.Path();
+  h.absarc(0, 0, r0, 0, Math.PI * 2, true);
+  s.holes.push(h);
+  return s;
+}
 
 /* ------------------------------------------------------------------ */
 /* Parts                                                              */
@@ -525,25 +632,23 @@ const BUILD = {
   },
 
   led(k, part) {
-    const col = LED_COLORS[part.props.color] || LED_COLORS.red;
+    const col = part.type === 'irled' ? IR_LED : LED_COLORS[part.props.color] || LED_COLORS.red;
     k.tube(tin(), [[0, -5, 0], [0, 17, 0], [5, 25, 0], [5, 28, 0]], 1.2, 12);
     k.tube(tin(), [[20, -5, 0], [20, 17, 0], [15, 25, 0], [15, 28, 0]], 1.2, 12);
-    const lens = emissive(k, col.dark, { emissive: col.glow });
+    const lens = ledLens(k, col.dark);
     k.lathe(lens, 10, 0, lensProfile(11, 26, 11));
     // the anode is the leg to mark: current has to enter here
     const plus = k.tex(9, 9, 10, (g) => { text(g, '+', 4.5, 7.6, { color: '#c2331f', size: 10, weight: 700 }); });
     k.decal(plus, -11, -1, -2, 8, 0.5);
-    const halo = k.glow(col.glow, 10, 42, 0, 60);
-    const pool = k.pool(col.glow, 10, 0, 52);
-    const dark = new THREE.Color(col.dark), lit = new THREE.Color(col.lens), burnt = new THREE.Color('#3a3a3a');
+    const shine = ledLight(k, lens, 10, 42, 0, 11);
+    const dark = new THREE.Color(col.dark), lit = new THREE.Color(col.lens), burnt = new THREE.Color('#3a3a3a'), light = pureColor(col.glow);
     k.update = (p, s) => {
       const b = s.burned ? 0 : s.bright || 0;
       lens.color.copy(s.burned ? burnt : dark).lerp(s.burned ? burnt : lit, Math.min(1, 0.2 + b * 0.9));
-      lens.emissiveIntensity = b * 2.6;
-      halo.material.opacity = b * 0.8;
-      halo.scale.setScalar(44 + b * 56);
-      pool.material.opacity = b * 0.42;
+      shine(light, b);
     };
+    // the way of the current, for the moving beads: up the anode, through the lens, down the cathode
+    k.flow = [[0, 0, 0], [0, 17, 0], [5, 25, 0], [5, 36, 0], [15, 36, 0], [15, 25, 0], [20, 17, 0], [20, 0, 0]];
     k.labelAt = [10, 58, 0];
   },
 
@@ -554,23 +659,22 @@ const BUILD = {
     k.tube(tin(), [[60, -5, 0], [60, 13, 0], [36, 26, 0], [36, 30, 0]], 1.15, 12);
     const minus = k.tex(9, 9, 10, (g) => { text(g, '−', 4.5, 7.4, { color: '#2459b8', size: 10, weight: 700 }); });
     k.decal(minus, 15.5, 2, 24.5, 11, 0.5);
-    const lens = emissive(k, '#d5dbe0', { emissive: '#ffffff', rough: 0.3 });
+    const lens = ledLens(k, '#d5dbe0', { rough: 0.3 });
     k.lathe(lens, 30, 0, lensProfile(13.5, 28, 12));
-    const halo = k.glow('#ffffff', 30, 46, 0, 70);
-    const pool = k.pool('#ffffff', 30, 0, 60);
+    const shine = ledLight(k, lens, 30, 46, 0, 13.5);
     const idle = new THREE.Color('#d5dbe0'), dead = new THREE.Color('#444444'), c = new THREE.Color();
     k.update = (p, s) => {
       const r = s.burned ? 0 : s.r || 0, g = s.burned ? 0 : s.g || 0, b = s.burned ? 0 : s.b || 0;
       const m = Math.max(r, g, b);
       if (m < 0.01) {
-        lens.color.copy(s.burned ? dead : idle); lens.emissiveIntensity = 0; halo.material.opacity = 0; pool.material.opacity = 0;
+        lens.color.copy(s.burned ? dead : idle);
+        shine(c, 0);
         return;
       }
+      // the hue of the three dies together; how bright the strongest of them is sets the level
       c.setRGB(r / m, g / m, b / m);
-      lens.color.copy(idle).lerp(c, Math.min(1, 0.35 + m * 0.6));
-      lens.emissive.copy(c); lens.emissiveIntensity = m * 2.4;
-      halo.material.color.copy(c); halo.material.opacity = m * 0.8; halo.scale.setScalar(50 + m * 60);
-      pool.material.color.copy(c); pool.material.opacity = m * 0.42;
+      lens.color.copy(idle).lerp(c, Math.min(1, m * 1.2));
+      shine(c, m);
     };
     k.labelAt = [30, 64, 0];
   },
@@ -618,6 +722,10 @@ const BUILD = {
     k.decalV(code, 2, 26, 18, 35, 3.75, { rough: 0.5 });
     const fresh = new THREE.Color('#dc9440'), charred = new THREE.Color('#2a2019');
     k.update = (p, s) => { lacquer.color.copy(s.burst ? charred : fresh); };
+    // up one lead, round the rim of the disc, down the other
+    k.flow = [[0, 0, 0], [0, 9, 0], [5, 17, 0]];
+    for (let a = 245; a >= -65; a -= 15.5) k.flow.push([10 + 13.4 * Math.cos(a * DEG), 30 + 12.7 * Math.sin(a * DEG), 0]);
+    k.flow.push([15, 17, 0], [20, 9, 0], [20, 0, 0]);
     k.labelAt = [10, 50, 0];
   },
 
@@ -1069,6 +1177,192 @@ const BUILD = {
     k.labelAt = [30, 36, -8];
   },
 
+  mpu6050(k) {
+    const def = DEFS.mpu6050;
+    let pwr, ring, plate;
+    // everything but the pins trembles while the module is shaken
+    const body = k.sub(null, () => {
+      breakout(k, def, '#1b4f9c', -10, -104, 150, 12, (g) => {
+        ringHole(g, 2, -92); ringHole(g, 138, -92);
+        def.pins.forEach((p) => text(g, p.id, p.x, -9.4, { color: '#cfdcf2', size: 5.2 }));
+        text(g, 'GY-521', 40, -90, { color: '#8ea6cf', size: 5.6, align: 'left' });
+        g.strokeStyle = '#cfdcf2'; g.lineWidth = 1.1; g.lineCap = 'round'; g.lineJoin = 'round';
+        g.beginPath();
+        g.moveTo(118, -56); g.lineTo(136, -56); g.moveTo(132, -59); g.lineTo(136, -56); g.lineTo(132, -53);
+        g.moveTo(118, -56); g.lineTo(118, -72); g.moveTo(115, -68); g.lineTo(118, -72); g.lineTo(121, -68);
+        g.stroke();
+        text(g, 'X', 141, -54, { color: '#cfdcf2', size: 5 }); text(g, 'Y', 118, -75, { color: '#cfdcf2', size: 5 });
+      });
+      smallParts(k, [[18, -88, 8, 4.6], [30, -88, 8, 4.6], [104, -40, 8, 4.6], [116, -40, 8, 4.6], [26, -46, 4.6, 8]]);
+      k.slab(chip(), 96, -90, 118, -76, PCB_TOP, PCB_TOP + 3.4, 1.5, 0.3);
+      pwr = emissive(k, '#5a1f1c', { emissive: '#ff4a3d', rough: 0.3 });
+      k.box(pwr, 22, 30, PCB_TOP, PCB_TOP + 2.4, -66, -61);
+      k.sub('shake', () => {
+        k.slab(chip(), 52, -74, 88, -38, PCB_TOP, PCB_TOP + 3.6, 2, 0.3);
+        const name = k.tex(36, 36, 8, (g) => {
+          g.fillStyle = '#3d4047'; g.beginPath(); g.arc(5.5, 5.5, 1.6, 0, 7); g.fill();
+          text(g, 'MPU', 18, 21, { color: '#8f98a3', size: 4.8 }); text(g, '6050', 18, 27.5, { color: '#8f98a3', size: 4.8 });
+        });
+        k.decal(name, 52, -74, 88, -38, PCB_TOP + 3.65, { rough: 0.4 });
+      });
+      const outline = roundedRect(48, -78, 92, -34, 5);
+      outline.holes.push(roundedRect(50.6, -75.4, 89.4, -36.6, 3));
+      ring = haloRing(k, outline, PCB_TOP + 4.2);
+    });
+    // How the module is held, as a pane of glass above it: the sliders tilt and turn it.
+    const glass = k.own(new THREE.MeshStandardMaterial({ color: '#7fb4ff', transparent: true, opacity: 0.34, roughness: 0.2, depthWrite: false }));
+    plate = k.sub(null, () => {
+      const pane = k.box(glass, -56, 56, -1, 1, -40, 40);
+      const nose = k.box(k.own(new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.7, depthWrite: false })), 40, 56, -1.2, 1.2, -3, 3);
+      for (const m of [pane, nose]) { m.userData.ghost = true; m.raycast = () => {}; }
+    }, [70, 74, -46]);
+    plate.rotation.order = 'YZX';
+    k.update = (p, s, now) => {
+      pwr.emissiveIntensity = s.powered ? 1.6 : 0;
+      ring.material.opacity = s.shaking ? 1 : 0;
+      body.position.set(s.shaking ? Math.sin(now / 13) * 2.4 : 0, 0, s.shaking ? Math.cos(now / 17) * 2 : 0);
+      const q = p.props, roll = Number(q.roll) || 0, pitch = Number(q.pitch) || 0, yaw = Number(q.yaw) || 0;
+      plate.visible = !!(roll || pitch || yaw);
+      plate.rotation.set(roll * DEG, yaw * DEG, -pitch * DEG);
+    };
+    k.animated = (s) => !!s.shaking;
+    k.labelAt = [70, 30, -112];
+  },
+
+  bme280(k, part) {
+    const def = DEFS.bme280;
+    const addr = '0x' + (Number(part.props.addr) || 118).toString(16).toUpperCase();
+    breakout(k, def, '#5a2f87', -15, -96, 75, 12, (g) => {
+      ringHole(g, 30, -84, 5.4);
+      def.pins.forEach((p) => text(g, p.id, p.x, -9.4, { color: '#d9c8ef', size: 5.2 }));
+      text(g, 'BME280', 30, -28, { color: '#d9c8ef', size: 6, weight: 700 });
+      text(g, 'I2C ' + addr, 30, -20, { color: '#b59fd6', size: 5 });
+    });
+    k.slab(steel(), 20, -62, 40, -42, PCB_TOP, PCB_TOP + 4.6, 1.5, 0.5);
+    k.cyl(mat('#1c1f24', { rough: 0.8 }), 25.5, -56.5, 1.7, PCB_TOP + 4.6, PCB_TOP + 4.75, 10);
+    smallParts(k, [[-6, -58, 8, 4.6], [52, -58, 8, 4.6], [-6, -46, 8, 4.6], [52, -46, 8, 4.6]]);
+    k.labelAt = [30, 30, -104];
+  },
+
+  ds3231(k, part) {
+    const def = DEFS.ds3231;
+    breakout(k, def, '#1b4f9c', -30, -246, 130, 12, (g) => {
+      ringHole(g, -18, -234); ringHole(g, 118, -234);
+      def.pins.forEach((p) => text(g, p.id, p.x, -9.4, { color: '#cfdcf2', size: 5.2 }));
+    });
+    // the holder of the coin cell, and the cell in it
+    k.cyl(mat('#0e1114', { rough: 0.5 }), 50, -158, 63, PCB_TOP, PCB_TOP + 5, 40);
+    for (const x of [-12, 104]) k.box(tin(), x, x + 8, PCB_TOP, PCB_TOP + 13, -176, -140);
+    if (part.props.battery !== false) {
+      k.cyl(mat('#d2d7dc', { metal: 1, rough: 0.28 }), 50, -158, 57, PCB_TOP + 5, PCB_TOP + 11.5, 48);
+      const face = k.tex(114, 114, 4, (g) => {
+        g.strokeStyle = 'rgba(86,93,102,0.6)'; g.lineWidth = 0.8;
+        g.beginPath(); g.arc(57, 57, 48, 0, 7); g.stroke();
+        text(g, 'CR2032', 57, 53, { color: '#565d66', size: 10, weight: 700 });
+        text(g, '3 V  +', 57, 67, { color: '#565d66', size: 8 });
+      });
+      k.decal(face, -7, -215, 107, -101, PCB_TOP + 11.55, { rough: 0.4, metal: 0.6 });
+      k.box(tin(), 26, 74, PCB_TOP + 11.5, PCB_TOP + 13, -214, -198);
+    } else {
+      k.cyl(gold(), 50, -158, 20, PCB_TOP + 5, PCB_TOP + 5.6, 28);
+    }
+    k.slab(chip(), 12, -80, 88, -40, PCB_TOP, PCB_TOP + 5, 2, 0.4);
+    for (const x of [18, 28, 38, 48, 58, 68, 78]) { k.box(tin(), x - 1.6, x + 1.6, PCB_TOP, PCB_TOP + 2.4, -86, -80); k.box(tin(), x - 1.6, x + 1.6, PCB_TOP, PCB_TOP + 2.4, -40, -34); }
+    const name = k.tex(76, 40, 6, (g) => {
+      g.fillStyle = '#3d4047'; g.beginPath(); g.arc(6.5, 33.5, 1.8, 0, 7); g.fill();
+      text(g, 'DS3231', 38, 24, { color: '#8f98a3', size: 7, weight: 700 });
+    });
+    k.decal(name, 12, -80, 88, -40, PCB_TOP + 5.05, { rough: 0.4 });
+    smallParts(k, [[-20, -70, 8, 4.6], [-20, -56, 8, 4.6], [102, -70, 8, 4.6], [102, -56, 4.6, 8]]);
+    const pwr = emissive(k, '#5a1f1c', { emissive: '#ff4a3d', rough: 0.3 });
+    k.box(pwr, 110, 118, PCB_TOP, PCB_TOP + 2.4, -34, -29);
+    k.update = (p, s) => { pwr.emissiveIntensity = s.powered ? 1.6 : 0; };
+    k.labelAt = [50, 40, -254];
+  },
+
+  encoder(k) {
+    const def = DEFS.encoder;
+    breakout(k, def, '#15171b', -35, -196, 115, 12, (g) => {
+      ringHole(g, -22, -183); ringHole(g, 102, -183);
+      ['GND', '+', 'SW', 'DT', 'CLK'].forEach((t, i) => text(g, t, i * 20, -9.4, { color: '#dfe4ea', size: 5.2 }));
+    });
+    smallParts(k, [[-24, -44, 4.6, 9], [-12, -44, 4.6, 9], [0, -44, 4.6, 9]], '#3b3f46');
+    k.slab(tin(), -8, -151, 88, -55, PCB_TOP, 36, 4, 1);
+    k.cyl(steel(), 40, -103, 15, 36, 47, 24);
+    const knob = k.sub('dial', () => {
+      const grip = [[0, 45], [33, 45], [35, 47], [35, 72], [32.5, 76], [0, 76]];
+      k.lathe(mat('#1c1d21', { rough: 0.5 }), 0, 0, grip, 40);
+      // the ribs a finger holds on to
+      const ribs = new THREE.InstancedMesh(new THREE.BoxGeometry(1.8, 23, 2.4), mat('#2c2e34', { rough: 0.6 }), 24);
+      const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1);
+      for (let i = 0; i < 24; i++) {
+        const a = (i * Math.PI) / 12;
+        ribs.setMatrixAt(i, m4.compose(new THREE.Vector3(Math.sin(a) * 35, 59.5, Math.cos(a) * 35), q.setFromAxisAngle(up, a), one));
+      }
+      k.put(ribs);
+      k.box(mat('#e9edf1', { rough: 0.4 }), -1.6, 1.6, 76, 76.8, -30, -16);
+      k.sub('press', () => { k.cyl(mat('#2b2d33', { rough: 0.7 }), 0, 0, 13, 75.6, 77, 24); });
+    }, [40, 0, -103]);
+    const ring = haloRing(k, circleRing(37, 40), 78);
+    ring.position.set(40, 78, -103);
+    k.update = (p, s) => {
+      knob.rotation.y = -((s.pos || 0) + ((s.phase || 0) * (s.dir || 1)) / 4) * 18 * DEG;
+      knob.position.y = s.pressed ? -3 : 0;
+      ring.material.opacity = s.pressed ? 1 : 0;
+    };
+    k.acts.dial = { x: 40, y: -103, h: 77 };
+    k.labelAt = [40, 90, -103];
+  },
+
+  tft(k) {
+    const def = DEFS.tft, S = TFT_SCREEN;
+    const names = ['VCC', 'GND', 'CS', 'RESET', 'DC', 'MOSI', 'SCK', 'LED', 'MISO', 'T_CLK', 'T_CS', 'T_DIN', 'T_DO', 'T_IRQ'];
+    breakout(k, def, '#a3222a', -14, -386, 274, 14, (g) => {
+      for (const [x, y] of [[-3, -375], [263, -375], [-3, 3], [263, 3]]) ringHole(g, x, y, 4.2);
+      def.pins.forEach((p, i) => {
+        g.save(); g.translate(p.x + 1.8, -9); g.rotate(-Math.PI / 2);
+        text(g, names[i], 0, 0, { color: '#f3d9db', size: 5, align: 'left' });
+        g.restore();
+      });
+    });
+    // two feet under the far edge, so that the board lies level when it is not in a breadboard
+    for (const x of [-3, 263]) k.cyl(mat('#e6e8ea', { rough: 0.5 }), x, -375, 4.2, 0, 9, 12);
+    // the panel: a white frame with the backlight in it, under black glass
+    k.slab(mat('#e9ebed', { rough: 0.5 }), 2, -374, 258, -34, PCB_TOP, 17, 3, 0.5);
+    const glassTop = 18.4;
+    const cv = document.createElement('canvas');
+    cv.width = S.w; cv.height = S.h;
+    const dots = new THREE.CanvasTexture(cv);
+    dots.colorSpace = THREE.SRGBColorSpace;
+    dots.magFilter = THREE.NearestFilter;
+    k.own(dots);
+    const lit = k.own(new THREE.MeshBasicMaterial({ map: dots, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+    let picture;
+    k.sub('screen', () => {
+      k.slab(mat('#0b0c0e', { rough: 0.08, clearcoat: 1, ccRough: 0.03 }), 2, -374, 258, -34, 17, glassTop, 3, 0.4);
+      picture = k.decal(dots, S.x, S.y, S.x + S.w, S.y + S.h, glassTop + 0.06, { material: lit });
+    });
+    picture.visible = false;
+    const ring = haloRing(k, circleRing(7.5, 10), glassTop + 0.4);
+    let stamp;
+    k.update = (p, s) => {
+      if (s.touch) ring.position.set(S.x + s.touch.x, glassTop + 0.4, S.y + s.touch.y);
+      ring.material.opacity = s.touch ? 1 : 0;
+      if (stamp === s.stamp) return;
+      stamp = s.stamp;
+      const glow = s.powered ? s.lit || 0 : 0;
+      picture.visible = glow > 0;
+      if (!picture.visible) return;
+      // the backlight is what makes the picture visible: half the light, half as bright
+      lit.color.setScalar(0.06 + 0.94 * glow);
+      if (s.shown) tftCanvas(s.shown, cv);
+      else { const g = cv.getContext('2d'); g.fillStyle = '#f4f6f8'; g.fillRect(0, 0, S.w, S.h); }
+      dots.needsUpdate = true;
+    };
+    k.acts.screen = { x: 0, y: 0, h: glassTop };
+    k.labelAt = [130, 34, -392];
+  },
+
   joystick(k) {
     for (const p of DEFS.joystick.pins) k.tube(tin(), [[p.x, -5, 0], [p.x, 9, 0], [p.x, 12.5, -4], [p.x, 13.2, -20]], 1.2, 14);
     k.slab(mat('#22262d', { rough: 0.42, clearcoat: 0.6, ccRough: 0.25 }), -20, -148, 100, -14, 12, 15, 5, 0.4);
@@ -1180,6 +1474,8 @@ const BUILD = {
       haze.opacity = fast * 0.28;
     };
     k.animated = (s) => Math.abs(s.rpm || 0) > 5;
+    // along the red lead into the motor and back out along the black one
+    k.flow = [[0, 0, 0], [0, 4, 0], [0, 9, -6], [-3, 5, -18], [-6, 6, -30], [-2, 6, -40], [22, 6, -40], [26, 6, -30], [23, 5, -18], [20, 9, -6], [20, 4, 0], [20, 0, 0]];
     k.labelAt = [10, 112, -64];
   },
 
@@ -1248,6 +1544,8 @@ const BUILD = {
         k.cylZ(steel(), x, 4 + r, 3.6, up ? z0 - 2.5 : z1, up ? z0 : z1 + 2.5, 12);
       }
     }
+    // along the red lead, past the ends of the cells behind the wall of the holder, and back
+    k.flow = [[0, 0, 0], [0, 4, 0], [0, 9, -5], [-7, 5, -13], [-14, 8, -22], [-14, 8, -26.5], [34, 8, -26.5], [34, 8, -22], [27, 5, -13], [20, 9, -5], [20, 4, 0], [20, 0, 0]];
     k.labelAt = [10, r * 2 + 22, -78];
   },
 
@@ -1321,11 +1619,676 @@ const BUILD = {
     k.animated = () => performance.now() < showUntil;
     k.labelAt = [0, 60, 20];
   },
+
+  // a membrane keypad: sixteen domes under a printed foil, and a flat tail to its connector
+  keypad(k) {
+    const P = DEFS.keypad.pins, K = KEYPAD;
+    const sans = 'system-ui, "Segoe UI", Helvetica, Arial, sans-serif';
+    k.legs(P, 9, -5, 1.2, gold());
+    k.box(blackPlastic(), -6, 146, 3, 12, -6, 6);
+    // the foil
+    k.slab(mat('#1a1c21', { rough: 0.5, clearcoat: 0.3, ccRough: 0.4 }), -30, -252, 170, -54, 0, 2.4, 9, 0.5);
+    const print = k.tex(200, 198, 4, (g) => {
+      g.translate(30, 252);
+      g.strokeStyle = '#d9dde2'; g.lineWidth = 1.1;
+      g.beginPath(); g.roundRect(-24, -246, 188, 186, 7); g.stroke();
+      // the tail leaves under the foil
+      g.fillStyle = 'rgba(255,255,255,0.05)'; g.fillRect(-4, -60, 148, 6);
+    });
+    k.decal(print, -30, -252, 170, -54, 2.45, { rough: 0.5 });
+    const blue = mat('#2a62c4', { rough: 0.45, clearcoat: 0.4, ccRough: 0.3 }), red = mat('#c7362f', { rough: 0.45, clearcoat: 0.4, ccRough: 0.3 });
+    const keys = [];
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
+      const ch = K.keys[r][c], cx = K.x0 + c * K.dx, cz = K.y0 + r * K.dy, hw = K.w / 2, hh = K.h / 2;
+      let ring;
+      const g3 = k.sub('key' + (r * 4 + c), () => {
+        k.slab(/[0-9]/.test(ch) ? blue : red, cx - hw, cz - hh, cx + hw, cz + hh, 2.2, 4, 5, 0.7);
+        const legend = k.tex(K.w, K.h, 6, (g) => {
+          g.strokeStyle = 'rgba(255,255,255,0.75)'; g.lineWidth = 1;
+          g.beginPath(); g.roundRect(2.2, 2.2, K.w - 4.4, K.h - 4.4, 3.4); g.stroke();
+          g.font = `700 ${ch === '*' ? 26 : 19}px ${sans}`; g.fillStyle = '#ffffff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+          g.fillText(ch, K.w / 2, K.h / 2 + (ch === '*' ? 6.5 : 1.2));
+        });
+        k.decal(legend, cx - hw, cz - hh, cx + hw, cz + hh, 4.05, { rough: 0.45 });
+        const outline = roundedRect(cx - hw - 2.6, cz - hh - 2.6, cx + hw + 2.6, cz + hh + 2.6, 7);
+        outline.holes.push(roundedRect(cx - hw - 0.4, cz - hh - 0.4, cx + hw + 0.4, cz + hh + 0.4, 5));
+        ring = haloRing(k, outline, 4.3);
+      });
+      keys.push({ g: g3, ring });
+    }
+    // the tail: eight silver tracks in clear plastic, flat on the bench, then up into the connector
+    const tail = k.tex(148, 24, 6, (g, w, h) => {
+      g.fillStyle = '#e9e6dc'; g.fillRect(0, 0, w, h);
+      g.fillStyle = '#aeb3ba';
+      for (const p of P) g.fillRect(p.x + 4 - 3.4, 0, 6.8, h);
+    });
+    tail.wrapT = THREE.RepeatWrapping;
+    const path = [[-54, 1.0], [-34, 1.0], [-22, 2.2], [-12, 7.5], [-7, 11.2], [-4, 11.6]];
+    const pos = [], uv = [], idx = [];
+    path.forEach(([z, y], i) => {
+      pos.push(-4, y, z, 144, y, z); uv.push(0, i / (path.length - 1), 1, i / (path.length - 1));
+      if (i) { const a = i * 2 - 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+    });
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    const strip = new THREE.Mesh(geo, k.own(new THREE.MeshStandardMaterial({ map: tail, roughness: 0.4, metalness: 0.2, side: THREE.DoubleSide })));
+    strip.userData.flat = true;
+    k.put(strip);
+    k.update = (p, s) => {
+      keys.forEach((q, i) => {
+        const down = !!((s.down || 0) & (1 << i));
+        q.g.position.y = down ? -1.1 : 0;
+        q.ring.material.opacity = down ? 1 : 0;
+      });
+    };
+    k.labelAt = [70, 14, -262];
+  },
+
+  // one digit: eight LEDs behind a black face with milky windows, in a case with two rows of legs
+  sevenseg(k, part) {
+    const def = DEFS.sevenseg;
+    const col = LED_COLORS[part.props.color] || LED_COLORS.red;
+    const top = 41, x0 = -10, z0 = -135, x1 = 90, z1 = 15;
+    k.legs(def.pins, 6);
+    k.slab(mat('#dcdcd5', { rough: 0.5 }), x0, z0, x1, z1, 2.5, top, 3, 0.9);
+    // the digit leans a little to the right; SEG_SHAPE is a field of 13 by 18
+    const S = 5.4, ox = 19, oy = 27, lean = 0.1;
+    const segs = (g, paint) => {
+      g.save();
+      g.transform(S, 0, -lean * S, S, ox + lean * S * 18, oy);
+      SEGMENTS.forEach((id, i) => {
+        const style = paint(i);
+        if (!style) return;
+        g.fillStyle = style;
+        g.beginPath();
+        const q = SEG_SHAPE[id];
+        if (Array.isArray(q)) { q.forEach(([x, y], n) => (n ? g.lineTo(x, y) : g.moveTo(x, y))); g.closePath(); } else g.arc(q.cx, q.cy, q.r, 0, 7);
+        g.fill();
+      });
+      g.restore();
+    };
+    const face = k.tex(x1 - x0, z1 - z0, 6, (g, w, h) => {
+      g.fillStyle = '#121316'; g.beginPath(); g.roundRect(1.5, 1.5, w - 3, h - 3, 2.5); g.fill();
+      segs(g, () => '#474a50');
+    });
+    k.decal(face, x0, z0, x1, z1, top + 0.05, { opaque: true, rough: 0.35 });
+    // what is lit, painted over the face without shading
+    const cv = document.createElement('canvas');
+    cv.width = (x1 - x0) * 6; cv.height = (z1 - z0) * 6;
+    const lit = new THREE.CanvasTexture(cv);
+    lit.colorSpace = THREE.SRGBColorSpace;
+    k.own(lit);
+    const litMat = k.own(new THREE.MeshBasicMaterial({ map: lit, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+    const picture = k.decal(lit, x0, z0, x1, z1, top + 0.12, { material: litMat });
+    picture.visible = false;
+    // the type on the side: the letter tells which leg the LEDs share
+    const name = k.tex(100, 30, 8, (g) => { text(g, part.props.common === 'anode' ? '5161BS' : '5161AS', 50, 19, { color: '#6a6e74', size: 9, weight: 700 }); });
+    k.decalV(name, x0, 6, x1, 36, z1 + 0.06, { rough: 0.5 });
+    // the light lies flat over the face: a halo standing upright would cut through the case
+    const halo = k.pool(col.glow, 40, -60, 96, top + 0.3);
+    const pool = k.pool(col.glow, 40, -60, 120);
+    let seen = '';
+    k.update = (p, s) => {
+      const b = SEGMENTS.map((_, i) => (s.seg && s.seg[i] && s.seg[i].burned ? -1 : Math.min(2.2, (s.lit && s.lit[i]) || 0)));
+      const key = b.map((v) => Math.round(v * 24)).join(',');
+      if (key === seen) return;
+      seen = key;
+      const any = b.some((v) => v !== 0);
+      picture.visible = any;
+      const sum = b.reduce((a, v) => a + Math.max(0, v), 0);
+      halo.material.opacity = Math.min(0.5, sum * 0.09);
+      pool.material.opacity = Math.min(0.4, sum * 0.07);
+      if (!any) return;
+      const g = cv.getContext('2d');
+      g.setTransform(6, 0, 0, 6, 0, 0);
+      g.clearRect(0, 0, x1 - x0, z1 - z0);
+      // a soft bloom under the bars, then the bars themselves
+      g.save(); g.filter = 'blur(14px)'; g.globalAlpha = 0.55;
+      segs(g, (i) => (b[i] > 0.02 ? col.glow : null));
+      g.restore();
+      segs(g, (i) => {
+        if (b[i] < 0) return '#2b211c';
+        if (b[i] <= 0.02) return null;
+        const a = Math.min(1, 0.3 + b[i] * 0.7);
+        const [r, gg, bb] = [1, 3, 5].map((n) => parseInt(col.glow.slice(n, n + 2), 16));
+        // overdriven, the colour washes out towards white
+        const w = Math.max(0, Math.min(0.6, (b[i] - 1) * 0.5));
+        return `rgba(${Math.round(r + (255 - r) * w)},${Math.round(gg + (255 - gg) * w)},${Math.round(bb + (255 - bb) * w)},${a.toFixed(3)})`;
+      });
+      lit.needsUpdate = true;
+    };
+    k.labelAt = [40, top + 8, -146];
+  },
+
+  // four digits and a colon on a small board, with the driver chip underneath
+  tm1637(k) {
+    const def = DEFS.tm1637;
+    breakout(k, def, '#1a4f9c', -70, -100, 130, 14, (g) => {
+      for (const [x, y] of [[-60, -90], [120, -90], [-60, 4], [120, 4]]) ringHole(g, x, y, 4.6);
+      def.pins.forEach((p) => text(g, p.id, p.x, -9.4, { color: '#cfdcf2', size: 5.2 }));
+      text(g, 'TM1637', 100, -9.4, { color: '#8ea6cf', size: 5.4 });
+    });
+    const bx0 = -46, bz0 = -88, bx1 = 106, bz1 = -24, top = PCB_TOP + 24;
+    k.slab(mat('#e4e4de', { rough: 0.5 }), bx0, bz0, bx1, bz1, PCB_TOP, top, 2, 0.8);
+    // where the four digits stand on the face, and the colon between the second and the third
+    const S = 2.4, DX = [12, 44, 84, 116], oy = 9.4, lean = 0.09;
+    const digits = (g, paint) => {
+      DX.forEach((dx, d) => {
+        g.save();
+        g.transform(S, 0, -lean * S, S, dx + lean * S * 18, oy);
+        SEGMENTS.slice(0, 7).forEach((id, i) => {
+          const style = paint(d, i);
+          if (!style) return;
+          g.fillStyle = style;
+          g.beginPath();
+          SEG_SHAPE[id].forEach(([x, y], n) => (n ? g.lineTo(x, y) : g.moveTo(x, y)));
+          g.closePath(); g.fill();
+        });
+        g.restore();
+      });
+      const style = paint(1, 7);
+      if (style) { g.fillStyle = style; for (const [x, y] of [[76.8, 23], [75.2, 39]]) { g.beginPath(); g.arc(x, y, 2.5, 0, 7); g.fill(); } }
+    };
+    const face = k.tex(bx1 - bx0, bz1 - bz0, 6, (g, w, h) => {
+      g.fillStyle = '#101114'; g.beginPath(); g.roundRect(1.2, 1.2, w - 2.4, h - 2.4, 1.5); g.fill();
+      digits(g, () => '#3b2526');
+    });
+    k.decal(face, bx0, bz0, bx1, bz1, top + 0.05, { opaque: true, rough: 0.3 });
+    const cv = document.createElement('canvas');
+    cv.width = (bx1 - bx0) * 6; cv.height = (bz1 - bz0) * 6;
+    const lit = new THREE.CanvasTexture(cv);
+    lit.colorSpace = THREE.SRGBColorSpace;
+    k.own(lit);
+    const litMat = k.own(new THREE.MeshBasicMaterial({ map: lit, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+    const picture = k.decal(lit, bx0, bz0, bx1, bz1, top + 0.12, { material: litMat });
+    picture.visible = false;
+    const halo = k.pool('#ff4a3d', 30, -56, 112, top + 0.3);
+    let stamp;
+    k.update = (p, s) => {
+      const key = s.stamp + ':' + !!s.powered;
+      if (stamp === key) return;
+      stamp = key;
+      const m = s.powered && s.model && s.model.on ? s.model : null;
+      let n = 0;
+      if (m) for (let d = 0; d < 4; d++) for (let i = 0; i < 8; i++) n += (m.seg[d] >> i) & 1;
+      picture.visible = n > 0;
+      const level = m ? (m.bright + 1) / 8 : 0;
+      halo.material.opacity = Math.min(0.5, n * 0.022) * (0.3 + 0.7 * level);
+      if (!n) return;
+      const g = cv.getContext('2d');
+      g.setTransform(6, 0, 0, 6, 0, 0);
+      g.clearRect(0, 0, bx1 - bx0, bz1 - bz0);
+      const on = (d, i) => ((m.seg[d] >> i) & 1 ? '#ff3d2e' : null);
+      g.save(); g.filter = 'blur(9px)'; g.globalAlpha = 0.6 * level;
+      digits(g, on);
+      g.restore();
+      g.globalAlpha = 0.3 + 0.7 * level;
+      digits(g, on);
+      g.globalAlpha = 1;
+      lit.needsUpdate = true;
+    };
+    k.labelAt = [30, top + 14, -106];
+  },
+
+  // a 28BYJ-48 with its driver board: the board on the pins, the motor behind it, shaft up
+  stepper(k) {
+    const def = DEFS.stepper;
+    breakout(k, def, '#1c6a3f', -28, -100, 128, 13, (g) => {
+      ringHole(g, -18, -90, 4.4); ringHole(g, 118, -90, 4.4);
+      ['IN1', 'IN2', 'IN3', 'IN4', '−', '+'].forEach((t, i) => text(g, t, i * 20, -9.4, { color: '#d5ecd9', size: i > 3 ? 7 : 5.2 }));
+      ['A', 'B', 'C', 'D'].forEach((t, i) => text(g, t, 4 + i * 17, -29.5, { color: '#d5ecd9', size: 5.2 }));
+      text(g, '5-12V', 104, -20, { color: '#9fc7a8', size: 4.8 });
+      text(g, 'ULN2003', 104, -50, { color: '#9fc7a8', size: 4.8 });
+      text(g, 'STEPPER', 104, -43, { color: '#9fc7a8', size: 4.8 });
+    });
+    // the driver chip in its DIP case
+    k.slab(chip(), 8, -66, 76, -42, PCB_TOP + 1.4, PCB_TOP + 9, 1.5, 0.4);
+    for (let i = 0; i < 8; i++) for (const z of [-68.5, -41.5]) k.box(tin(), 11.6 + i * 8.2, 14.8 + i * 8.2, PCB_TOP, PCB_TOP + 5, z - 1.6, z + 1.6);
+    const name = k.tex(68, 24, 8, (g) => {
+      g.fillStyle = '#34373d'; g.beginPath(); g.arc(3, 12, 2.4, Math.PI * 1.5, Math.PI * 0.5); g.fill();
+      text(g, 'ULN2003A', 36, 14.4, { color: '#8f98a3', size: 6.6, weight: 700 });
+    });
+    k.decal(name, 8, -66, 76, -42, PCB_TOP + 9.05, { rough: 0.4 });
+    // four LEDs, one for each coil, and their resistors
+    const lamps = [0, 1, 2, 3].map((i) => {
+      const x = 4 + i * 17;
+      const m = emissive(k, '#5a1f1c', { emissive: '#ff4a3d', rough: 0.3 });
+      k.box(m, x - 3.6, x + 3.6, PCB_TOP, PCB_TOP + 2.6, -24.5, -19.5);
+      return { m, halo: k.glow('#ff5548', x, PCB_TOP + 5, -22, 30) };
+    });
+    smallParts(k, [[0.5, -37.5, 7, 4], [17.5, -37.5, 7, 4], [34.5, -37.5, 7, 4], [51.5, -37.5, 7, 4]], '#2b2d33');
+    // the white socket the motor plugs into
+    const CX = [32, 44, 56, 68, 80];
+    k.slab(mat('#eeeee8', { rough: 0.5 }), 22, -97, 90, -79, PCB_TOP, PCB_TOP + 17, 1.5, 0.6);
+    k.slab(mat('#f6f6f1', { rough: 0.5 }), 25, -95, 87, -81, PCB_TOP + 17, PCB_TOP + 23, 1.2, 0.6);
+    // the motor: a can of sheet metal, standing on its back
+    const cx = 50, cz = -178, R = 56, H = 60;
+    const can = mat('#c9ced4', { metal: 1, rough: 0.3 });
+    k.lathe(can, cx, cz, [[0, 0], [R - 2, 0], [R, 2], [R, H - 2], [R - 2, H], [0, H]], 48);
+    // the two ears it is screwed down by
+    const ears = roundedRect(cx - 82, cz - 13, cx + 82, cz + 13, 13);
+    for (const x of [cx - 70, cx + 70]) { const h = new THREE.Path(); h.absarc(x, cz, 7, 0, Math.PI * 2, true); ears.holes.push(h); }
+    k.extrude(can, ears, H - 4, H - 1, 0.4);
+    // the blue cap over the place where the wires are soldered on
+    const cap = mat('#2c6fd0', { rough: 0.4, clearcoat: 0.4 });
+    k.slab(cap, cx - 30, cz + R - 12, cx + 30, cz + R + 8, 4, 46, 4, 1.2);
+    const wires = ['#2f6fe0', '#e88ab4', '#f0c61e', '#f08a1c', '#d12c2c'];
+    wires.forEach((c, i) => {
+      const x = cx - 14 + i * 7, to = CX[i];
+      k.tube(mat(c, { rough: 0.5 }), [[x, 26, cz + R + 6], [x, 30, cz + R + 13], [(x + to) / 2, 46, -103], [to, 44, -90], [to, PCB_TOP + 21, -88]], 1.9, 22);
+    });
+    const label = k.tex(92, 44, 6, (g, w, h) => {
+      g.fillStyle = '#eceff2'; g.beginPath(); g.roundRect(0.5, 0.5, w - 1, h - 1, 3); g.fill();
+      text(g, '28BYJ-48', w / 2, 17, { color: '#2e343b', size: 9.6, weight: 700 });
+      text(g, '5 V DC', w / 2, 29, { color: '#4a525b', size: 7 });
+      text(g, 'stepper · 1 : 64', w / 2, 38.5, { color: '#59616a', size: 5 });
+    });
+    k.decal(label, cx - 46, cz + 2, cx + 46, cz + 46, H + 0.05, { rough: 0.6 });
+    // the shaft comes out off centre, through a raised bearing
+    const sx = cx, sz = cz - 28;
+    k.cyl(can, sx, sz, 19, H, H + 7, 32);
+    k.cyl(mat('#b88a3e', { metal: 1, rough: 0.3 }), sx, sz, 11, H + 7, H + 9, 24);
+    const flat = new THREE.Shape();
+    const a0 = Math.asin(5 / 8.5);
+    flat.absarc(0, 0, 8.5, a0, Math.PI - a0, false); flat.absarc(0, 0, 8.5, Math.PI + a0, -a0, false); flat.closePath();
+    const arm = new THREE.Shape();
+    arm.moveTo(-7, 0); arm.lineTo(-3, -40); arm.lineTo(0, -44); arm.lineTo(3, -40); arm.lineTo(7, 0); arm.absarc(0, 0, 13, 0, Math.PI, false); arm.closePath();
+    const shaft = k.sub(null, () => {
+      k.extrude(mat('#d8b56a', { metal: 1, rough: 0.25 }), flat, H + 9, H + 44, 0.5);
+      // a pointer pushed onto the shaft, so that the eye can follow it
+      k.extrude(mat('#f4f5f6', { rough: 0.38 }), arm, H + 30, H + 34, 0.5);
+      k.cyl(mat('#f4f5f6', { rough: 0.38 }), 0, 0, 13, H + 30, H + 34, 24);
+      k.box(mat('#d8452f', { rough: 0.4 }), -2.6, 2.6, H + 34, H + 34.8, -41, -15);
+    }, [sx, 0, sz]);
+    k.update = (p, s) => {
+      shaft.rotation.y = -(s.angle || 0) * DEG;
+      lamps.forEach((q, i) => {
+        const v = Math.max(0, Math.min(1, (s.led && s.led[i]) || 0));
+        q.m.emissiveIntensity = v * 2.4;
+        q.halo.material.opacity = v * 0.7;
+      });
+    };
+    k.animated = (s) => Math.abs(s.rpm || 0) > 0.01;
+    k.labelAt = [cx, H + 58, sz];
+  },
+
+  // a TO-92 case, flat side to the front
+  ds18b20(k) {
+    k.tube(tin(), [[0, -5, 0], [0, 9, 0], [11, 19, 0], [11, 26, 0]], 1.15, 14);
+    k.tube(tin(), [[20, -5, 0], [20, 26, 0]], 1.15, 6);
+    k.tube(tin(), [[40, -5, 0], [40, 9, 0], [29, 19, 0], [29, 26, 0]], 1.15, 14);
+    const epoxy = k.own(new THREE.MeshStandardMaterial({ color: '#1c1d20', roughness: 0.42, emissive: new THREE.Color('#ff3408'), emissiveIntensity: 0 }));
+    const outline = new THREE.Shape();
+    outline.moveTo(2.8, 6); outline.lineTo(37.2, 6); outline.absarc(20, -2, 19, 0.435, Math.PI - 0.435, true); outline.lineTo(2.8, 6);
+    k.extrude(epoxy, outline, 22, 52, 0.8);
+    const face = k.tex(34, 30, 8, (g) => {
+      text(g, 'DALLAS', 17, 11, { color: '#9aa3ad', size: 5, weight: 700 });
+      text(g, 'DS18B20', 17, 20, { color: '#cfd4da', size: 6.2, weight: 700 });
+    });
+    k.decalV(face, 3, 22, 37, 52, 6.06, { rough: 0.4 });
+    const names = k.tex(64, 10, 8, (g) => { ['GND', 'DQ', 'VDD'].forEach((t, i) => text(g, t, 12 + i * 20, 7.6, { color: '#8a8f96', size: 6, weight: 700 })); });
+    k.decal(names, -12, 4, 52, 14, 0.5);
+    const ember = k.glow('#ff5a1c', 20, 38, 3, 60);
+    const fresh = new THREE.Color('#1c1d20'), charred = new THREE.Color('#4a362c');
+    k.update = (p, s) => {
+      epoxy.color.copy(s.fried ? charred : fresh);
+      // wired the wrong way round it cooks itself
+      epoxy.emissiveIntensity = s.fried ? 0.5 : 0;
+      ember.material.opacity = s.fried ? 0.3 : 0;
+    };
+    k.labelAt = [20, 64, 0];
+  },
+
+  // a microSD socket on a board of its own, with a regulator and a level shifter for 5 V
+  sdcard(k, part) {
+    const def = DEFS.sdcard;
+    const has = part.props.card !== false;
+    breakout(k, def, '#1a4f9c', -12, -192, 112, 13, (g) => {
+      ringHole(g, 0, -180, 4.4); ringHole(g, 100, -180, 4.4);
+      def.pins.forEach((p) => text(g, p.id, p.x, -9.4, { color: '#cfdcf2', size: 4.7 }));
+      text(g, 'MicroSD Card Adapter', 50, -22, { color: '#8ea6cf', size: 5 });
+    });
+    // the socket: a lid of sheet metal, open towards the far edge
+    const lid = mat('#cfd4da', { metal: 1, rough: 0.24 });
+    k.slab(lid, 12, -170, 88, -80, PCB_TOP, PCB_TOP + 7.4, 2, 0.6);
+    const stamped = k.tex(76, 90, 6, (g, w, h) => {
+      g.strokeStyle = 'rgba(70,78,88,0.55)'; g.lineWidth = 0.8;
+      g.strokeRect(6, 8, w - 12, h - 30);
+      g.beginPath(); g.moveTo(6, h - 14); g.lineTo(w - 6, h - 14); g.stroke();
+      g.fillStyle = 'rgba(40,46,54,0.5)';
+      for (const x of [14, 34, 54]) g.fillRect(x, h - 10, 8, 5);
+      text(g, 'micro SD', w / 2, 40, { color: 'rgba(60,68,78,0.8)', size: 7, weight: 700 });
+      g.beginPath(); g.moveTo(w / 2 - 8, 56); g.lineTo(w / 2 + 8, 56); g.lineTo(w / 2, 48); g.closePath(); g.fill();
+    });
+    k.decal(stamped, 12, -170, 88, -80, PCB_TOP + 7.45, { rough: 0.4, metal: 0.7 });
+    k.box(mat('#08090a', { rough: 0.7 }), 16, 84, PCB_TOP + 1.4, PCB_TOP + 5.6, -171, -169.4);
+    if (has) {
+      // the card: its notched corner and its ridge stick out of the socket
+      const card = new THREE.Shape();
+      card.moveTo(17, -110); card.lineTo(83, -110); card.lineTo(83, -182); card.lineTo(79, -186); card.lineTo(79, -194); card.lineTo(77, -196);
+      card.lineTo(19, -196); card.lineTo(17, -194); card.lineTo(17, -110);
+      k.extrude(mat('#16181c', { rough: 0.45 }), card, PCB_TOP + 1.8, PCB_TOP + 5.2, 0.4);
+      k.box(mat('#16181c', { rough: 0.45 }), 21, 75, PCB_TOP + 5.2, PCB_TOP + 6.6, -195, -191.5);
+      const size = Number(part.props.size) || 8;
+      const print = k.tex(62, 26, 8, (g) => {
+        g.fillStyle = '#c7362f'; g.fillRect(0, 9, 62, 17);
+        text(g, `${size} GB`, 31, 21.6, { color: '#ffffff', size: 9, weight: 700 });
+        text(g, size > 2 ? 'micro SDHC' : 'micro SD', 31, 6.4, { color: '#aeb5bd', size: 5.2 });
+      });
+      k.decal(print, 19, -196, 81, -170, PCB_TOP + 5.25, { rough: 0.5 });
+    }
+    // regulator, level shifter and what goes with them
+    k.slab(chip(), 14, -66, 44, -46, PCB_TOP, PCB_TOP + 5.4, 1.5, 0.4);
+    k.box(tin(), 20, 38, PCB_TOP, PCB_TOP + 3, -72, -66);
+    for (const x of [17, 27, 37]) k.box(tin(), x, x + 4, PCB_TOP, PCB_TOP + 2, -46, -41);
+    k.slab(chip(), 58, -70, 92, -44, PCB_TOP, PCB_TOP + 4.6, 1.5, 0.4);
+    for (let i = 0; i < 7; i++) for (const z of [-73, -41]) k.box(tin(), 60.6 + i * 4.6, 62.8 + i * 4.6, PCB_TOP, PCB_TOP + 2, z - 2.4, z + 2.4);
+    smallParts(k, [[-6, -64, 4.6, 9], [100, -120, 4.6, 9], [100, -100, 4.6, 9], [-6, -120, 4.6, 9], [48, -62, 4.6, 9]]);
+    smallParts(k, [[-6, -100, 4.6, 9], [-6, -84, 4.6, 9], [100, -84, 4.6, 9]], '#2b2d33');
+    k.labelAt = [50, 34, -200];
+  },
+
+  // a DIP-16 case astride the gap of a breadboard, the notch to the left
+  hc595(k) {
+    const P = DEFS.hc595.pins;
+    for (const p of P) {
+      const far = p.y < -30;                 // the row behind the gap
+      const zi = far ? p.y + 5 : p.y - 5;    // where the leg leaves the case
+      k.box(tin(), p.x - 1.3, p.x + 1.3, -5, 8, p.y - 0.7, p.y + 0.7);
+      k.box(tin(), p.x - 3.2, p.x + 3.2, 6, 14, p.y - 0.7, p.y + 0.7);
+      k.box(tin(), p.x - 3.2, p.x + 3.2, 12.6, 14, Math.min(zi, p.y) - 0.7, Math.max(zi, p.y) + 0.7);
+    }
+    const x0 = -9, x1 = 149, z0 = -55, z1 = -5;
+    const body = new THREE.Shape();
+    body.moveTo(x0, z0); body.lineTo(x1, z0); body.lineTo(x1, z1); body.lineTo(x0, z1);
+    body.lineTo(x0, -24); body.absarc(x0, -30, 6, Math.PI / 2, -Math.PI / 2, true); body.lineTo(x0, z0);
+    k.extrude(chip(), body, 8, 24, 0.8);
+    const print = k.tex(x1 - x0, z1 - z0, 6, (g) => {
+      g.translate(-x0, -z0);
+      text(g, '74HC595', 74, -25.4, { color: '#8f98a3', size: 11, weight: 700 });
+      // the dot next to pin 1
+      g.fillStyle = '#3a3d43'; g.beginPath(); g.arc(4, -13, 3, 0, 7); g.fill();
+    });
+    k.decal(print, x0, z0, x1, z1, 24.05, { rough: 0.4 });
+    k.labelAt = [70, 34, -30];
+  },
+
+  // a MAX7219 module: the 8 by 8 matrix sits on the board, a header at each end
+  max7219(k) {
+    const def = DEFS.max7219;
+    const x0 = -16, z0 = -56, x1 = 216, z1 = 136, top = 4.8;
+    k.slab(mat('#1a4f9c', { rough: 0.42, clearcoat: 0.6, ccRough: 0.25 }), x0, z0, x1, z1, 2, top, 5, 0.4);
+    const silk = k.tex(x1 - x0, z1 - z0, 5, (g) => {
+      g.translate(-x0, -z0);
+      for (const [x, y] of [[-6, -46], [206, -46], [-6, 126], [206, 126]]) ringHole(g, x, y, 4.4);
+      ['VCC', 'GND', 'DIN', 'CS', 'CLK'].forEach((t, i) => text(g, t, 7.5, i * 20 + 1.8, { color: '#cfdcf2', size: 4.5, align: 'left' }));
+      ['VCC', 'GND', 'DOUT', 'CS', 'CLK'].forEach((t, i) => text(g, t, 192.5, i * 20 + 1.8, { color: '#cfdcf2', size: 4.5, align: 'right' }));
+      text(g, 'MAX7219', 100, -45, { color: '#8ea6cf', size: 5.4 });
+    });
+    k.decal(silk, x0, z0, x1, z1, top + 0.05, { rough: 0.5 });
+    // the headers: a wire plugs onto each pin from above
+    for (const x of [0, 200]) k.box(blackPlastic(), x - 5, x + 5, top, top + 5, -8, 88);
+    const posts = new THREE.InstancedMesh(new THREE.BoxGeometry(4.2, 15, 4.2), gold(), def.pins.length);
+    const m4 = new THREE.Matrix4();
+    def.pins.forEach((p, i) => { posts.setMatrixAt(i, m4.makeTranslation(p.x, top + 12.5, p.y)); k.pin(p.id, p.x, top + 5, p.y, 'post'); });
+    k.put(posts);
+    // the matrix: 64 LEDs behind round windows in a black face
+    const bx0 = 20, bz0 = -40, bx1 = 180, bz1 = 120, face = top + 27;
+    k.slab(mat('#e6e6e0', { rough: 0.5 }), bx0, bz0, bx1, bz1, top, face, 2, 0.8);
+    const dots = (g, paint) => {
+      for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+        const style = paint(r, c);
+        if (!style) continue;
+        g.fillStyle = style;
+        g.beginPath(); g.arc(10 + c * 20, 10 + r * 20, 7.4, 0, 7); g.fill();
+      }
+    };
+    const dark = k.tex(160, 160, 5, (g, w, h) => {
+      g.fillStyle = '#111215'; g.beginPath(); g.roundRect(1, 1, w - 2, h - 2, 2); g.fill();
+      dots(g, () => '#404248');
+    });
+    k.decal(dark, bx0, bz0, bx1, bz1, face + 0.05, { opaque: true, rough: 0.35 });
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 800;
+    const lit = new THREE.CanvasTexture(cv);
+    lit.colorSpace = THREE.SRGBColorSpace;
+    k.own(lit);
+    const litMat = k.own(new THREE.MeshBasicMaterial({ map: lit, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+    const picture = k.decal(lit, bx0, bz0, bx1, bz1, face + 0.12, { material: litMat });
+    picture.visible = false;
+    const halo = k.pool('#ff4a3d', 100, 40, 150, face + 0.3);
+    let stamp;
+    k.update = (p, s) => {
+      const key = s.stamp + ':' + !!s.powered;
+      if (stamp === key) return;
+      stamp = key;
+      const on = (r, c) => (s.powered && MATRIX.on(s, r, c) ? '#ff3d2e' : null);
+      let n = 0;
+      for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) if (on(r, c)) n++;
+      picture.visible = n > 0;
+      const level = n ? MATRIX.level(s) : 0;
+      halo.material.opacity = Math.min(0.5, n * 0.012) * (0.35 + 0.65 * level);
+      if (!n) return;
+      const g = cv.getContext('2d');
+      g.setTransform(5, 0, 0, 5, 0, 0);
+      g.clearRect(0, 0, 160, 160);
+      g.save(); g.filter = 'blur(8px)'; g.globalAlpha = 0.25 + 0.4 * level;
+      dots(g, on);
+      g.restore();
+      // the dimmest of the sixteen steps is still plain to see
+      g.globalAlpha = 0.5 + 0.5 * level;
+      dots(g, on);
+      g.globalAlpha = 1;
+      lit.needsUpdate = true;
+    };
+    k.labelAt = [100, face + 12, -60];
+  },
+
+  // a VS1838B: black epoxy on three legs, the dome over the photodiode to the front
+  irrecv(k) {
+    for (const p of DEFS.irrecv.pins) k.tube(tin(), [[p.x, -5, 0], [p.x, 26, 0]], 1.15, 6);
+    const epoxy = mat('#16171b', { rough: 0.3, clearcoat: 0.7, ccRough: 0.2 });
+    k.extrude(epoxy, roundedRect(-4, -9, 44, 5, 2.5), 22, 76, 1.4);
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(15, 28, 18), epoxy);
+    dome.scale.z = 0.62;
+    dome.position.set(20, 54, 4.2);
+    k.put(dome);
+    const names = k.tex(64, 10, 8, (g) => { ['OUT', 'GND', 'VCC'].forEach((t, i) => text(g, t, 12 + i * 20, 7.6, { color: '#8a8f96', size: 6, weight: 700 })); });
+    k.decal(names, -12, 4, 52, 14, 0.5);
+    k.labelAt = [20, 88, 0];
+  },
+
+  // a slim remote control lying on the bench, its LED at the far end
+  irremote(k) {
+    const sans = 'system-ui, "Segoe UI", Helvetica, Arial, sans-serif';
+    const top = 11;
+    k.slab(mat('#1c1e23', { rough: 0.5, clearcoat: 0.3, ccRough: 0.4 }), -58, -192, 58, 192, 0, top, 20, 2.4);
+    const foil = k.tex(116, 384, 4, (g) => {
+      g.translate(58, 192);
+      g.strokeStyle = 'rgba(217,221,226,0.5)'; g.lineWidth = 1;
+      g.beginPath(); g.roundRect(-52, -150, 104, 324, 16); g.stroke();
+    });
+    k.decal(foil, -58, -192, 58, 192, top + 0.05, { rough: 0.5 });
+    const cap = (c) => mat(c, { rough: 0.45, clearcoat: 0.4, ccRough: 0.3 });
+    const keys = IR.keys.map((key, n) => {
+      const cx = IR.x0 + (n % IR.cols) * IR.dx, cz = IR.y0 + Math.floor(n / IR.cols) * IR.dy, r = IR.r;
+      const digit = /^[0-9]$/.test(key.label), power = n === 0;
+      let ring;
+      const g3 = k.sub('key' + n, () => {
+        k.cyl(cap(power ? '#c7362f' : digit ? '#f1f2f0' : '#aeb7c4'), cx, cz, r, top - 1, top + 3.2, 32);
+        const legend = k.tex(r * 2, r * 2, 8, (g) => {
+          const len = key.label.length;
+          g.font = `700 ${len === 1 ? 15 : len < 4 ? 9.4 : len === 4 ? 7 : 6.4}px ${sans}`;
+          g.fillStyle = power ? '#ffffff' : '#1b1d22'; g.textAlign = 'center'; g.textBaseline = 'middle';
+          g.fillText(key.label, r, r + (len === 1 ? 1 : 0.5));
+        });
+        k.decal(legend, cx - r, cz - r, cx + r, cz + r, top + 3.25, { rough: 0.45 });
+        ring = haloRing(k, circleRing(r + 0.6, r + 3.4), top + 2.2);
+        ring.position.x = cx; ring.position.z = cz;
+      });
+      return { g: g3, ring };
+    });
+    // the LED looks out of the far end
+    const lamp = emissive(k, '#cfc3cb', { emissive: '#ff4f6e', rough: 0.2 });
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(4.6, 20, 14), lamp);
+    bulb.position.set(0, 6, -191.5);
+    k.put(bulb);
+    const halo = k.glow('#ff5a78', 0, 7, -196, 54);
+    k.update = (p, s) => {
+      keys.forEach((q, i) => {
+        const down = !!((s.down || 0) & (1 << i));
+        q.g.position.y = down ? -1.6 : 0;
+        q.ring.material.opacity = down ? 1 : 0;
+      });
+      lamp.emissiveIntensity = s.lit ? 2.6 : 0;
+      halo.material.opacity = s.lit ? 0.8 : 0;
+    };
+    k.animated = (s) => !!s.down;
+    k.labelAt = [0, 26, -204];
+  },
+
+  // an RC522 reader: the antenna is the coil of tracks that takes up most of the board
+  rc522(k) {
+    const def = DEFS.rc522;
+    breakout(k, def, '#1a4f9c', -12, -234, 152, 13, (g) => {
+      for (const [x, y] of [[20, -40], [120, -40]]) ringHole(g, x, y, 4.2);
+      ['SDA', 'SCK', 'MOSI', 'MISO', 'IRQ', 'GND', 'RST', '3.3V'].forEach((t, i) => text(g, t, i * 20, -9.4, { color: '#cfdcf2', size: 4.3 }));
+      text(g, 'RFID-RC522', 70, -24, { color: '#8ea6cf', size: 5.2 });
+    });
+    // the chip, its crystal and what goes with them
+    k.slab(chip(), 54, -80, 86, -48, PCB_TOP, PCB_TOP + 3.6, 1.5, 0.4);
+    k.slab(steel(), 98, -76, 130, -62, PCB_TOP, PCB_TOP + 5.2, 6, 1);
+    smallParts(k, [[36, -78, 4.6, 9], [36, -62, 4.6, 9], [92, -54, 9, 4.6], [110, -54, 9, 4.6], [44, -44, 9, 4.6]]);
+    smallParts(k, [[2, -78, 9, 4.6], [128, -50, 4.6, 9]], '#2b2d33');
+    const lamp = emissive(k, '#5a1f1a', { emissive: '#ff4a3a', rough: 0.3 });
+    k.box(lamp, 8, 16, PCB_TOP, PCB_TOP + 2.6, -62, -56);
+    const halo = k.glow('#ff4a3a', 12, PCB_TOP + 5, -59, 30);
+    let card, fob;
+    k.sub('tag', () => {
+      const coil = k.tex(152, 136, 5, (g) => {
+        g.strokeStyle = '#4c8ae0'; g.lineWidth = 2.2;
+        for (let i = 0; i < 4; i++) { g.beginPath(); g.roundRect(5 + i * 5.4, 5 + i * 5.4, 142 - i * 10.8, 126 - i * 10.8, 9 - i * 1.5); g.stroke(); }
+      });
+      k.decal(coil, -6, -230, 146, -94, PCB_TOP + 0.1, { rough: 0.45 });
+      // the two tags: a card, and a fob for a key ring
+      card = k.slab(mat('#f3f4f2', { rough: 0.4, clearcoat: 0.5, ccRough: 0.3 }), -6, -230, 146, -134, PCB_TOP + 0.4, PCB_TOP + 2.8, 9, 0.6);
+      const drop = new THREE.Shape();
+      const a = 40 * DEG;
+      drop.absarc(70, -160, 30, -a, Math.PI + a, false);
+      drop.absarc(70, -214, 11, Math.PI + 0.35, -0.35, false);
+      drop.closePath();
+      const eye = new THREE.Path();
+      eye.absarc(70, -214, 5, 0, Math.PI * 2, true);
+      drop.holes.push(eye);
+      fob = k.extrude(mat('#1f5fd0', { rough: 0.35, clearcoat: 0.6, ccRough: 0.2 }), drop, PCB_TOP + 0.4, PCB_TOP + 8.4, 2);
+    });
+    k.update = (p, s) => {
+      lamp.emissiveIntensity = s.powered ? 2.4 : 0;
+      halo.material.opacity = s.powered ? 0.7 : 0;
+      const on = p.props.present === true || !!s.held;
+      card.visible = on && p.props.tag !== 'fob';
+      fob.visible = on && p.props.tag === 'fob';
+    };
+    k.labelAt = [70, 30, -240];
+  },
+
+  // an L298N module: the chip stands against its heat sink, screw terminals on three sides
+  l298n(k) {
+    const def = DEFS.l298n, T = 8.8;
+    const x0 = -56, z0 = -212, x1 = 276, z1 = 16;
+    const holes = [[x0 + 12, z0 + 12], [x1 - 12, z0 + 12], [x0 + 12, -34], [x1 - 12, -34]];
+    for (const [x, z] of holes) k.cyl(steel(), x, z, 5, 0, T - 2.8, 12);
+    k.slab(mat('#b3261e', { rough: 0.42, clearcoat: 0.6, ccRough: 0.25 }), x0, z0, x1, z1, T - 2.8, T, 6, 0.4);
+    const silk = k.tex(x1 - x0, z1 - z0, 4, (g) => {
+      g.translate(-x0, -z0);
+      for (const [x, y] of holes) ringHole(g, x, y, 5.4);
+      const ink = '#f6dcd8';
+      ['ENA', 'IN1', 'IN2', 'IN3', 'IN4', 'ENB'].forEach((t, i) => text(g, t, 120 + i * 20, 12.6, { color: ink, size: 4.6 }));
+      ['+12V', 'GND', '+5V'].forEach((t, i) => text(g, t, i * 40, -24, { color: ink, size: 5.4 }));
+      text(g, 'OUT1', -20, -78, { color: ink, size: 5.4, align: 'left' });
+      text(g, 'OUT2', -20, -118, { color: ink, size: 5.4, align: 'left' });
+      text(g, 'OUT4', 240, -78, { color: ink, size: 5.4, align: 'right' });
+      text(g, 'OUT3', 240, -118, { color: ink, size: 5.4, align: 'right' });
+      text(g, 'L298N', 110, -124, { color: ink, size: 7, weight: 700 });
+    });
+    k.decal(silk, x0, z0, x1, z1, T + 0.05, { rough: 0.5 });
+    // the screw terminals: one of three ways at the front, one of two at each side
+    const blue = mat('#2a62c4', { rough: 0.5 });
+    const dark = mat('#0b0c0e', { rough: 0.7 });
+    k.box(blue, -18, 98, T, T + 26, -15, 14);
+    k.box(blue, -55, -24, T, T + 26, -138, -62);
+    k.box(blue, 244, 275, T, T + 26, -138, -62);
+    for (const p of def.pins.filter((q) => q.screw)) {
+      k.cyl(steel(), p.x, p.y, 7.5, T + 26, T + 27.4, 20);
+      k.box(mat('#555b63', { rough: 0.6 }), p.x - 5.5, p.x + 5.5, T + 27.3, T + 27.7, p.y - 0.9, p.y + 0.9);
+      // where the wire goes in
+      if (p.y === 0) k.box(dark, p.x - 6, p.x + 6, T + 4, T + 13, 13.6, 14.3);
+      else if (p.x < 0) k.box(dark, -55.3, -54.6, T + 4, T + 13, p.y - 6, p.y + 6);
+      else k.box(dark, 274.6, 275.3, T + 4, T + 13, p.y - 6, p.y + 6);
+      k.pin(p.id, p.x, T + 26, p.y, 'hole');
+    }
+    // the header for the six control pins
+    const head = def.pins.filter((q) => !q.screw);
+    k.box(blackPlastic(), 111, 229, T, T + 5, -5, 5);
+    for (const x of [120, 220]) k.box(blackPlastic(), x - 5, x + 5, T, T + 5, -19, -5);
+    const posts = new THREE.InstancedMesh(new THREE.BoxGeometry(4.2, 15, 4.2), gold(), head.length + 2);
+    const m4 = new THREE.Matrix4();
+    head.forEach((p, i) => { posts.setMatrixAt(i, m4.makeTranslation(p.x, T + 12.5, p.y)); k.pin(p.id, p.x, T + 5, p.y, 'post'); });
+    // behind each enable pin a pin with 5 V, for the jumper
+    [120, 220].forEach((x, i) => posts.setMatrixAt(head.length + i, m4.makeTranslation(x, T + 12.5, -14)));
+    k.put(posts);
+    const caps = k.sub(null, () => {
+      for (const x of [120, 220]) k.slab(mat('#23262c', { rough: 0.45 }), x - 5.6, -19.6, x + 5.6, 5.6, T + 5.2, T + 18.5, 1.5, 0.8);
+    });
+    // the heat sink: a plate the chip is screwed to, and fins behind it
+    const sink = mat('#1a1b1e', { rough: 0.5, metal: 0.55 });
+    k.box(sink, 56, 164, T + 2, T + 100, -170, -162);
+    for (let i = 0; i < 9; i++) k.box(sink, 56 + i * 13, 60 + i * 13, T + 2, T + 100, -208, -170);
+    // the chip: fifteen legs in two rows, a metal tab against the sink
+    // It is the chip that gets hot: it glows as it nears its limit, and is charred once it gave up.
+    const hot = k.own(new THREE.MeshStandardMaterial({ color: '#1c1d20', roughness: 0.42, emissive: new THREE.Color('#ff3408'), emissiveIntensity: 0 }));
+    k.box(hot, 72, 148, T + 12, T + 58, -162, -151);
+    const ember = k.glow('#ff5a1c', 110, T + 40, -146, 150);
+    const fresh = new THREE.Color('#1c1d20'), charred = new THREE.Color('#3a2a22');
+    k.box(tin(), 72, 148, T + 58, T + 84, -162, -159.5);
+    k.cylZ(steel(), 110, T + 71, 6, -159.5, -156.5, 20);
+    for (let i = 0; i < 15; i++) {
+      const x = 77 + i * 4.7, z = i % 2 ? -146 : -154;
+      k.box(tin(), x - 1, x + 1, T, T + 13, z - 1, z + 1);
+    }
+    // two capacitors, the regulator for 5 V and the eight diodes
+    for (const x of [14, 206]) {
+      k.cyl(mat('#1d2a44', { rough: 0.4 }), x, -182, 17, T, T + 46, 28);
+      k.cyl(mat('#c9ced4', { metal: 1, rough: 0.3 }), x, -182, 15.4, T + 46, T + 46.6, 28);
+    }
+    k.box(chip(), 34, 68, T, T + 9, -116, -90);
+    k.box(tin(), 34, 68, T, T + 3, -126, -116);
+    for (let i = 0; i < 4; i++) for (const x of [2, 196]) k.box(mat('#2b2d33', { rough: 0.6 }), x, x + 22, T, T + 5.4, -100 + i * 15, -91 + i * 15);
+    const lamp = emissive(k, '#5a1f1a', { emissive: '#ff4a3a', rough: 0.3 });
+    k.box(lamp, 80, 88, T, T + 2.6, -47, -41);
+    const halo = k.glow('#ff4a3a', 84, T + 5, -44, 34);
+    k.update = (p, s) => {
+      caps.visible = p.props.jumpers !== false;
+      lamp.emissiveIntensity = s.powered ? 2.4 : 0;
+      halo.material.opacity = s.powered ? 0.7 : 0;
+      const h = s.burned ? 0 : heatLevel('l298n', s);
+      hot.color.copy(s.burned ? charred : fresh);
+      hot.emissiveIntensity = h * 0.9;
+      ember.material.opacity = h * 0.4;
+    };
+    k.labelAt = [110, T + 112, -186];
+  },
 };
+
+BUILD.irled = BUILD.led;
 
 // Properties that change a part's shape or printing. Anything else is handled by update().
 const SHAPE_PROPS = {
-  led: ['color'], resistor: ['ohms'], capacitor: ['nf'], elcap: ['nf'], button: ['color'], neopixel: ['pixels'], lcd1602: ['addr'], oled: ['addr'], battery: ['volts'],
+  led: ['color'], resistor: ['ohms'], capacitor: ['nf'], elcap: ['nf'], button: ['color'], neopixel: ['pixels'], lcd1602: ['addr'], oled: ['addr'], battery: ['volts'], bme280: ['addr'], ds3231: ['battery'],
+  sevenseg: ['color', 'common'], sdcard: ['card', 'size'],
 };
 
 function shapeKey(part) {
@@ -1442,6 +2405,7 @@ function buildPart(part) {
     box,
     top: heightMap(list, box),
     pinLocal: k.pinFn || ((id) => k.pins[id] || null),
+    flow: k.flow || null,
     update: k.update,
     animated: k.animated || null,
     acts: k.acts,

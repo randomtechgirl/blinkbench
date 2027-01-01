@@ -155,7 +155,9 @@ async function loadCookie() {
 
 async function saveCookie(project, time) {
   if (!readCookies()) { state.cookie = 'blocked'; return; }
-  const packed = await pack(JSON.stringify({ t: time, p: project }));
+  let packed = await pack(JSON.stringify({ t: time, p: project }));
+  // the files of an SD card are the first thing a cookie goes without
+  if (packed.length > PIECE * MAX_PIECES && project.cards) packed = await pack(JSON.stringify({ t: time, p: { ...project, cards: undefined } }));
   state.size = packed.length;
   const count = Math.ceil(packed.length / PIECE);
   if (count > MAX_PIECES) {

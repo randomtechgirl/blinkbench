@@ -19,11 +19,15 @@ const KEYWORD_SET = new Set(KEYWORDS);
 
 // Types of the libraries that a sketch names but that have no entry in api.js.
 const LIB_TYPES = ['esp_err_t', 'gpio_num_t', 'wl_status_t', 'esp_sleep_wakeup_cause_t', 'WiFiEvent_t', 'WiFiEventInfo_t',
-  'esp_now_peer_info_t', 'esp_now_recv_info_t', 'esp_now_send_status_t', 'wifi_mode_t', 'wifi_power_t', 'wifi_band_mode_t'];
+  'esp_now_peer_info_t', 'esp_now_recv_info_t', 'esp_now_send_status_t', 'wifi_mode_t', 'wifi_power_t', 'wifi_band_mode_t',
+  'sensors_event_t', 'TS_Point'];
 
 // The fields of the library structs: name -> type of the field.
 const LIB_FIELDS = {
   esp_now_peer_info_t: { peer_addr: 'uint8_t', lmk: 'uint8_t', channel: 'uint8_t', ifidx: 'wifi_interface_t', encrypt: 'bool' },
+  sensors_event_t: { acceleration: '$xyz', gyro: '$xyz', temperature: 'float', timestamp: 'int32_t' },
+  $xyz: { x: 'float', y: 'float', z: 'float' },
+  TS_Point: { x: 'int16_t', y: 'int16_t', z: 'int16_t' },
   esp_now_recv_info_t: { src_addr: 'uint8_t', des_addr: 'uint8_t', rx_ctrl: '$rx_ctrl' },
   $rx_ctrl: { rssi: 'int', channel: 'uint8_t' },
   WiFiEventInfo_t: {
@@ -42,7 +46,8 @@ const LIB_FIELDS = {
 const TYPE_ALIASES = { ...CLASS_ALIASES, arduino_event_info_t: 'WiFiEventInfo_t', esp_now_recv_info: 'esp_now_recv_info_t' };
 
 const HEADERS = ['Arduino.h', 'Wire.h', 'SPI.h', 'WiFi.h', 'ESP32Servo.h', 'DHT.h', 'Adafruit_NeoPixel.h', 'LiquidCrystal_I2C.h',
-  'Adafruit_GFX.h', 'Adafruit_SSD1306.h', 'pitches.h', 'Preferences.h', 'Ticker.h', 'WebServer.h', 'HTTPClient.h', 'WiFiUdp.h',
+  'Adafruit_GFX.h', 'Adafruit_SSD1306.h', 'Adafruit_ILI9341.h', 'XPT2046_Touchscreen.h', 'Adafruit_MPU6050.h', 'Adafruit_Sensor.h',
+  'Adafruit_BME280.h', 'RTClib.h', 'Keypad.h', 'TM1637Display.h', 'Stepper.h', 'AccelStepper.h', 'OneWire.h', 'DallasTemperature.h', 'SD.h', 'FS.h', 'LedControl.h', 'IRremote.hpp', 'MFRC522.h', 'pitches.h', 'Preferences.h', 'Ticker.h', 'WebServer.h', 'HTTPClient.h', 'WiFiUdp.h',
   'WiFiClient.h', 'WiFiServer.h', 'RF24.h', 'nRF24L01.h', 'esp_now.h', 'esp_wifi.h', 'esp_mac.h', 'esp_sleep.h', 'driver/rtc_io.h', 'math.h'];
 
 // The lines that start with #, as far as the compiler knows them. `then` opens the list
@@ -135,10 +140,11 @@ const lineAt = (code, at) => {
 //   structs: { name: { field: type } }
 //   regions: [[from, to]] the functions, parameters included
 // scope is null for a global name, or [from, to] for one that lives inside a function.
-function scan(code) {
+// moreTypes: names of types that are declared elsewhere, in another file of the sketch.
+function scan(code, moreTypes = []) {
   const symbols = [];
   const structs = {};
-  const types = new Set([...BASE_TYPES, ...Object.keys(CLASSES), ...Object.keys(TYPE_ALIASES), ...LIB_TYPES]);
+  const types = new Set([...BASE_TYPES, ...Object.keys(CLASSES), ...Object.keys(TYPE_ALIASES), ...LIB_TYPES, ...moreTypes]);
 
   // #define NAME value  and  #define NAME(a, b) ...
   const DEFINE = /^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(\()?/gm;
@@ -453,9 +459,36 @@ function rank(items, typed, keepOrder) {
 /* ------------------------------------------------------------------ */
 
 let cache = { code: null, info: null };
+const fileCache = new Map();      // name of another file of the sketch -> { code, info }
+let others = [];                  // those files, [{ name, code }], for the question being answered
+
+// What the file in the editor declares, together with the global names of the other
+// files of its sketch. Those are offered wherever the caret is: whether the file really
+// reaches them, through an #include or an extern, is for the compiler to say.
 function scanCached(code) {
-  if (cache.code !== code) cache = { code, info: scan(code) };
-  return cache.info;
+  if (cache.code === code && cache.others === others) return cache.info;
+  const read = others.map((f) => {
+    let c = fileCache.get(f.name);
+    if (!c || c.code !== f.code) { c = { code: f.code, info: scan(f.code) }; fileCache.set(f.name, c); }
+    return c;
+  });
+  // a struct of a header is a type here too: "Reading r;" declares a variable
+  const info = scan(code, read.flatMap((c) => c.info.symbols.filter((s) => s.kind === 'type').map((s) => s.name)));
+  if (others.length) {
+    const have = new Set(info.symbols.filter((s) => !s.scope).map((s) => s.name));
+    for (const [n, f] of others.entries()) {
+      const c = read[n];
+      for (const sym of c.info.symbols) {
+        if (sym.scope || have.has(sym.name)) continue;
+        have.add(sym.name);
+        // at: -1 keeps it apart from the names of this file, which have a place in it
+        info.symbols.push({ ...sym, at: -1, decl: `${sym.decl || sym.name}  (${f.name})` });
+      }
+      for (const [name, fields] of Object.entries(c.info.structs)) if (!(name in info.structs)) info.structs[name] = fields;
+    }
+  }
+  cache = { code, others, info };
+  return info;
 }
 
 // What fits at pos in code. Returns null when there is nothing to offer, otherwise
@@ -467,6 +500,9 @@ function suggest(code, pos, opts = {}) {
   const manual = !!opts.manual;
   const lineStart = code.lastIndexOf('\n', pos - 1) + 1;
   const line = code.slice(lineStart, pos);
+  // the other files of the sketch; the same list as last time keeps what was read from it
+  const files = opts.files || [];
+  if (files.length !== others.length || files.some((f, i) => f.name !== others[i].name || f.code !== others[i].code)) others = files.map((f) => ({ name: f.name, code: f.code }));
 
   // #include <...
   const inc = /^[ \t]*#[ \t]*include[ \t]*([<"])([\w./-]*)$/.exec(line);
@@ -474,7 +510,10 @@ function suggest(code, pos, opts = {}) {
     const close = inc[1] === '<' ? '>' : '"';
     const rest = /^[\w./-]*/.exec(code.slice(pos))[0];
     const closed = code[pos + rest.length] === close;
-    const items = rank(HEADERS.map((h) => ({ label: h, kind: 'header', detail: '', sig: '', doc: '', insert: h + (closed ? '' : close) })), inc[2], true);
+    // the headers of the sketch itself come first, and after a quote they are what is meant
+    const own = others.filter((f) => /\.(h|hpp)$/i.test(f.name)).map((f) => f.name);
+    const names = inc[1] === '"' ? [...own, ...HEADERS] : [...HEADERS, ...own];
+    const items = rank(names.map((h) => ({ label: h, kind: 'header', detail: own.includes(h) ? 'this sketch' : '', sig: '', doc: '', insert: h + (closed ? '' : close) })), inc[2], true);
     return items.length ? { from: pos - inc[2].length, to: pos + rest.length, typed: inc[2], items, member: false } : null;
   }
   // #inc...   the word after the # itself

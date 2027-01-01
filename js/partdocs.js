@@ -381,7 +381,7 @@ void loop() {
       'With INPUT_PULLUP no external resistor is needed, and the pin reads LOW when pressed.',
       'Plain INPUT without a pull resistor leaves the pin floating while the button is open. It then reads random values.',
       'GPIO34 to GPIO39 have no internal pull-ups. A button there needs an external 10 kΩ resistor.',
-      'Real buttons bounce: one press can register several times within a few milliseconds. Ignore changes that follow each other within about 50 ms.',
+      'Buttons bounce, and this one does too: one press can register several times within a few milliseconds. Ignore changes that follow each other within about 50 ms. The Inspect tab can switch the bouncing off.',
     ],
     example: 'button',
   },
@@ -796,6 +796,801 @@ void loop() {}`,
     example: 'oled',
   },
 
+  mpu6050: {
+    what: [
+      'A GY-521 module with an MPU6050: an accelerometer and a gyroscope with three axes each, on the I2C bus at address 0x68.',
+      'The accelerometer feels every push, and at rest that is gravity alone: 1 g pointing down. Which of its three axes feels how much of it tells how the module is tilted. The gyroscope does not know any angle; it reads how fast the module is turning at this moment, in degrees a second.',
+      'The three sliders in the bar above the bench tilt and turn the module. While a slider moves, the gyroscope reads the speed of that movement. Hold the mouse on the chip to shake the module.',
+    ],
+    wiring: [
+      ['VCC', '3V3'],
+      ['GND', 'GND'],
+      ['SCL', 'GPIO22'],
+      ['SDA', 'GPIO21'],
+      ['AD0', 'Open for address 0x68, to 3V3 for 0x69'],
+      ['INT', 'Open, or any GPIO for the motion interrupt'],
+    ],
+    code: `#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+
+Adafruit_MPU6050 mpu;
+
+void setup() {
+  Serial.begin(115200);
+  if (!mpu.begin()) {
+    Serial.println("MPU6050 not found");
+    while (true) { delay(1000); }
+  }
+}
+
+void loop() {
+  sensors_event_t a, g, temp;
+  mpu.getEvent(&a, &g, &temp);
+
+  float roll = atan2(a.acceleration.y, a.acceleration.z) * RAD_TO_DEG;
+  Serial.print("Roll: ");
+  Serial.println(roll, 1);
+  delay(200);
+}`,
+    tips: [
+      'Acceleration comes in m/s² (9.81 is 1 g), rotation in radians a second. Multiply by RAD_TO_DEG for degrees.',
+      'An angle from the accelerometer is only right while the module is at rest. An angle summed up from the gyroscope drifts away within minutes. Real projects mix the two.',
+      'The DS3231 clock has the same address, 0x68. To use both on one bus, wire AD0 to 3V3 and call mpu.begin(0x69).',
+      'The chip can also be read without a library, register by register over Wire: it sleeps after power-up until 0 is written to register 0x6B.',
+    ],
+    example: 'gyro',
+  },
+
+  bme280: {
+    what: [
+      'A weather sensor from Bosch on a small breakout board: temperature, relative humidity and air pressure over the I2C bus.',
+      'The pressure is fine enough to tell a difference in height of about a metre, so the same chip is used as an altimeter.',
+      'Set what it measures with the sliders in the bar above the bench.',
+    ],
+    wiring: [
+      ['VIN', '3V3'],
+      ['GND', 'GND'],
+      ['SCL', 'GPIO22'],
+      ['SDA', 'GPIO21'],
+    ],
+    code: `#include <Adafruit_Sensor.h>
+#include <Adafruit_BME280.h>
+
+Adafruit_BME280 bme;
+
+void setup() {
+  Serial.begin(115200);
+  if (!bme.begin(0x76)) {
+    Serial.println("BME280 not found");
+    while (true) { delay(1000); }
+  }
+}
+
+void loop() {
+  Serial.print(bme.readTemperature(), 1);
+  Serial.print(" C  ");
+  Serial.print(bme.readHumidity(), 0);
+  Serial.print(" %  ");
+  Serial.print(bme.readPressure() / 100.0, 1);
+  Serial.println(" hPa");
+  delay(2000);
+}`,
+    tips: [
+      'bme.begin() without a number looks at 0x77, and most of these modules are at 0x76. The address of the part is in the bar above the bench.',
+      'This module has no voltage regulator. On 5 V the chip is destroyed.',
+      'readPressure() returns pascals. Weather reports use hPa, which is a hundred times as much.',
+      'readAltitude() needs the pressure at sea level at this moment. With the average of 1013.25 hPa the height is off by 8 m for every hPa the weather differs.',
+    ],
+    example: 'weather',
+  },
+
+  ds3231: {
+    what: [
+      'A real-time clock. The DS3231 counts seconds, minutes, hours, the day and the date on a crystal of its own that is corrected for temperature, so it is off by about a minute a year.',
+      'With a CR2032 coin cell in the holder it goes on counting while the board is reset, reprogrammed or switched off. An ESP32 alone forgets the time at every reset.',
+      'The SQW pin can tick once a second or go LOW when one of the two alarms is due. It can only pull down, so the GPIO that listens needs a pull-up.',
+    ],
+    wiring: [
+      ['VCC', '3V3'],
+      ['GND', 'GND'],
+      ['SCL', 'GPIO22'],
+      ['SDA', 'GPIO21'],
+      ['SQW', 'Open, or any GPIO with INPUT_PULLUP'],
+      ['32K', 'Open'],
+    ],
+    code: `#include <RTClib.h>
+
+RTC_DS3231 rtc;
+
+void setup() {
+  Serial.begin(115200);
+  if (!rtc.begin()) {
+    Serial.println("DS3231 not found");
+    while (true) { delay(1000); }
+  }
+  if (rtc.lostPower()) {
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+  }
+}
+
+void loop() {
+  DateTime now = rtc.now();
+  Serial.println(now.timestamp());
+  delay(1000);
+}`,
+    tips: [
+      'Set the clock only when rtc.lostPower() says so. A sketch that calls adjust() at every start puts the clock back to the time of compiling at every reset.',
+      'Take the coin cell out in the bar above the bench to see what happens without it: the time is lost with the next Compile.',
+      'To work with a time, turn it into seconds: DateTime later(now.unixtime() + 3600); is one hour on.',
+      'The MPU6050 has the same address, 0x68. Its AD0 pin moves it to 0x69.',
+    ],
+    example: 'clock',
+  },
+
+  keypad: {
+    what: [
+      'Sixteen keys on a foil, in four rows and four columns. It has no chip in it: under every key a row line crosses a column line, and pressing the key joins the two.',
+      'That is why eight wires are enough for sixteen keys. The Keypad library pulls one column LOW after the other and looks which row follows it down.',
+      'Hold a key with the mouse to press it. Two keys can be held one after the other on a touch screen.',
+    ],
+    wiring: [
+      ['R1 to R4', 'Four GPIOs, the rows from top to bottom'],
+      ['C1 to C4', 'Four more GPIOs, the columns from left to right'],
+    ],
+    code: `#include <Keypad.h>
+
+const byte ROWS = 4;
+const byte COLS = 4;
+
+char keys[ROWS][COLS] = {
+  {'1', '2', '3', 'A'},
+  {'4', '5', '6', 'B'},
+  {'7', '8', '9', 'C'},
+  {'*', '0', '#', 'D'}
+};
+byte rowPins[ROWS] = {13, 12, 14, 27};
+byte colPins[COLS] = {26, 25, 33, 32};
+
+Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
+
+void setup() {
+  Serial.begin(115200);
+}
+
+void loop() {
+  char key = keypad.getKey();
+  if (key) Serial.println(key);
+}`,
+    tips: [
+      'getKey() returns a key once, at the moment it goes down, and 0 the rest of the time. It does not wait: call it in every loop.',
+      'It needs no resistors. The library switches on the pull-ups of the row pins itself.',
+      'The row pins must be able to pull up: GPIO34 to GPIO39 of the DevKit V1 are inputs without pull-ups and only work for nothing here.',
+      'A long delay() in loop() makes the keypad miss short presses, because nobody looks at the pins meanwhile.',
+      'Without the library a key is read like a button: one column pin as OUTPUT and LOW, the row pins as INPUT_PULLUP, and the row that reads LOW has its key in that column pressed.',
+      'waitForKey() stops the sketch until a key is pressed. keypad.getState() tells PRESSED, HOLD and RELEASED apart.',
+    ],
+    example: 'keypad',
+  },
+
+  sevenseg: {
+    what: [
+      'One digit made of eight LEDs: seven bars called A to G and a decimal point, DP. A is the top bar, the others follow clockwise, G is the bar in the middle.',
+      'All eight LEDs share one leg. In a common-cathode digit that is the minus side, so the common leg goes to GND and a segment lights while its pin is HIGH. A common-anode digit is the other way round: common leg to 3V3, and LOW lights a segment. Which kind this one is can be set in the bar above the bench.',
+      'There is no chip inside. Each segment is an LED like any other and needs a series resistor of its own.',
+    ],
+    wiring: [
+      ['A to G, DP', 'Each through 220 Ω to a GPIO of its own'],
+      ['COM (either one)', 'GND for a common cathode, 3V3 for a common anode'],
+    ],
+    code: `//                       A   B   C   D  E  F   G
+const int SEG_PINS[7] = {22, 23, 15, 5, 4, 21, 19};
+
+// bit 0 is segment A, bit 6 is G
+const byte DIGITS[10] = {
+  0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110,
+  0b1101101, 0b1111101, 0b0000111, 0b1111111, 0b1101111
+};
+
+void show(int digit) {
+  for (int s = 0; s < 7; s++) {
+    digitalWrite(SEG_PINS[s], bitRead(DIGITS[digit], s));
+  }
+}
+
+void setup() {
+  for (int s = 0; s < 7; s++) pinMode(SEG_PINS[s], OUTPUT);
+}
+
+void loop() {
+  for (int n = 0; n <= 9; n++) {
+    show(n);
+    delay(700);
+  }
+}`,
+    tips: [
+      'The two legs in the middle, top and bottom, are the same common leg. One of them is enough.',
+      'One resistor in the common leg instead of seven looks like a saving, but then the digit 1 is much brighter than the 8: the segments have to share the current.',
+      'With all eight on, the digit draws about 50 mA at 220 Ω. That is fine spread over eight pins.',
+      'For a common anode, write !bitRead(...) or swap HIGH and LOW: there a pin that is LOW lets the current through.',
+      'Without a resistor a segment burns out, just as a single LED does.',
+      'Four digits need twelve pins and a sketch that lights them in turn. The 4-digit display with a TM1637 does that with two wires.',
+    ],
+    example: 'segments',
+  },
+
+  tm1637: {
+    what: [
+      'Four 7-segment digits with a colon in the middle, on a board with a TM1637 chip. The chip keeps the 28 segments lit by itself; a sketch only tells it what to show.',
+      'It takes two wires, CLK and DIO, and any two GPIOs do. The way they talk looks like I2C but is not: the display has no address and is not found by an I2C scan.',
+      'The TM1637Display library shows numbers, with or without leading zeros, and single segments for letters and signs.',
+    ],
+    wiring: [
+      ['CLK', 'Any GPIO'],
+      ['DIO', 'Any GPIO'],
+      ['VCC', '3V3'],
+      ['GND', 'GND'],
+    ],
+    code: `#include <TM1637Display.h>
+
+TM1637Display display(18, 19);          // CLK, DIO
+
+void setup() {
+  display.setBrightness(5);             // 0 to 7
+  display.showNumberDec(42);            // "  42"
+  delay(2000);
+  display.showNumberDecEx(1230, 0b01000000, true);   // "12:30"
+}
+
+void loop() {
+}`,
+    tips: [
+      'showNumberDec(n) clears nothing by itself but overwrites all four places, so a shorter number leaves no old digits behind.',
+      'The colon belongs to the second digit: 0b01000000 as the second argument of showNumberDecEx() switches it on.',
+      'showNumberDec(7, true) shows 0007. Without true the places in front stay dark.',
+      'Numbers from −999 to 9999 fit. Anything else does not fit on four digits.',
+      'setSegments() takes one byte for each digit, made of SEG_A to SEG_G, for anything that is not a number: SEG_A | SEG_D | SEG_E | SEG_F is a C.',
+      'setBrightness() only counts with the next thing that is shown. setBrightness(7, false) followed by a new number switches the display off.',
+      'The module also runs on 5 V, but then its pull-up resistors lift CLK and DIO to 5 V, which the GPIOs of an ESP32 are not made for.',
+    ],
+    example: 'stopwatch',
+  },
+
+  stepper: {
+    what: [
+      'A small geared stepper motor, the 28BYJ-48, with its ULN2003 driver board. A stepper does not simply run: it has four coils, and each time the next one is switched on the rotor moves on by one small, exact step. A sketch that counts its steps knows where the shaft is.',
+      'A gearbox of 64 to 1 sits behind the rotor. With the Stepper library one turn of the shaft is 2048 steps.',
+      'The driver board is there because a coil draws about 100 mA, far more than a GPIO gives. Its four LEDs show which coils are on.',
+    ],
+    wiring: [
+      ['IN1 to IN4', 'Four GPIOs'],
+      ['+', 'VIN (5 V)'],
+      ['−', 'GND'],
+    ],
+    code: `#include <Stepper.h>
+
+const int STEPS_PER_TURN = 2048;
+
+// IN1, IN3, IN2, IN4: the two in the middle change places
+Stepper motor(STEPS_PER_TURN, 13, 14, 12, 27);
+
+void setup() {
+  motor.setSpeed(10);                   // turns a minute
+}
+
+void loop() {
+  motor.step(STEPS_PER_TURN / 4);       // a quarter turn
+  delay(1000);
+  motor.step(-STEPS_PER_TURN / 4);      // and back
+  delay(1000);
+}`,
+    tips: [
+      'The order of the pins in Stepper(...) is IN1, IN3, IN2, IN4. In the plain order 1, 2, 3, 4 two coils pull against each other, and the motor hums and twitches instead of turning.',
+      'It is slow: about 15 turns a minute is all it manages. Told to go faster it loses steps, stutters, and no longer ends up where the sketch thinks it is.',
+      'step() only returns once the motor has arrived. A whole turn at setSpeed(10) holds the sketch for six seconds.',
+      'AccelStepper is the library for a sketch that has other things to do meanwhile: AccelStepper motor(AccelStepper::HALF4WIRE, in1, in3, in2, in4), then setMaxSpeed(1000), setAcceleration(400), moveTo(position), and motor.run() in every loop(). It also brings the motor up to speed gently instead of at once.',
+      'Call setSpeed() before the first step().',
+      'After step() the last two coils stay on and hold the shaft, drawing about 200 mA for as long as it stands. Writing all four pins LOW lets go of it and saves the current.',
+      'A stepper does not know where it is after a reset. A machine that needs to know drives it against a switch once at the start.',
+      'The motor needs 5 V. On 3V3 it is too weak to move.',
+      'Without the library: switch the coils on in the order IN1, IN2, IN3, IN4, two neighbours at a time, with at least 2 ms between two steps.',
+    ],
+    example: 'stepper',
+  },
+
+  ds18b20: {
+    what: [
+      'A digital thermometer in the housing of a transistor. It measures −55 to 125 °C, within half a degree between −10 and 85 °C, in steps of 0.0625 °C.',
+      'It talks over a single data wire, the 1-Wire bus. Every DS18B20 has a 64-bit address of its own burnt in, so many of them can share that one wire and one GPIO.',
+      'Set the temperature around the sensor with the slider in the bar above the bench.',
+    ],
+    wiring: [
+      ['GND', 'GND'],
+      ['DQ', 'Any GPIO, and through 4.7 kΩ to 3V3'],
+      ['VDD', '3V3'],
+    ],
+    code: `#include <OneWire.h>
+#include <DallasTemperature.h>
+
+OneWire oneWire(4);
+DallasTemperature sensors(&oneWire);
+
+void setup() {
+  Serial.begin(115200);
+  sensors.begin();
+}
+
+void loop() {
+  sensors.requestTemperatures();
+  float celsius = sensors.getTempCByIndex(0);
+  if (celsius == DEVICE_DISCONNECTED_C) {
+    Serial.println("No sensor answers");
+  } else {
+    Serial.println(celsius);
+  }
+  delay(1000);
+}`,
+    tips: [
+      'The resistor of 4.7 kΩ from the data wire to 3V3 is not optional. Nobody on a 1-Wire bus drives the line HIGH; without the resistor it never gets there and no sensor is found. One resistor serves all sensors on the wire.',
+      'With the flat side towards you and the legs down, they are GND, DQ, VDD from left to right. Put in the wrong way round it gets hot and is destroyed.',
+      'A measurement takes 750 ms, and requestTemperatures() waits that long. setResolution(9) brings it down to 94 ms, in steps of half a degree.',
+      '−127 means that the sensor did not answer. 85 is what the chip holds after power-on, before it has measured anything: reading without requestTemperatures() gives that.',
+      'getTempCByIndex(0) is the first sensor found, in the order of their addresses, not of their places on the wire. To know which is which, keep the addresses: getAddress() fetches one, getTempC(address) asks that sensor.',
+      'setWaitForConversion(false) makes requestTemperatures() return at once. The sketch then has to come back for the value 750 ms later.',
+      'The real chip can also live without its VDD leg, on the current of the data line alone. This bench does not do that: give it all three wires.',
+    ],
+    example: 'onewire',
+  },
+
+  sdcard: {
+    what: [
+      'A slot for a microSD card with the six pins of the SPI bus. A sketch keeps files on the card with the SD library: it opens them by name, writes to them with print() and println() as to Serial, and reads them back.',
+      'What is on the card outlasts a reset, power off and a new sketch. The files are listed further up on this page, whether a sketch runs or not: each can be looked at and saved to this computer, and files from this computer can be put on the card.',
+      'The card can be pulled out and pushed in with the switch in the bar above the bench, while the sketch runs.',
+    ],
+    wiring: [
+      ['CS', 'GPIO5'],
+      ['SCK', 'GPIO18'],
+      ['MOSI', 'GPIO23'],
+      ['MISO', 'GPIO19'],
+      ['VCC', '3V3'],
+      ['GND', 'GND'],
+    ],
+    code: `#include <SPI.h>
+#include <SD.h>
+
+void setup() {
+  Serial.begin(115200);
+  if (!SD.begin(5)) {                   // the CS pin
+    Serial.println("No card found");
+    return;
+  }
+
+  File file = SD.open("/hello.txt", FILE_WRITE);
+  file.println("Hello, card");
+  file.close();
+
+  file = SD.open("/hello.txt");
+  while (file.available()) {
+    Serial.write(file.read());
+  }
+  file.close();
+}
+
+void loop() {
+}`,
+    tips: [
+      'On an ESP32 the name of a file starts with a slash: "/log.txt", not "log.txt".',
+      'FILE_WRITE starts the file again from nothing. FILE_APPEND adds to its end, which is what a logger wants. Without a second argument the file is opened for reading.',
+      'Nothing is safely on the card before close() or flush(). Open, write, close for every entry is slower but survives the plug being pulled.',
+      'A file that could not be opened is false: test it with if (!file).',
+      'SCK, MOSI and MISO are the SPI pins of the board and are shared with every other SPI part; each part has a CS pin of its own. On the DevKit V1 they are GPIO18, GPIO23 and GPIO19; SPI.begin(sck, miso, mosi) before SD.begin() moves them.',
+      'A folder has to exist before a file can be made in it: SD.mkdir("/data") first.',
+      'This is a module without a voltage converter, for 3.3 V. Modules with a regulator on them want 5 V at VCC instead.',
+      'The card is saved with the bench, so it is still there after the page is reloaded, and Share takes it along. That holds up to 256 KB of files; a fuller card works, but is empty after a reload.',
+    ],
+    example: 'sdlog',
+  },
+
+  hc595: {
+    what: [
+      'A 74HC595 shift register: eight outputs for the price of three GPIOs. The bits of a byte go in one after the other on DS, each taken at a rising edge of the clock SHCP. A rising edge on the latch STCP then puts all eight on the outputs Q0 to Q7 at once.',
+      'Each output drives an LED with its resistor, HIGH or LOW like a GPIO. What it cannot do is read: the chip only makes outputs.',
+      'The bit that falls out at the far end appears on Q7S. Wire it to DS of a second chip, give both the same clock and latch, and sixteen bits go through: the byte sent first ends up in the second chip.',
+      'The chip takes every edge as it comes. shiftOut(), SPI.transfer() and pins toggled by hand all work.',
+    ],
+    wiring: [
+      ['VCC', '3V3'],
+      ['GND', 'GND'],
+      ['DS', 'Any GPIO: the data'],
+      ['SHCP', 'Any GPIO: the clock'],
+      ['STCP', 'Any GPIO: the latch'],
+      ['OE', 'GND, so that the outputs are on'],
+      ['MR', '3V3, so that the chip is never cleared'],
+      ['Q0 to Q7', 'An LED and 220 Ω each, to GND'],
+    ],
+    code: `const int DATA_PIN = 23;    // DS
+const int CLOCK_PIN = 18;   // SHCP
+const int LATCH_PIN = 5;    // STCP
+
+void show(byte bits) {
+  digitalWrite(LATCH_PIN, LOW);
+  shiftOut(DATA_PIN, CLOCK_PIN, MSBFIRST, bits);
+  digitalWrite(LATCH_PIN, HIGH);        // now the outputs change
+}
+
+void setup() {
+  pinMode(DATA_PIN, OUTPUT);
+  pinMode(CLOCK_PIN, OUTPUT);
+  pinMode(LATCH_PIN, OUTPUT);
+}
+
+void loop() {
+  show(B10101010);
+  delay(500);
+  show(B01010101);
+  delay(500);
+}`,
+    tips: [
+      'The notch marks the left end. Pin 1 (Q1) is below it, pin 16 (VCC) above it. Q0 sits on the upper side, next to VCC; the other seven outputs are on the lower side.',
+      'With MSBFIRST the highest bit of the byte ends up on Q7 and the lowest on Q0. LSBFIRST turns the order round.',
+      'OE and MR must not be left open. An open OE keeps the outputs off here, and an open MR keeps the chip cleared; a real chip does either at random.',
+      'For two chips in a row, call shiftOut() twice between the two edges of the latch. The first byte travels through to the second chip.',
+      'With the clock on SCK and the data on MOSI, SPI.transfer(bits) does the same as shiftOut() and is much faster on a real board.',
+      'An output is good for about 6 mA, and the whole chip for 70 mA. 220 Ω for every LED keeps it there; a motor or a relay needs a transistor.',
+      'Feed the chip from 3V3. At 5 V it wants 3.5 V for a HIGH, which a GPIO does not reach.',
+    ],
+    example: 'shift',
+  },
+
+  max7219: {
+    what: [
+      'An 8 × 8 LED matrix with its driver, a MAX7219. The chip remembers which of the 64 LEDs are on and keeps them lit by itself, one row after the other, faster than the eye sees. A sketch only says what has changed.',
+      'It listens on three wires: 16 bits go in on DIN with the clock CLK, and a rising edge on CS makes the chip take them. The LedControl library does that; a picture is eight bytes, one for every row.',
+      'Modules can stand in a row. DOUT of one goes to DIN of the next, and VCC, GND, CS and CLK are passed through on the far side. LedControl then counts them from 0, starting at the board.',
+    ],
+    wiring: [
+      ['VCC', 'VIN (5 V)'],
+      ['GND', 'GND'],
+      ['DIN', 'Any GPIO'],
+      ['CS', 'Any GPIO'],
+      ['CLK', 'Any GPIO'],
+    ],
+    code: `#include <LedControl.h>
+
+LedControl lc = LedControl(23, 18, 5, 1);   // DIN, CLK, CS, one module
+
+void setup() {
+  lc.shutdown(0, false);       // the chip starts asleep
+  lc.setIntensity(0, 6);       // 0 to 15
+  lc.clearDisplay(0);
+
+  lc.setLed(0, 0, 0, true);    // row 0, column 0: the top left LED
+  lc.setRow(0, 7, B11111111);  // the whole bottom row
+}
+
+void loop() {
+}`,
+    tips: [
+      'A module that stays dark has usually not been woken up: lc.shutdown(0, false) comes first.',
+      'The first number of every call is the module, 0 for the one wired to the board.',
+      'In setRow() the highest bit is the leftmost LED, in setColumn() the top one. Written as B00111100 a row can be read off the sketch.',
+      'The chip needs 5 V, but it understands the 3.3 V of a GPIO. DOUT swings to 5 V: it goes to the next module, never to a GPIO.',
+      'All 64 LEDs at full brightness take about 300 mA. From the USB port that is fine for one or two modules; a long row wants a supply of its own.',
+      'Without the library, a register is two bytes between a LOW and a HIGH on CS: its number (1 to 8 for the rows, 10 brightness, 11 scan limit, 12 on or off) and its value. shiftOut() or SPI.transfer() send them.',
+    ],
+    example: 'matrix',
+  },
+
+  irrecv: {
+    what: [
+      'A VS1838B receiver for infrared remote controls. A remote sends its light in flashes at 38 kHz. The receiver filters those out of everything else that is bright and gives a clean signal: OUT is HIGH at rest and LOW for as long as the remote flashes.',
+      'How long the flashes and the pauses between them are spells out a number. The IRremote library measures them and hands the sketch the key that was pressed. It knows the codes of NEC, Samsung, LG, JVC, Panasonic, Sony, RC5 and RC6; times that fit none of them come as UNKNOWN.',
+      'Put an IR remote control on the bench to have something to receive, or an IR LED on a board that sends. Every receiver on the bench sees every one of them, wherever they lie.',
+    ],
+    wiring: [
+      ['OUT', 'Any GPIO'],
+      ['GND', 'GND'],
+      ['VCC', '3V3'],
+    ],
+    code: `#include <IRremote.hpp>
+
+const int IR_PIN = 15;
+
+void setup() {
+  Serial.begin(115200);
+  IrReceiver.begin(IR_PIN);
+}
+
+void loop() {
+  if (IrReceiver.decode()) {
+    Serial.print("Key 0x");
+    Serial.println(IrReceiver.decodedIRData.command, HEX);
+    IrReceiver.resume();          // listen for the next one
+  }
+}`,
+    tips: [
+      'With the dome towards you the legs are OUT, GND, VCC from left to right.',
+      'After every decode() that returned true comes resume(). Without it the receiver stands still and the same key comes again and again.',
+      'While a key is held, an NEC remote only sends "still pressed" every 110 ms; others send the whole code again. Either way IRDATA_FLAGS_IS_REPEAT is set in IrReceiver.decodedIRData.flags, and command is still the key.',
+      'IrReceiver.printIRResultShort(&Serial) prints protocol, address and command of whatever came in, and printIRResultRawFormatted(&Serial, true) the times themselves.',
+      'Older sketches use IRrecv irrecv(pin); decode_results results; irrecv.enableIRIn(); and irrecv.decode(&results). That works too: results.value is the code as 32 bits, 0xFFA25D for POWER, and 0xFFFFFFFF while a key is held.',
+      'Feed it from 3V3. From 5 V its OUT pin rests at 5 V, which is too much for a GPIO.',
+      'The pulses are really there on the pin: the scope shows them, and pulseIn() or an interrupt can time them. An NEC frame starts with 9 ms LOW and 4.5 ms HIGH.',
+      'It answers light that flashes at 30 to 60 kHz. Steady infrared light, such as an IR LED that is simply switched on, means nothing to it.',
+    ],
+    example: 'remote',
+  },
+
+  irremote: {
+    what: [
+      'A small remote control with 21 keys, the kind that comes with an IR receiver. It needs no wires. Hold a key with the mouse and it sends; every IR receiver on the bench sees it.',
+      'Out of the box it speaks the NEC protocol: every key press sends the address of the remote, which is 0x00, and the command of the key. Held down, a key sends a short "still pressed" every 110 ms.',
+      'The setting "Speaks" makes it the remote of another maker: Samsung, LG, JVC, Panasonic, Sony, RC5 or RC6. The commands of the keys stay the same; the address, the timing and the carrier frequency follow the protocol.',
+    ],
+    code: `// what IrReceiver.decodedIRData.command holds for every key
+//
+//   POWER 0x45    VOL+  0x46    FUNC  0x47
+//   PREV  0x44    PLAY  0x40    NEXT  0x43
+//   DOWN  0x07    VOL-  0x15    UP    0x09
+//   0     0x16    EQ    0x19    REPT  0x0D
+//   1     0x0C    2     0x18    3     0x5E
+//   4     0x08    5     0x1C    6     0x5A
+//   7     0x42    8     0x52    9     0x4A
+
+#include <IRremote.hpp>
+
+void setup() {
+  Serial.begin(115200);
+  IrReceiver.begin(15);             // OUT of an IR receiver on GPIO15
+}
+
+void loop() {
+  if (IrReceiver.decode()) {
+    if (IrReceiver.decodedIRData.command == 0x45) Serial.println("POWER");
+    IrReceiver.resume();
+  }
+}`,
+    tips: [
+      'The Inspect tab shows the command of the key that is held.',
+      'The old way of reading, results.value, gives all 32 bits of an NEC frame: 0x00FF, then the command with its bits turned round, then the same inverted. POWER is 0xFFA25D, the digit 1 is 0xFF30CF.',
+      'The addresses: NEC 0x00, Samsung 0x0707, LG 0x04, JVC 0x03, Panasonic 0x008, Sony 0x01, RC5 and RC6 0x00. A Sony remote sends every key three times at least, and RC5 and RC6 flip their toggle bit with every new press.',
+      'Remote controls of other makes send other addresses and commands. A sketch for a real one is best started by printing what comes in.',
+    ],
+    example: 'remote',
+  },
+
+  irled: {
+    what: [
+      'An infrared LED, the kind in the front of every remote control. It works like any LED, with light at 940 nm that an eye does not see. The violet glow here is what a phone camera shows of it.',
+      'An IR receiver only answers light that flashes at about 38 kHz, and a code is made of such flashes: short and long ones with pauses between them. The IRremote library does both: IrSender.begin(pin), then IrSender.sendNEC(address, command, repeats) or the call of another protocol.',
+      'Every IR receiver on the bench sees it, wherever the two lie, also one on the same board.',
+    ],
+    wiring: [
+      ['Anode (+)', 'Through a 100 Ω resistor to a GPIO'],
+      ['Cathode (−)', 'GND'],
+    ],
+    code: `#include <IRremote.hpp>
+
+const int IR_LED_PIN = 4;
+
+void setup() {
+  IrSender.begin(IR_LED_PIN);
+}
+
+void loop() {
+  // NEC: address 0x00, command 0x45, sent once
+  IrSender.sendNEC(0x00, 0x45, 0);
+  delay(1000);
+}`,
+    tips: [
+      'It needs about 1.2 V and takes up to 100 mA. With 100 Ω on a GPIO about 16 mA flow, which is enough here. For more range a transistor switches it from 5 V.',
+      'sendSamsung(), sendLG(), sendJVC(), sendPanasonic(), sendSony(), sendRC5() and sendRC6() send the codes of other makers, and sendRaw(times, count, 38) sends marks and spaces of your own.',
+      'Without the library, a carrier is a PWM at 38 kHz: tone(pin, 38000) for a mark, noTone(pin) for a space.',
+      'A send call returns when the code is out. An NEC code takes 68 ms.',
+      'The older library sends on GPIO4 and takes the bits as one number: IRsend irsend; irsend.sendNEC(0xFFA25D, 32);',
+    ],
+    example: 'irlink',
+  },
+
+  rc522: {
+    what: [
+      'An RC522 reader for RFID tags at 13.56 MHz. Its antenna, the square coil on the board, feeds a tag with power through the air and talks to it over a few centimetres.',
+      'Every tag has a number of its own, four bytes here. Reading it is enough for a lock that knows its cards. The tags are MIFARE Classic 1K and also store data: 64 blocks of 16 bytes, which a sketch can read and write once it has unlocked the sector with its key.',
+      'Hold the mouse down on the antenna to hold the tag to the reader, or tick "Lies on the reader" to leave it there. The settings also swap the white card for the blue key fob, which has another number.',
+    ],
+    wiring: [
+      ['SDA', 'GPIO5'],
+      ['SCK', 'GPIO18'],
+      ['MOSI', 'GPIO23'],
+      ['MISO', 'GPIO19'],
+      ['RST', 'GPIO22'],
+      ['GND', 'GND'],
+      ['3.3V', '3V3'],
+    ],
+    code: `#include <SPI.h>
+#include <MFRC522.h>
+
+MFRC522 rfid(5, 22);                 // SDA, RST
+
+void setup() {
+  Serial.begin(115200);
+  SPI.begin();                       // the library does not do this itself
+  rfid.PCD_Init();
+}
+
+void loop() {
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial()) return;
+
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    Serial.print(rfid.uid.uidByte[i], HEX);
+    Serial.print(" ");
+  }
+  Serial.println();
+
+  rfid.PICC_HaltA();                 // done with this tag
+  rfid.PCD_StopCrypto1();
+}`,
+    tips: [
+      'The module runs on 3.3 V only. 5 V at its supply pin destroys the chip.',
+      'SDA is the chip select of the SPI bus here, not the I2C line of the same name. IRQ stays empty.',
+      'Without PICC_HaltA() the same tag is reported over and over for as long as it lies there.',
+      'To read or write data: MFRC522::MIFARE_Key key; with all six key.keyByte[] set to 0xFF, then rfid.PCD_Authenticate(MFRC522::PICC_CMD_MF_AUTH_KEY_A, block, &key, &(rfid.uid)), then rfid.MIFARE_Read(block, buffer, &size) with a buffer of 18 bytes, or rfid.MIFARE_Write(block, data, 16).',
+      'Block 0 holds the number and cannot be written. Every fourth block (3, 7, 11, ...) holds the keys of its sector: leave those alone. Blocks 1, 2, 4, 5, 6, 8 and so on are free.',
+      'Every call returns a status. Compare it with MFRC522::STATUS_OK, and print rfid.GetStatusCodeName(status) to see what went wrong.',
+      'rfid.PICC_DumpToSerial(&(rfid.uid)) prints everything that is on a tag.',
+      'What a sketch writes to a tag stays there until the page is loaded again.',
+    ],
+    example: 'rfid',
+  },
+
+  l298n: {
+    what: [
+      'An L298N motor driver: two H-bridges on one board. A bridge can put either wire of a motor on the supply and the other on GND, so the motor turns forwards or backwards. One board runs two DC motors.',
+      'Each motor has two inputs. IN1 HIGH and IN2 LOW turns motor A one way, the other way round the other way; both the same and it brakes. IN3 and IN4 do the same for motor B.',
+      'ENA and ENB switch the bridges on. With the jumpers on they are tied to 5 V and the motors always enabled. With the jumpers off, PWM from a GPIO on those pins sets the speed.',
+      'The motors run on a supply of their own, a battery pack at +12V and GND. The chip is of an old kind and keeps about 2 V for itself: from 6 V a motor gets 4.',
+    ],
+    wiring: [
+      ['+12V', 'Plus of the battery pack'],
+      ['GND', 'Minus of the battery pack and GND of the board'],
+      ['IN1, IN2', 'Two GPIOs: the direction of motor A'],
+      ['IN3, IN4', 'Two GPIOs: the direction of motor B'],
+      ['ENA, ENB', 'Jumpers on, or two GPIOs for the speed'],
+      ['OUT1, OUT2', 'Motor A'],
+      ['OUT3, OUT4', 'Motor B'],
+    ],
+    code: `const int ENA = 13, IN1 = 14, IN2 = 27;
+
+void setup() {
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(ENA, OUTPUT);
+}
+
+void loop() {
+  digitalWrite(IN1, HIGH);       // forwards
+  digitalWrite(IN2, LOW);
+  analogWrite(ENA, 200);         // at about 80 %
+  delay(2000);
+
+  digitalWrite(IN1, LOW);        // backwards
+  digitalWrite(IN2, HIGH);
+  delay(2000);
+
+  analogWrite(ENA, 0);           // off
+  delay(1000);
+}`,
+    tips: [
+      'GND of the driver goes to the battery pack and to GND of the board. Without the second wire the inputs have nothing to compare a HIGH with.',
+      'A GPIO on ENA or ENB only works with the jumper off: set that in the settings of the part. With the jumper on, the pin carries 5 V, which a GPIO must not get.',
+      'From 7 V of motor supply the regulator on the board makes 5 V at its +5V terminal, enough to feed the ESP32 through VIN. Below that it gives less, and the chip stops working under 5 V of supply.',
+      'PWM on an input instead of the enable pin works as well. The other input then decides the direction.',
+      'The driver is good for 2 A a motor and gets hot doing it: at 1 A it turns about 2 W into heat.',
+      'A stepper motor with two coils runs on it too, one coil on each bridge, with the Stepper or AccelStepper library on IN1 to IN4.',
+    ],
+    example: 'driver',
+  },
+
+  encoder: {
+    what: [
+      'A KY-040 rotary encoder. Its knob turns without end and clicks into place 20 times in one turn. Unlike a potentiometer it has no position, only movement.',
+      'Two contacts, CLK and DT, close to GND one after the other during every click. Which one closes first tells the direction. The module pulls both to VCC through 10 kΩ, so they read HIGH between the clicks.',
+      'Drag around the knob to turn it. Hold its middle to press the button under it, which connects SW to GND.',
+    ],
+    wiring: [
+      ['GND', 'GND'],
+      ['+', '3V3'],
+      ['SW', 'Any GPIO with INPUT_PULLUP'],
+      ['DT', 'Any GPIO'],
+      ['CLK', 'Any GPIO that can raise an interrupt'],
+    ],
+    code: `const int CLK = 18, DT = 19;
+
+volatile int position = 0;
+
+void IRAM_ATTR onTurn() {
+  if (digitalRead(DT) == HIGH) position++;
+  else position--;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(CLK, INPUT);
+  pinMode(DT, INPUT);
+  attachInterrupt(digitalPinToInterrupt(CLK), onTurn, FALLING);
+}
+
+void loop() {
+  Serial.println(position);
+  delay(200);
+}`,
+    tips: [
+      'Count with an interrupt. A loop() that is busy elsewhere, or waits in delay(), misses clicks.',
+      'Power the module from 3V3, not from 5 V: its pull-ups lead to the + pin, and a GPIO of the ESP32 takes no more than 3.3 V.',
+      'SW has no pull-up on the module. Without INPUT_PULLUP it floats while the button is up.',
+      'The two contacts of a real encoder bounce for a millisecond or so when the knob turns. The ones here are clean; the button under the knob bounces like any push button.',
+    ],
+    example: 'encoder',
+  },
+
+  tft: {
+    what: [
+      'A 2.8 inch colour display with 240 × 320 pixels and an ILI9341 controller on the SPI bus, under a resistive touch panel with an XPT2046 chip of its own. It is drawn at about half its real size.',
+      'The picture is drawn with the Adafruit GFX functions, the same as on the OLED, but in colour and straight onto the glass: there is no display() to call. A colour is a 16-bit number, such as ILI9341_RED or tft.color565(255, 128, 0).',
+      'Press the mouse on the display to touch it. The touch chip answers with two raw numbers from about 200 to 3800 across the glass, which map() turns into pixels.',
+    ],
+    wiring: [
+      ['VCC', '3V3'],
+      ['GND', 'GND'],
+      ['CS', 'Any GPIO, here GPIO5'],
+      ['RESET', 'Any GPIO, here GPIO4'],
+      ['DC', 'Any GPIO, here GPIO2'],
+      ['MOSI and T_DIN', 'GPIO23 (MOSI)'],
+      ['SCK and T_CLK', 'GPIO18 (SCK)'],
+      ['MISO and T_DO', 'GPIO19 (MISO)'],
+      ['LED', '3V3, or a PWM pin to dim the backlight'],
+      ['T_CS', 'Any GPIO, here GPIO15'],
+      ['T_IRQ', 'Open'],
+    ],
+    code: `#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <XPT2046_Touchscreen.h>
+
+Adafruit_ILI9341 tft(5, 2, 4);      // CS, DC, RESET
+XPT2046_Touchscreen ts(15);         // T_CS
+
+void setup() {
+  tft.begin();
+  ts.begin();
+  tft.setRotation(0);
+  ts.setRotation(0);
+  tft.fillScreen(ILI9341_BLACK);
+  tft.setTextColor(ILI9341_YELLOW);
+  tft.setTextSize(2);
+  tft.setCursor(10, 10);
+  tft.print("Touch me");
+}
+
+void loop() {
+  if (ts.touched()) {
+    TS_Point p = ts.getPoint();
+    int x = map(p.x, 200, 3800, 0, tft.width() - 1);
+    int y = map(p.y, 200, 3800, 0, tft.height() - 1);
+    tft.fillCircle(x, y, 3, ILI9341_CYAN);
+  }
+  delay(10);
+}`,
+    tips: [
+      'The display and the touch chip share SCK, MOSI and MISO. Each has its own select pin, and the two libraries take turns by themselves.',
+      'Without the LED pin on 3V3 the backlight is off and the picture cannot be seen.',
+      'Every pixel is sent over the bus, and a full screen is 76800 of them: fillScreen() takes about 30 ms. Redraw only what has changed, and print text with a background colour, tft.setTextColor(color, background), instead of clearing first.',
+      'Give tft.setRotation() and ts.setRotation() the same number, then x and y of both count from the same corner. 1 and 3 turn the picture on its side: 320 wide, 240 high.',
+      'The whole module runs on 3.3 V. The pins on the ESP32 side are 3.3 V anyway, so nothing sits between them.',
+    ],
+    example: 'paint',
+  },
+
   joystick: {
     what: [
       'A thumb stick as found on game controllers (KY-023). Under the stick sit two potentiometers at right angles, one for left and right and one for up and down, and a push button that closes when the stick is pressed down.',
@@ -1014,7 +1809,7 @@ void loop() {
       'Modules come in two kinds: some switch on with HIGH at IN, some with LOW. The setting in the bar above the bench chooses which one this is.',
       'The coil needs 5 V and about 70 mA. On 3.3 V the relay does not pull.',
       'A relay is slow and wears out: it is for switching something now and then, not for dimming. Never drive it with PWM.',
-      'A real relay clicks, and its contacts bounce for a few milliseconds.',
+      'A relay clicks, and needs about 8 ms to pull its contact over and 4 ms to let it fall back. The contacts of a real one also bounce for a few milliseconds; the ones here do not.',
       'Mains voltage on the screw terminals is a job for someone trained to do it, not for a breadboard.',
     ],
     example: 'relay',

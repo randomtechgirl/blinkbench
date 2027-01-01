@@ -3,6 +3,8 @@
 // The textarea does the editing, so selection, undo and mobile keyboards behave
 // natively; the <pre> underneath only paints colours.
 // While you type, a list next to the caret offers what fits there (complete.js).
+// Brackets and quotes come in pairs: typing one adds its partner, and the bracket next to
+// the caret is marked together with the one it belongs to.
 
 (function (PG) {
 'use strict';
@@ -18,10 +20,17 @@ const BUILTIN_CONST = new Set([...Object.keys(CONSTS), ...PIN_CONSTS, ...Object.
 const BUILTIN_OBJ = new Set(Object.keys(OBJECTS));
 
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+// Whether the character at `at` has a backslash in front of it that is not itself escaped.
+const escaped = (s, at) => { let n = 0; while (at - n > 0 && s[at - n - 1] === '\\') n++; return n % 2 === 1; };
 
 // The letter in front of an entry of the completion list.
 const KIND_LETTER = { function: 'f', method: 'f', variable: 'v', field: 'v', constant: 'c', pin: 'p', object: 'o', class: 't', type: 't', keyword: 'k', header: 'h', directive: '#' };
 const PAGE = 8;       // entries the list shows at once
+
+// What is typed, and what the editor puts behind the caret to go with it.
+const PAIRS = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'" };
+const OPENERS = '([{', CLOSERS = ')]}';
+const INDENT = '  ';
 
 // 1 comment · 2 string, a raw string R"x( ... )x" over several lines included (3 is its marker) ·
 // 4 preprocessor line · 5 number · 6 word
@@ -54,16 +63,21 @@ function highlight(code) {
 
 class Editor {
   // getBoard returns the board the sketch is for, so the list offers the pin names it has.
-  constructor(root, { onChange, onGutter, getBoard } = {}) {
+  // getFiles returns the other files of the sketch, [{ name, code }]: what they declare is offered too.
+  constructor(root, { onChange, onGutter, getBoard, getFiles } = {}) {
     this.root = root;
     this.onChange = onChange;
     this.onGutter = onGutter;
     this.getBoard = getBoard;
+    this.getFiles = getFiles;
     root.classList.add('editor');
     root.innerHTML = `
       <div class="ed-gutter" aria-hidden="true" title="Click a line number to stop the sketch there (F9)"></div>
       <div class="ed-main">
+        <div class="ed-cur" hidden></div>
         <div class="ed-band" hidden></div>
+        <div class="ed-match" hidden></div>
+        <div class="ed-match" hidden></div>
         <pre class="ed-hl" aria-hidden="true"><code></code></pre>
         <textarea id="code-input" class="ed-input" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="Sketch code" aria-autocomplete="list" aria-controls="ed-complete-list"></textarea>
       </div>`;
@@ -72,6 +86,9 @@ class Editor {
     this.codeEl = root.querySelector('.ed-hl code');
     this.ta = root.querySelector('.ed-input');
     this.band = root.querySelector('.ed-band');
+    this.main = root.querySelector('.ed-main');
+    this.cur = root.querySelector('.ed-cur');
+    this.matchEls = [...root.querySelectorAll('.ed-match')];
     this.errorLine = null;
     this.warnLines = new Set();
     this.execLine = null;
@@ -85,6 +102,11 @@ class Editor {
     this.ta.addEventListener('mousedown', () => this.closeComplete());
     this.ta.addEventListener('blur', () => this.closeComplete());
     window.addEventListener('resize', () => this.closeComplete());
+    // the caret has moved: the line it is on and the bracket next to it are marked anew
+    const moved = () => this.marksLater();
+    for (const type of ['focus', 'blur', 'keyup', 'mouseup', 'select', 'selectionchange']) this.ta.addEventListener(type, moved);
+    document.addEventListener('selectionchange', () => { if (document.activeElement === this.ta) moved(); });
+    window.addEventListener('resize', moved);
     this.initComplete();
     this.gutter.addEventListener('click', (e) => {
       const ln = e.target.closest('.ln');
@@ -97,6 +119,12 @@ class Editor {
     return this.lh;
   }
 
+  // The gap between the line numbers and the first column, as the style sheet sets it.
+  padLeft() {
+    if (this.pad === undefined) this.pad = parseFloat(getComputedStyle(this.ta).paddingLeft) || 0;
+    return this.pad;
+  }
+
   get value() { return this.ta.value; }
   set value(v) {
     this.closeComplete();
@@ -105,11 +133,22 @@ class Editor {
     this.paint();
   }
 
+  // How far the text is scrolled down, so a file can come back where it was left.
+  get scrollTop() { return this.ta.scrollTop; }
+  set scrollTop(y) { this.ta.scrollTop = y; this.syncScroll(); }
+
+  // Puts the caret behind the last character: a file that was just made is ready to type in.
+  focusEnd() {
+    this.ta.focus();
+    this.ta.setSelectionRange(this.ta.value.length, this.ta.value.length);
+  }
+
   syncScroll() {
     this.pre.scrollTop = this.ta.scrollTop;
     this.pre.scrollLeft = this.ta.scrollLeft;
     this.gutter.scrollTop = this.ta.scrollTop;
     this.placeBand();
+    this.placeMarks();
   }
 
   // The bar across the line where the sketch is waiting.
@@ -200,6 +239,245 @@ class Editor {
     }
   }
 
+  // Takes out what is selected. Like insert(), it stays in the browser's undo history.
+  remove() {
+    this.ta.focus();
+    let ok = false;
+    try { ok = document.execCommand('delete'); } catch (_) { ok = false; }
+    if (!ok) {
+      const { selectionStart: a, selectionEnd: b } = this.ta;
+      this.ta.setRangeText('', a, b, 'end');
+      this.ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
+  // Scrolls just far enough for a place in the sketch to show. Moving the caret from the
+  // script does not do that by itself.
+  reveal(pos) {
+    const ta = this.ta;
+    this.syncScroll();
+    const at = this.charBox(pos);
+    const box = ta.getBoundingClientRect();
+    const lh = this.lineHeight();
+    const pad = this.padLeft();
+    if (at.x < box.left + pad) ta.scrollLeft = Math.max(0, ta.scrollLeft - (box.left + pad - at.x));
+    else if (at.x > box.left + ta.clientWidth - 24) ta.scrollLeft += at.x - (box.left + ta.clientWidth - 24);
+    if (at.top < box.top + lh) ta.scrollTop = Math.max(0, ta.scrollTop - (box.top + lh - at.top));
+    else if (at.bottom > box.top + ta.clientHeight - lh) ta.scrollTop += at.bottom - (box.top + ta.clientHeight - lh);
+    this.syncScroll();
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Brackets and quotes                                              */
+  /* ---------------------------------------------------------------- */
+
+  // The comments and strings of the sketch, [{ from, to, kind, closed }], in their order.
+  // A bracket inside one of them is text, not a bracket.
+  spans(value) {
+    if (this.spanOf === value) return this.spanList;
+    const list = [];
+    TOKEN.lastIndex = 0;
+    let m;
+    while ((m = TOKEN.exec(value))) {
+      const text = m[0];
+      if (m[1]) list.push({ from: m.index, to: m.index + text.length, kind: 'comment', closed: text[1] === '*' && text.length >= 4 && text.endsWith('*/') });
+      else if (m[2]) {
+        const raw = text[0] === 'R';
+        const closed = raw ? text.length >= 5 && text.endsWith(')' + (m[3] || '') + '"')
+          : text.length >= 2 && text.endsWith(text[0]) && !escaped(text, text.length - 1);
+        list.push({ from: m.index, to: m.index + text.length, kind: 'string', closed });
+      }
+      if (!text.length) TOKEN.lastIndex++;
+    }
+    this.spanOf = value;
+    this.spanList = list;
+    this.spanMask = null;
+    return list;
+  }
+
+  // What the caret is in: 'code', a 'string' or a 'comment'.
+  contextAt(value, pos) {
+    for (const s of this.spans(value)) {
+      if (s.from >= pos) break;
+      if (pos < s.to || (pos === s.to && !s.closed)) return s.kind;
+    }
+    // a line for the preprocessor is one piece to the highlighter: its strings are found here
+    const lineStart = value.lastIndexOf('\n', pos - 1) + 1;
+    const before = value.slice(lineStart, pos);
+    if (!/^[ \t]*#/.test(before)) return 'code';
+    let quote = '';
+    for (let i = 0; i < before.length; i++) {
+      const c = before[i];
+      if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; }
+      else if (c === '"' || c === "'") quote = c;
+      else if (c === '/' && before[i + 1] === '/') return 'comment';
+    }
+    return quote ? 'string' : 'code';
+  }
+
+  // The bracket that belongs to the one at `at`, or -1.
+  matchOf(value, at) {
+    const list = this.spans(value);
+    if (!this.spanMask) {
+      this.spanMask = new Uint8Array(value.length);
+      for (const s of list) this.spanMask.fill(1, s.from, s.to);
+    }
+    const mask = this.spanMask;
+    if (mask[at]) return -1;
+    const ch = value[at];
+    const opens = OPENERS.includes(ch);
+    const open = opens ? ch : OPENERS[CLOSERS.indexOf(ch)];
+    const close = PAIRS[open];
+    const step = opens ? 1 : -1;
+    let depth = 0;
+    for (let i = at; i >= 0 && i < value.length; i += step) {
+      const c = value[i];
+      if ((c !== open && c !== close) || mask[i]) continue;
+      depth += c === open ? 1 : -1;
+      if (!depth) return i;
+    }
+    return -1;
+  }
+
+  // The bracket at the caret and its partner, [at, partner], or null. The one in front of
+  // the caret comes first, as that is the one that was just typed.
+  bracketPair(value, pos) {
+    for (const at of [pos - 1, pos]) {
+      const ch = value[at];
+      if (!ch || !(OPENERS.includes(ch) || CLOSERS.includes(ch))) continue;
+      const other = this.matchOf(value, at);
+      if (other >= 0) return [at, other];
+    }
+    return null;
+  }
+
+  marksLater() {
+    if (this.marksDue) return;
+    this.marksDue = requestAnimationFrame(() => { this.marksDue = 0; this.placeMarks(); });
+  }
+
+  // The tint on the line the caret is in, and the frames around a pair of brackets.
+  placeMarks() {
+    const ta = this.ta;
+    const { selectionStart: a, selectionEnd: b, value } = ta;
+    const on = document.activeElement === ta && a === b;
+    this.cur.hidden = !on;
+    let pair = null;
+    if (on) {
+      const lh = this.lineHeight();
+      let line = 0;
+      for (let i = value.indexOf('\n'); i >= 0 && i < a; i = value.indexOf('\n', i + 1)) line++;
+      this.cur.style.height = lh + 'px';
+      this.cur.style.transform = `translateY(${10 + line * lh - ta.scrollTop}px)`;
+      pair = this.bracketPair(value, a);
+    }
+    const frame = pair && this.main.getBoundingClientRect();
+    this.matchEls.forEach((el, i) => {
+      const rect = pair && this.glyphRect(pair[i]);
+      el.hidden = !rect;
+      if (!rect) return;
+      el.style.width = rect.width + 'px';
+      el.style.height = rect.height + 'px';
+      el.style.transform = `translate(${rect.left - frame.left}px, ${rect.top - frame.top}px)`;
+    });
+  }
+
+  // A bracket or a quote was typed. Returns true when the key is used up.
+  pairKey(key, a, b, value) {
+    const ta = this.ta;
+    const close = PAIRS[key];
+    if (a !== b) {
+      // around what is selected, which stays selected
+      if (!close) return false;
+      this.insert(key + value.slice(a, b) + close);
+      ta.setSelectionRange(a + 1, b + 1);
+      return true;
+    }
+    const next = value[a] || '';
+    const lineStart = value.lastIndexOf('\n', a - 1) + 1;
+    const before = value.slice(lineStart, a);
+    const include = /^[ \t]*#[ \t]*include\b/.test(before);
+    const quote = key === '"' || key === "'";
+    const where = this.contextAt(value, a);
+
+    // the partner is there already: the caret steps over it
+    if (next === key && (CLOSERS.includes(key) || (key === '>' && include) || (quote && where === 'string' && !escaped(value, a)))) {
+      this.closeComplete();
+      ta.setSelectionRange(a + 1, a + 1);
+      this.marksLater();
+      return true;
+    }
+
+    // no partner in front of a word, inside a string, or for an apostrophe in a comment
+    let pair = '';
+    if (include) { if ((key === '<' || key === '"') && /include[ \t]*$/.test(before)) pair = key === '<' ? '<>' : '""'; }
+    else if (close && where !== 'string' && (!quote || (where === 'code' && !/[\w"'\\]/.test(value[a - 1] || '')))) pair = key + close;
+    if (!pair || (next && !/[\s)\]};,]/.test(next))) return false;
+    const manual = this.ac ? this.ac.manual : false;
+    this.insert(pair);
+    ta.setSelectionRange(a + 1, a + 1);
+    this.complete(manual);
+    return true;
+  }
+
+  // Backspace with nothing selected. Returns true when the key is used up.
+  backspace(a, value) {
+    const ta = this.ta;
+    const prev = value[a - 1], next = value[a];
+    // a pair with nothing in it goes as one
+    let empty = !!prev && OPENERS.includes(prev) && PAIRS[prev] === next;
+    if (!empty && (prev === '"' || prev === "'") && next === prev) empty = this.spans(value).some((s) => s.from === a - 1 && s.to === a + 1);
+    if (empty) {
+      ta.setSelectionRange(a - 1, a + 1);
+      this.remove();
+      return true;
+    }
+    // in the indent, one step at a time
+    const lineStart = value.lastIndexOf('\n', a - 1) + 1;
+    const lead = value.slice(lineStart, a);
+    if (lead.length >= INDENT.length && /^ +$/.test(lead)) {
+      ta.setSelectionRange(a - (lead.length % INDENT.length || INDENT.length), a);
+      this.remove();
+      return true;
+    }
+    return false;
+  }
+
+  // Alt+Up and Alt+Down carry the lines of the selection past their neighbour. With Shift
+  // they leave a copy behind.
+  moveLines(dir, copy) {
+    const ta = this.ta;
+    const { selectionStart: a, selectionEnd: b, value } = ta;
+    const from = value.lastIndexOf('\n', a - 1) + 1;
+    // a selection that ends at the start of a line does not take that line along
+    let to = value.indexOf('\n', b > a && value[b - 1] === '\n' ? b - 1 : b);
+    if (to < 0) to = value.length;
+    const block = value.slice(from, to);
+    let shift = 0;
+    if (copy) {
+      ta.setSelectionRange(to, to);
+      this.insert('\n' + block);
+      if (dir > 0) shift = block.length + 1;
+    } else if (dir < 0) {
+      if (!from) return;
+      const start = from >= 2 ? value.lastIndexOf('\n', from - 2) + 1 : 0;
+      const neighbour = value.slice(start, from - 1);
+      ta.setSelectionRange(start, to);
+      this.insert(block + '\n' + neighbour);
+      shift = -(neighbour.length + 1);
+    } else {
+      if (to === value.length) return;
+      let end = value.indexOf('\n', to + 1);
+      if (end < 0) end = value.length;
+      const neighbour = value.slice(to + 1, end);
+      ta.setSelectionRange(from, end);
+      this.insert(neighbour + '\n' + block);
+      shift = neighbour.length + 1;
+    }
+    ta.setSelectionRange(a + shift, b + shift);
+    this.reveal(dir > 0 ? b + shift : a + shift);
+  }
+
   onKey(e) {
     const ta = this.ta;
     const { selectionStart: a, selectionEnd: b, value } = ta;
@@ -236,18 +514,49 @@ class Editor {
       const line = value.slice(lineStart, a);
       const indent = /^[ \t]*/.exec(line)[0];
       const opens = /[{(\[]\s*$/.test(line);
-      const closes = value[b] === '}';
+      // between a pair of brackets: the closing one moves to a line of its own
+      const closes = opens && value[b] === PAIRS[line.trimEnd().slice(-1)];
       if (opens && closes) {
         this.insert('\n' + indent + '  \n' + indent);
         const pos = a + 1 + indent.length + 2;
         ta.setSelectionRange(pos, pos);
+        this.reveal(pos);
       } else {
         this.insert('\n' + indent + (opens ? '  ' : ''));
       }
       return;
     }
 
-    if (e.key === '}' && a === b) {
+    // A character is being typed. AltGr, which many keyboards need for { and [, arrives as Ctrl+Alt.
+    const typing = e.key.length === 1 && !e.isComposing && !e.metaKey && !(e.ctrlKey && !e.altKey);
+    if (typing && this.pairKey(e.key, a, b, value)) { e.preventDefault(); return; }
+
+    if (e.key === 'Backspace' && a === b && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (this.backspace(a, value)) e.preventDefault();
+      return;
+    }
+
+    if (e.key === 'Home' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // to the first letter of the line, and from there to the very start
+      e.preventDefault();
+      const focus = a !== b && ta.selectionDirection !== 'backward' ? b : a;
+      const anchor = focus === a ? b : a;
+      const lineStart = value.lastIndexOf('\n', focus - 1) + 1;
+      const first = lineStart + /^[ \t]*/.exec(value.slice(lineStart))[0].length;
+      const to = focus === first ? lineStart : first;
+      if (e.shiftKey) ta.setSelectionRange(Math.min(anchor, to), Math.max(anchor, to), to < anchor ? 'backward' : 'forward');
+      else ta.setSelectionRange(to, to);
+      this.reveal(to);
+      return;
+    }
+
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && e.altKey && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      this.moveLines(e.key === 'ArrowDown' ? 1 : -1, e.shiftKey);
+      return;
+    }
+
+    if (typing && e.key === '}' && a === b) {
       // a closing brace on an otherwise empty line steps back one level
       const lineStart = value.lastIndexOf('\n', a - 1) + 1;
       const line = value.slice(lineStart, a);
@@ -311,7 +620,7 @@ class Editor {
   complete(manual, deleting) {
     const { selectionStart: a, selectionEnd: b, value } = this.ta;
     const open = !!this.ac;
-    const r = a === b ? PG.complete.suggest(value, a, { board: this.getBoard && this.getBoard(), manual, open }) : null;
+    const r = a === b ? PG.complete.suggest(value, a, { board: this.getBoard && this.getBoard(), files: this.getFiles && this.getFiles(), manual, open }) : null;
     // deleting back past the word the list was for closes it, and so does deleting all of
     // a word the list was asked for
     if (!r || (deleting && (r.from !== this.ac.from || (manual && !r.typed && !r.member)))) { this.closeComplete(); return; }
@@ -364,9 +673,16 @@ class Editor {
     const it = items[index];
     this.closeComplete();
     let text = it.insert;
-    if (this.ta.value[to] === '(') text = text.replace(/\(\)?$/, '');      // the bracket is there already
+    const next = this.ta.value[to] || '';
+    if (next === '(') text = text.replace(/\(\)?$/, '');      // the bracket is there already
+    // a call gets both of its brackets, and the caret goes between them
+    const call = text.endsWith('(') && (!next || /[\s)\]};,]/.test(next));
     this.ta.setSelectionRange(from, to);
-    this.insert(text);
+    this.insert(call ? text + ')' : text);
+    const end = from + text.length;
+    if (call) this.ta.setSelectionRange(end, end);
+    // a header between < > or quotes that are there already: the caret leaves them
+    else if (it.kind === 'header' && /[>"]/.test(this.ta.value[end] || '')) this.ta.setSelectionRange(end + 1, end + 1);
     if (it.then) this.complete(false);        // #include <  goes straight on to the headers
   }
 
@@ -398,24 +714,29 @@ class Editor {
     return false;
   }
 
-  // Where a character of the sketch is on the screen: { x, top, bottom }.
+  // The box a character of the sketch takes up on the screen, or null when it has none.
   // The <pre> under the textarea holds the same text in the same place, so it is asked.
+  glyphRect(i) {
+    const walker = document.createTreeWalker(this.codeEl, NodeFilter.SHOW_TEXT);
+    let node, left = i;
+    while ((node = walker.nextNode()) && left >= node.length) left -= node.length;
+    if (!node) return null;
+    const range = document.createRange();
+    range.setStart(node, left);
+    range.setEnd(node, left + 1);
+    const rect = range.getClientRects()[0];
+    return rect && rect.height ? rect : null;
+  }
+
+  // Where the caret would be in front of a character: { x, top, bottom }.
   charBox(pos) {
     const code = this.ta.value;
     const lineStart = code.lastIndexOf('\n', pos - 1) + 1;
     const end = pos < code.length && code[pos] !== '\n';
     const a = end ? pos : pos - 1;
     if (a >= lineStart) {
-      const walker = document.createTreeWalker(this.codeEl, NodeFilter.SHOW_TEXT);
-      let node, left = a;
-      while ((node = walker.nextNode()) && left >= node.length) left -= node.length;
-      if (node) {
-        const range = document.createRange();
-        range.setStart(node, left);
-        range.setEnd(node, left + 1);
-        const rect = range.getClientRects()[0];
-        if (rect && rect.height) return { x: end ? rect.left : rect.right, top: rect.top, bottom: rect.bottom };
-      }
+      const rect = this.glyphRect(a);
+      if (rect) return { x: end ? rect.left : rect.right, top: rect.top, bottom: rect.bottom };
     }
     // an empty line, or a browser that does not answer: count lines and columns
     const box = this.pre.getBoundingClientRect();
@@ -429,7 +750,7 @@ class Editor {
     }
     const cols = code.slice(lineStart, pos).replace(/\t/g, '  ').length;
     const top = box.top + 10 + (code.slice(0, pos).split('\n').length - 1) * lh - this.ta.scrollTop;
-    return { x: box.left + 12 + cols * this.cw - this.ta.scrollLeft, top, bottom: top + lh };
+    return { x: box.left + this.padLeft() + cols * this.cw - this.ta.scrollLeft, top, bottom: top + lh };
   }
 
   // Under the word being typed, its entries in line with the word; above it when there is no room below.

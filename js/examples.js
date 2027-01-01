@@ -103,14 +103,16 @@ const EXAMPLE_GROUPS = [
   { id: 'input', name: 'Inputs' },
   { id: 'light', name: 'Light and sound' },
   { id: 'sense', name: 'Sensors' },
-  { id: 'show', name: 'Motion and displays' },
+  { id: 'display', name: 'Displays' },
   { id: 'power', name: 'Motors and power' },
-  { id: 'net', name: 'WiFi, memory and timing' },
+  { id: 'time', name: 'Time and memory' },
+  { id: 'net', name: 'WiFi' },
   { id: 'boards', name: 'Several boards' },
 ];
 
 // { id, group, title, about, build(b), code } and, where it is not the DevKit V1, board.
 // An example with more than one board has the sketches of the others in sketches: { esp2: … }.
+// A sketch of more than one file has the others in files: { esp: [{ name, code }] }.
 const EXAMPLES = [
   /* ------------------------------------------------------------ */
   {
@@ -221,6 +223,9 @@ void loop() {
 //
 // 10 kOhm times 100 uF is one second: after that time the capacitor
 // has covered 63 % of the way.
+//
+// The converter of the ESP32 sees about 0.15 V to 3.1 V, so the measured
+// curve is flat at both ends.
 
 const int CHARGE_PIN = 4;
 const int SENSE_PIN = 34;       // ADC1, input only
@@ -297,23 +302,23 @@ const int LED_PIN = 4;
 const int BUTTON_PIN = 15;
 
 volatile int presses = 0;                 // changed inside the handler
-volatile unsigned long lastPress = 0;
+volatile unsigned long lastEdge = 0;
 int reported = 0;
 
-// Runs the moment GPIO15 goes from HIGH to LOW.
+// Runs at every change of GPIO15. The contact bounces for a millisecond or two
+// when it closes and again when it opens, so a change that follows another one
+// within 50 ms is not counted.
 void IRAM_ATTR onButton() {
   unsigned long now = millis();
-  if (now - lastPress > 200) {            // ignore contact bounce
-    presses++;
-    lastPress = now;
-  }
+  if (now - lastEdge > 50 && digitalRead(BUTTON_PIN) == LOW) presses++;
+  lastEdge = now;
 }
 
 void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), onButton, FALLING);
+  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), onButton, CHANGE);
   Serial.println("Press the button at any time.");
 }
 
@@ -353,7 +358,9 @@ void setup() {
 
 void loop() {
   int raw = analogRead(POT_PIN);             // 0 ... 4095
-  float volts = raw * 3.3 / 4095.0;
+  // The converter is not exact and does not reach all the way to 0 V and
+  // 3.3 V. This function knows its curve and gives the voltage it stands for.
+  float volts = analogReadMilliVolts(POT_PIN) / 1000.0;
   int brightness = map(raw, 0, 4095, 0, 255);
 
   analogWrite(LED_PIN, brightness);
@@ -431,6 +438,206 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
+    id: 'encoder', group: 'input', title: 'A rotary encoder as a dimmer',
+    about: 'Every click of the knob is counted by an interrupt and sets the brightness of an LED.',
+    build: (b) => ledOnD4(b)
+      .plug('encoder', 'enc1', 'a18')
+      .wire('esp:GND2', 'bb:tn1', 'black')
+      .wire('bb:b13', 'bb:tn14', 'black')
+      .wire('bb:e18', 'esp:GND2', 'black')
+      .wire('esp:3V3', 'bb:e19', 'red')
+      .wire('bb:d20', 'esp:D5', 'blue')
+      .wire('bb:c21', 'esp:D19', 'green')
+      .wire('bb:b22', 'esp:D18', 'yellow'),
+    code: `// A rotary encoder sets the brightness of an LED.
+// Drag around the knob to turn it, hold its middle to press it.
+
+const int CLK = 18;             // first contact: falls once for every click
+const int DT = 19;              // second contact: tells the direction
+const int SW = 5;               // the push button in the knob
+const int LED = 4;
+
+const int STEPS = 20;           // one turn of the knob has 20 clicks
+
+volatile int position = 0;
+
+// Runs at every falling edge of CLK. Turning clockwise, CLK closes before DT,
+// so DT is still HIGH at that moment. The other way round it is already LOW.
+void IRAM_ATTR onTurn() {
+  if (digitalRead(DT) == HIGH) position++;
+  else position--;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(CLK, INPUT);          // the module has its own pull-ups on CLK and DT
+  pinMode(DT, INPUT);
+  pinMode(SW, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(CLK), onTurn, FALLING);
+}
+
+int shown = -1;
+
+void loop() {
+  if (digitalRead(SW) == LOW) position = 0;
+
+  // Keep the count inside 0 to STEPS, so the knob has an end on both sides.
+  if (position < 0) position = 0;
+  if (position > STEPS) position = STEPS;
+
+  int level = position;
+  if (level != shown) {
+    shown = level;
+    analogWrite(LED, level * 255 / STEPS);
+    Serial.print("Position ");
+    Serial.print(level);
+    Serial.print(" of ");
+    Serial.println(STEPS);
+  }
+  delay(5);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'keypad', group: 'input', title: 'A code lock with a keypad',
+    about: 'Type 2580 and # on the keypad: the blue LED of the board lights for three seconds. * starts over.',
+    build: (b) => b.place('keypad', 'kp1', -420, 300)
+      .wire('kp1:R1', 'esp:D13', 'yellow').wire('kp1:R2', 'esp:D12', 'yellow').wire('kp1:R3', 'esp:D14', 'yellow').wire('kp1:R4', 'esp:D27', 'yellow')
+      .wire('kp1:C1', 'esp:D26', 'blue').wire('kp1:C2', 'esp:D25', 'blue').wire('kp1:C3', 'esp:D33', 'blue').wire('kp1:C4', 'esp:D32', 'blue'),
+    code: `// A code lock. Hold a key of the keypad with the mouse to press it.
+// 2580 and then # opens the lock for three seconds; * clears what was typed.
+
+#include <Keypad.h>
+
+const byte ROWS = 4;
+const byte COLS = 4;
+
+// what is printed on the keys
+char keys[ROWS][COLS] = {
+  {'1', '2', '3', 'A'},
+  {'4', '5', '6', 'B'},
+  {'7', '8', '9', 'C'},
+  {'*', '0', '#', 'D'}
+};
+
+byte rowPins[ROWS] = {13, 12, 14, 27};      // R1 to R4
+byte colPins[COLS] = {26, 25, 33, 32};      // C1 to C4
+
+Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
+
+const int LOCK_PIN = LED_BUILTIN;           // stands for the lock
+const String CODE = "2580";
+
+String typed = "";
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LOCK_PIN, OUTPUT);
+  Serial.println("Type the code, then #");
+}
+
+void loop() {
+  char key = keypad.getKey();               // 0 while no key was pressed
+  if (!key) return;
+
+  if (key == '*') {
+    typed = "";
+    Serial.println("cleared");
+  } else if (key == '#') {
+    if (typed == CODE) {
+      Serial.println("open");
+      digitalWrite(LOCK_PIN, HIGH);
+      delay(3000);
+      digitalWrite(LOCK_PIN, LOW);
+      Serial.println("locked again");
+    } else {
+      Serial.println("wrong code");
+    }
+    typed = "";
+  } else {
+    typed += key;
+    Serial.print("typed: ");
+    Serial.println(typed);
+  }
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'remote', group: 'input', title: 'An IR remote control',
+    about: 'The keys of a remote control switch and dim an LED. The Serial Monitor names every key that comes in.',
+    build: (b) => ledOnD4(b)
+      .plug('irrecv', 'ir1', 'a20')
+      .place('irremote', 'rc1', 1060, 150)
+      .wire('esp:3V3', 'bb:tp1', 'red').wire('esp:GND2', 'bb:tn1', 'black')
+      .wire('bb:b13', 'bb:tn14', 'black')
+      .wire('bb:b21', 'bb:tn20', 'black').wire('bb:b22', 'bb:tp22', 'red')
+      .wire('bb:e20', 'esp:D15', 'blue'),
+    code: `// An IR remote control: POWER switches the LED, VOL+ and VOL- dim it,
+// and the digits 0 to 9 set the brightness directly.
+// Hold a key of the remote with the mouse.
+
+#include <IRremote.hpp>
+
+const int IR_PIN = 15;
+const int LED_PIN = 4;
+
+bool on = false;
+int level = 5;                              // 0 to 9
+
+void show() {
+  analogWrite(LED_PIN, on ? 5 + level * 250 / 9 : 0);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  IrReceiver.begin(IR_PIN);
+  Serial.println("Press a key on the remote control.");
+}
+
+void loop() {
+  if (!IrReceiver.decode()) return;         // nothing came in
+
+  int key = IrReceiver.decodedIRData.command;
+  bool held = IrReceiver.decodedIRData.flags & IRDATA_FLAGS_IS_REPEAT;
+  IrReceiver.resume();                      // listen for the next one
+
+  Serial.print("Key 0x");
+  Serial.print(key, HEX);
+  Serial.println(held ? " (held)" : "");
+
+  switch (key) {
+    case 0x45:                              // POWER: once for every press
+      if (!held) on = !on;
+      break;
+    case 0x46:                              // VOL+: goes on while it is held
+      if (level < 9) level++;
+      break;
+    case 0x15:                              // VOL-
+      if (level > 0) level--;
+      break;
+    case 0x16: level = 0; break;            // the digits
+    case 0x0C: level = 1; break;
+    case 0x18: level = 2; break;
+    case 0x5E: level = 3; break;
+    case 0x08: level = 4; break;
+    case 0x1C: level = 5; break;
+    case 0x5A: level = 6; break;
+    case 0x42: level = 7; break;
+    case 0x52: level = 8; break;
+    case 0x4A: level = 9; break;
+  }
+  show();
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
     id: 'touch', group: 'input', title: 'Capacitive touch',
     about: 'touchRead() on a copper pad switches the on-board LED.',
     build: (b) => b.place('touch', 'tp1', 340, 200).wire('tp1:PAD', 'esp:D4', 'orange'),
@@ -462,7 +669,7 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
-    id: 'debug', group: 'input', title: 'A bug for the debugger',
+    id: 'debug', group: 'basics', title: 'A bug for the debugger',
     about: 'Should flash the LED on every third press, and does not. Something to try breakpoints and stepping on.',
     build: (b) => ledAndButton(b),
     code: `// Should flash the LED on every third press of the button.
@@ -505,6 +712,93 @@ void loop() {
   delay(10);
 }
 `,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'files', group: 'basics', title: 'A sketch in several files',
+    about: 'The blinking lives in blinker.cpp, a header says what it offers, and the sketch includes it. Hold the button to blink faster.',
+    build: (b) => ledAndButton(b),
+    code: `// A sketch in several files: they are the tabs above the editor.
+// pins.h holds the pin numbers; blinker.h says what blinker.cpp offers.
+
+#include "pins.h"
+#include "blinker.h"
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  blinkerBegin(LED_PIN);
+}
+
+void loop() {
+  // fast while the button is held, slow otherwise
+  blinkerSetPeriod(digitalRead(BUTTON_PIN) == LOW ? 100 : 500);
+
+  if (blinkerUpdate()) {
+    Serial.print("flashes: ");
+    Serial.println(flashes);
+  }
+}
+`,
+    files: {
+      esp: [
+        {
+          name: 'pins.h',
+          code: `#pragma once
+
+// A const value belongs to every file that includes this header.
+const int LED_PIN = 4;
+const int BUTTON_PIN = 15;     // to GND when pressed
+`,
+        },
+        {
+          name: 'blinker.h',
+          code: `#pragma once
+
+// What blinker.cpp offers to the other files.
+
+extern int flashes;                     // how often the LED came on; it lives in blinker.cpp
+
+void blinkerBegin(int pin);
+void blinkerSetPeriod(int ms = 500);
+bool blinkerUpdate();                   // call it often; true when the LED has just come on
+`,
+        },
+        {
+          name: 'blinker.cpp',
+          code: `#include <Arduino.h>                    // only the .ino file gets this line by itself
+#include "blinker.h"
+
+int flashes = 0;
+
+// static: these belong to this file alone
+static int ledPin = -1;
+static int period = 500;
+static unsigned long lastChange = 0;
+static bool lit = false;
+
+void blinkerBegin(int pin) {
+  ledPin = pin;
+  pinMode(ledPin, OUTPUT);
+}
+
+void blinkerSetPeriod(int ms) {
+  period = ms;
+}
+
+bool blinkerUpdate() {
+  if (millis() - lastChange < (unsigned long)period) return false;
+  lastChange = millis();
+  lit = !lit;
+  digitalWrite(ledPin, lit ? HIGH : LOW);
+  if (lit) flashes++;
+  return lit;
+}
+`,
+        },
+      ],
+    },
   },
 
   /* ------------------------------------------------------------ */
@@ -579,7 +873,8 @@ void loop() {
 // A resistor and a capacitor behind it even the pulses out: what is left
 // is a voltage in between, set by the duty cycle.
 //
-// The Plotter tab draws both lines.
+// The Plotter tab draws both lines. The converter of the ESP32 sees about
+// 0.15 V to 3.1 V, so the measured line stops short at both ends.
 
 const int PWM_PIN = 4;
 const int SENSE_PIN = 34;       // ADC1, input only
@@ -813,6 +1108,71 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
+    id: 'shift', group: 'light', title: 'Eight LEDs on three pins',
+    about: 'A 74HC595 shift register takes eight bits in on one wire and puts them on eight outputs: a light that runs back and forth.',
+    // The LEDs stand in a row right of the chip. Each has a resistor that bridges the gap of
+    // the breadboard below it, and Q1 to Q7 fan out to those from the lower side of the chip;
+    // Q0 comes from the upper side and goes round the chip.
+    build: (b) => {
+      b.board().plug('hc595', 'u1', 'f2');
+      for (let i = 0; i < 8; i++) {
+        const col = 12 + 2 * i;
+        b.plug('led', 'led' + (i + 1), 'a' + col, { props: { color: 'red' } })
+          .plug('resistor', 'r' + (i + 1), 'd' + col, { rot: 90 })
+          .wire('bb:b' + (col + 1), 'bb:tn' + (col + 1), 'black');
+        if (i) b.wire('bb:j' + (1 + i), 'bb:g' + col, 'yellow');
+      }
+      const turn = b.hole('d10');
+      return b.wire('bb:d3', 'bb:g12', 'yellow', [[turn.x + 10, turn.y]])
+        .wire('esp:3V3', 'bb:bp1', 'red').wire('esp:GND2', 'bb:bn1', 'black')
+        .wire('bb:tp28', 'bb:bp28', 'red').wire('bb:tn29', 'bb:bn29', 'black')
+        .wire('bb:a2', 'bb:tp2', 'red').wire('bb:a8', 'bb:tp8', 'red')
+        .wire('bb:a5', 'bb:tn5', 'black').wire('bb:j9', 'bb:bn9', 'black')
+        .wire('esp:D23', 'bb:b4', 'blue').wire('esp:D18', 'bb:b7', 'orange').wire('esp:D5', 'bb:c6', 'green');
+    },
+    code: `// A 74HC595 shift register: eight LEDs on three GPIOs.
+// The eight bits go in one after the other on DATA, one with every pulse on CLOCK.
+// A rising edge on LATCH then puts all eight on the outputs at the same moment.
+
+const int DATA_PIN = 23;                    // DS
+const int CLOCK_PIN = 18;                   // SHCP
+const int LATCH_PIN = 5;                    // STCP
+
+void show(byte bits) {
+  digitalWrite(LATCH_PIN, LOW);
+  shiftOut(DATA_PIN, CLOCK_PIN, MSBFIRST, bits);
+  digitalWrite(LATCH_PIN, HIGH);            // now the outputs change
+}
+
+void setup() {
+  pinMode(DATA_PIN, OUTPUT);
+  pinMode(CLOCK_PIN, OUTPUT);
+  pinMode(LATCH_PIN, OUTPUT);
+  show(0);
+}
+
+void loop() {
+  // one light from Q0 to Q7 and back
+  for (int i = 0; i < 8; i++) {
+    show(1 << i);
+    delay(120);
+  }
+  for (int i = 6; i > 0; i--) {
+    show(1 << i);
+    delay(120);
+  }
+
+  // and the numbers 0 to 255 in binary
+  for (int n = 0; n < 256; n++) {
+    show(n);
+    delay(40);
+  }
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
     id: 'ldr', group: 'sense', title: 'A night light',
     about: 'A photoresistor in a voltage divider switches an LED on when it gets dark.',
     build: (b) => b.board()
@@ -1007,7 +1367,340 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
-    id: 'servo', group: 'show', title: 'Sweep a servo',
+    id: 'gyro', group: 'sense', title: 'Tilt angles from an MPU6050',
+    about: 'Roll and pitch worked out from gravity, and how fast the module turns.',
+    build: (b) => b.board().plug('mpu6050', 'mpu1', 'a10', { props: { roll: 12, pitch: -6 } })
+      .wire('esp:3V3', 'bb:e10', 'red')
+      .wire('bb:e11', 'esp:GND2', 'black')
+      .wire('bb:d12', 'esp:D22', 'yellow')
+      .wire('bb:c13', 'esp:D21', 'blue'),
+    code: `// Tilt angles from an MPU6050.
+// Move the Roll, Pitch and Turn sliders of the part, or hold the mouse on its chip to shake it.
+
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+
+Adafruit_MPU6050 mpu;
+
+const float LIMIT = 30;         // degrees of tilt that switch the LED on
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_BUILTIN, OUTPUT);
+
+  if (!mpu.begin()) {
+    Serial.println("MPU6050 not found");
+    while (true) { delay(1000); }
+  }
+  mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+}
+
+void loop() {
+  sensors_event_t a, g, temp;
+  mpu.getEvent(&a, &g, &temp);
+
+  // At rest the only acceleration is gravity, and its direction tells the tilt.
+  float ax = a.acceleration.x, ay = a.acceleration.y, az = a.acceleration.z;
+  float roll = atan2(ay, az) * RAD_TO_DEG;
+  float pitch = atan2(-ax, sqrt(ay * ay + az * az)) * RAD_TO_DEG;
+
+  Serial.print("Roll ");
+  Serial.print(roll, 1);
+  Serial.print("  Pitch ");
+  Serial.print(pitch, 1);
+
+  // The gyro does not know the angle, only how fast it changes at this moment.
+  Serial.print("  Turning ");
+  Serial.print(g.gyro.z * RAD_TO_DEG, 0);
+  Serial.println(" deg/s");
+
+  digitalWrite(LED_BUILTIN, fabs(roll) > LIMIT || fabs(pitch) > LIMIT);
+  delay(200);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'registers', group: 'sense', title: 'A sensor read register by register',
+    about: 'The MPU6050 without a library: raw bytes over the I2C bus, as its data sheet describes them.',
+    build: (b) => b.board().plug('mpu6050', 'mpu1', 'a10', { props: { roll: -25, pitch: 10 } })
+      .wire('esp:3V3', 'bb:e10', 'red')
+      .wire('bb:e11', 'esp:GND2', 'black')
+      .wire('bb:d12', 'esp:D22', 'yellow')
+      .wire('bb:c13', 'esp:D21', 'blue'),
+    code: `// The MPU6050 without a library: its registers, read byte by byte over I2C.
+
+#include <Wire.h>
+
+const int MPU = 0x68;           // 0x69 when the AD0 pin is on 3V3
+
+// register numbers from the data sheet
+const int WHO_AM_I = 0x75;
+const int PWR_MGMT_1 = 0x6B;
+const int ACCEL_XOUT_H = 0x3B;
+
+int readRegister(int reg) {
+  Wire.beginTransmission(MPU);
+  Wire.write(reg);                  // which register comes next
+  Wire.endTransmission(false);      // false: keep the bus for the read
+  Wire.requestFrom(MPU, 1);
+  return Wire.read();
+}
+
+void writeRegister(int reg, int value) {
+  Wire.beginTransmission(MPU);
+  Wire.write(reg);
+  Wire.write(value);
+  Wire.endTransmission();
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();
+
+  Serial.print("WHO_AM_I = 0x");
+  Serial.println(readRegister(WHO_AM_I), HEX);
+
+  // The chip sleeps after power-up and reads zero. Clearing this register wakes it.
+  writeRegister(PWR_MGMT_1, 0);
+}
+
+void loop() {
+  // 14 bytes in a row: acceleration x y z, temperature, rotation x y z.
+  // Each value is two bytes, the high one first.
+  Wire.beginTransmission(MPU);
+  Wire.write(ACCEL_XOUT_H);
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPU, 14);
+
+  int16_t ax = Wire.read() << 8 | Wire.read();
+  int16_t ay = Wire.read() << 8 | Wire.read();
+  int16_t az = Wire.read() << 8 | Wire.read();
+  int16_t rawTemp = Wire.read() << 8 | Wire.read();
+  int16_t gx = Wire.read() << 8 | Wire.read();
+  int16_t gy = Wire.read() << 8 | Wire.read();
+  int16_t gz = Wire.read() << 8 | Wire.read();
+
+  // In the range of 2 g that the chip starts with, 16384 steps are 1 g,
+  // and 131 steps are one degree a second.
+  Serial.print("g: ");
+  Serial.print(ax / 16384.0, 2);
+  Serial.print(" ");
+  Serial.print(ay / 16384.0, 2);
+  Serial.print(" ");
+  Serial.print(az / 16384.0, 2);
+  Serial.print("   deg/s: ");
+  Serial.print(gx / 131.0, 0);
+  Serial.print(" ");
+  Serial.print(gy / 131.0, 0);
+  Serial.print(" ");
+  Serial.print(gz / 131.0, 0);
+  Serial.print("   ");
+  Serial.print(rawTemp / 340.0 + 36.53, 1);
+  Serial.println(" C");
+
+  delay(500);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'weather', group: 'sense', title: 'Air pressure with a BME280',
+    about: 'Temperature, humidity, pressure and the height that follows from it.',
+    build: (b) => b.board().plug('bme280', 'bme1', 'a10')
+      .wire('esp:3V3', 'bb:e10', 'red')
+      .wire('bb:e11', 'esp:GND2', 'black')
+      .wire('bb:d12', 'esp:D22', 'yellow')
+      .wire('bb:c13', 'esp:D21', 'blue'),
+    code: `// Temperature, humidity and air pressure from a BME280.
+// Change what the sensor measures with the sliders of the part.
+
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BME280.h>
+
+Adafruit_BME280 bme;
+
+const float SEA_LEVEL_HPA = 1013.25;    // pressure at sea level on an average day
+
+void setup() {
+  Serial.begin(115200);
+
+  // Most modules answer at 0x76, a few at 0x77.
+  if (!bme.begin(0x76)) {
+    Serial.println("BME280 not found");
+    while (true) { delay(1000); }
+  }
+}
+
+void loop() {
+  float temperature = bme.readTemperature();
+  float pressure = bme.readPressure() / 100.0;    // pascals to hPa
+  float humidity = bme.readHumidity();
+
+  Serial.print(temperature, 1);
+  Serial.print(" C   ");
+  Serial.print(humidity, 0);
+  Serial.print(" %   ");
+  Serial.print(pressure, 1);
+  Serial.print(" hPa   ");
+
+  // The air gets thinner with height: about 1 hPa less for every 8 metres.
+  Serial.print(bme.readAltitude(SEA_LEVEL_HPA), 0);
+  Serial.println(" m above sea level");
+
+  delay(2000);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'onewire', group: 'sense', title: 'Two thermometers on one wire',
+    about: 'Two DS18B20 share one data wire and one resistor. The sketch finds both and reads each by its address.',
+    build: (b) => b.board().plug('ds18b20', 't1', 'a10').plug('ds18b20', 't2', 'a16', { props: { temperature: 4 } })
+      .plug('resistor', 'r1', 'c11', { props: { ohms: 4700 } })
+      .wire('esp:3V3', 'bb:tp1', 'red').wire('esp:GND2', 'bb:tn1', 'black')
+      .wire('bb:b10', 'bb:tn9', 'black').wire('bb:b12', 'bb:tp10', 'red')
+      .wire('bb:b16', 'bb:tn14', 'black').wire('bb:b18', 'bb:tp15', 'red')
+      .wire('bb:d11', 'bb:d17', 'yellow').wire('bb:e15', 'bb:tp13', 'red')
+      .wire('bb:e11', 'esp:D4', 'yellow'),
+    code: `// Two DS18B20 thermometers on one data wire.
+// The 4.7 kOhm resistor from the data wire to 3V3 is what holds the line HIGH:
+// take it out and no sensor answers.
+
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+const int DATA_PIN = 4;
+
+OneWire oneWire(DATA_PIN);
+DallasTemperature sensors(&oneWire);
+
+DeviceAddress address;                      // eight bytes
+
+void printAddress(DeviceAddress a) {
+  for (int i = 0; i < 8; i++) {
+    if (a[i] < 16) Serial.print("0");
+    Serial.print(a[i], HEX);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  sensors.begin();                          // looks who is on the line
+
+  Serial.print(sensors.getDeviceCount());
+  Serial.println(" sensors found");
+  for (int i = 0; i < sensors.getDeviceCount(); i++) {
+    sensors.getAddress(address, i);
+    Serial.print("  ");
+    Serial.print(i);
+    Serial.print(": ");
+    printAddress(address);
+    Serial.println();
+  }
+}
+
+void loop() {
+  sensors.requestTemperatures();            // all measure at once: 750 ms
+
+  for (int i = 0; i < sensors.getDeviceCount(); i++) {
+    float celsius = sensors.getTempCByIndex(i);
+    Serial.print("Sensor ");
+    Serial.print(i);
+    Serial.print(": ");
+    if (celsius == DEVICE_DISCONNECTED_C) {
+      Serial.println("no answer");
+    } else {
+      Serial.print(celsius, 2);
+      Serial.println(" C");
+    }
+  }
+  Serial.println();
+  delay(1250);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'rfid', group: 'sense', title: 'A lock that knows one card',
+    about: 'An RC522 reader reads the number of a tag held to it. The white card is let in, the blue key fob is not.',
+    build: (b) => b.place('rc522', 'rf1', 440, 330)
+      .wire('rf1:SDA', 'esp:D5', 'yellow').wire('rf1:SCK', 'esp:D18', 'orange').wire('rf1:MOSI', 'esp:D23', 'blue').wire('rf1:MISO', 'esp:D19', 'green')
+      .wire('rf1:RST', 'esp:D22', 'white').wire('rf1:3V3', 'esp:3V3', 'red').wire('rf1:GND', 'esp:GND2', 'black'),
+    code: `// An RFID reader as a lock: one card is known, everything else is turned away.
+// Hold the mouse down on the antenna of the reader to hold the tag to it. The white
+// card and the blue key fob can be swapped in the settings of the reader.
+
+#include <SPI.h>
+#include <MFRC522.h>
+
+const int SS_PIN = 5;                       // SDA on the module
+const int RST_PIN = 22;
+const int LED_PIN = LED_BUILTIN;            // the blue LED of the board: the lock
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+
+// the number of the white card
+const byte KNOWN[4] = {0x9F, 0xBD, 0x3F, 0xAE};
+
+bool isKnown() {
+  if (rfid.uid.size != 4) return false;
+  for (byte i = 0; i < 4; i++) {
+    if (rfid.uid.uidByte[i] != KNOWN[i]) return false;
+  }
+  return true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  SPI.begin();                              // the library does not do this itself
+  rfid.PCD_Init();
+  Serial.println("Hold a tag to the reader.");
+}
+
+void loop() {
+  if (!rfid.PICC_IsNewCardPresent()) return;    // no tag there
+  if (!rfid.PICC_ReadCardSerial()) return;      // its number could not be read
+
+  Serial.print("Tag");
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    Serial.print(rfid.uid.uidByte[i] < 0x10 ? " 0" : " ");
+    Serial.print(rfid.uid.uidByte[i], HEX);
+  }
+
+  if (isKnown()) {
+    Serial.println(": come in");
+    digitalWrite(LED_PIN, HIGH);            // open for two seconds
+    delay(2000);
+    digitalWrite(LED_PIN, LOW);
+  } else {
+    Serial.println(": not known");
+    for (int i = 0; i < 3; i++) {           // three short flashes
+      digitalWrite(LED_PIN, HIGH);
+      delay(80);
+      digitalWrite(LED_PIN, LOW);
+      delay(80);
+    }
+  }
+
+  rfid.PICC_HaltA();                        // this tag is done: wait for the next one
+  rfid.PCD_StopCrypto1();
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'servo', group: 'power', title: 'Sweep a servo',
     about: 'An SG90 turns back and forth between 0° and 180°.',
     build: (b) => b.place('servo', 'servo1', -220, 236)
       .wire('servo1:SIG', 'esp:D13', 'orange')
@@ -1042,7 +1735,7 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
-    id: 'lcd', group: 'show', title: 'A thermometer with an LCD',
+    id: 'lcd', group: 'display', title: 'A thermometer with an LCD',
     about: 'A DHT22 and a 16×2 character LCD on I2C.',
     build: (b) => b.place('lcd1602', 'lcd1', 400, -60).place('dht22', 'dht1', 330, 330)
       .wire('lcd1:GND', 'esp:GND1', 'black', TOP_GND)
@@ -1113,7 +1806,7 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
-    id: 'oled', group: 'show', title: 'Draw on an OLED',
+    id: 'oled', group: 'display', title: 'Draw on an OLED',
     about: 'Text and a bouncing ball on a 128×64 display.',
     build: (b) => b.place('oled', 'oled1', 360, 130)
       .wire('oled1:GND', 'esp:GND2', 'black', [[300, 136]])
@@ -1172,7 +1865,7 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
-    id: 'i2cscan', group: 'show', title: 'An I2C scanner',
+    id: 'i2cscan', group: 'display', title: 'An I2C scanner',
     about: 'Two displays on one bus, and a sketch that lists the addresses that answer.',
     build: (b) => b.place('lcd1602', 'lcd1', 400, -80).place('oled', 'oled1', 380, 170)
       .wire('lcd1:GND', 'esp:GND1', 'black', TOP_GND.map(([x, y]) => [x, y - 20]))
@@ -1212,6 +1905,297 @@ void loop() {
   Serial.println(found);
   Serial.println();
   delay(5000);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'paint', group: 'display', title: 'Paint on a touch display',
+    about: 'A colour display with a touch panel: pick a colour and draw with the mouse.',
+    build: (b) => b.board().plug('tft', 'tft1', 'a8')
+      .wire('esp:3V3', 'bb:e8', 'red')
+      .wire('bb:e9', 'esp:GND2', 'black')
+      .wire('bb:e10', 'esp:D5', 'orange')
+      .wire('bb:e11', 'esp:D4', 'white')
+      .wire('bb:e12', 'esp:D2', 'purple')
+      .wire('bb:e13', 'esp:D23', 'blue')
+      .wire('bb:e14', 'esp:D18', 'yellow')
+      .wire('bb:d8', 'bb:d15', 'red')
+      .wire('bb:e16', 'esp:D19', 'green')
+      .wire('bb:c14', 'bb:c17', 'yellow')
+      .wire('bb:e18', 'esp:D15', 'orange')
+      .wire('bb:b13', 'bb:b19', 'blue')
+      .wire('bb:b16', 'bb:b20', 'green'),
+    code: `// Paint on a 2.8" touch display.
+// Press the mouse on the display to draw. The bar at the top picks the colour, X wipes the picture.
+
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <XPT2046_Touchscreen.h>
+
+// The display and the touch chip share the SPI bus: SCK 18, MOSI 23, MISO 19.
+// Each has a select pin of its own.
+const int TFT_CS = 5;
+const int TFT_DC = 2;
+const int TFT_RST = 4;
+const int TOUCH_CS = 15;
+
+Adafruit_ILI9341 tft(TFT_CS, TFT_DC, TFT_RST);
+XPT2046_Touchscreen ts(TOUCH_CS);
+
+// what the touch chip reads at the two edges of the glass
+const int RAW_MIN = 200;
+const int RAW_MAX = 3800;
+
+const int BAR = 40;             // height of the colour bar
+const int SWATCHES = 6;         // five colours and the X
+uint16_t colors[5] = { ILI9341_RED, ILI9341_YELLOW, ILI9341_GREEN, ILI9341_CYAN, ILI9341_WHITE };
+
+int chosen = 0;
+int lastX = -1, lastY = -1;     // -1: the finger was up
+
+void drawBar() {
+  int w = tft.width() / SWATCHES;
+  for (int i = 0; i < 5; i++) {
+    tft.fillRect(i * w, 0, w, BAR, colors[i]);
+    if (i == chosen) {
+      tft.drawRect(i * w + 3, 3, w - 6, BAR - 6, ILI9341_BLACK);
+      tft.drawRect(i * w + 4, 4, w - 8, BAR - 8, ILI9341_BLACK);
+    }
+  }
+  tft.fillRect(5 * w, 0, w, BAR, ILI9341_DARKGREY);
+  tft.setTextSize(3);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setCursor(5 * w + 12, 9);
+  tft.print("X");
+}
+
+void clearPicture() {
+  tft.fillRect(0, BAR, tft.width(), tft.height() - BAR, ILI9341_BLACK);
+  tft.setTextSize(1);
+  tft.setTextColor(ILI9341_DARKGREY);
+  tft.setCursor(8, tft.height() - 14);
+  tft.print("press and drag to draw");
+}
+
+void setup() {
+  Serial.begin(115200);
+  tft.begin();
+  ts.begin();
+  tft.setRotation(0);           // upright, the pins at the bottom
+  ts.setRotation(0);            // the same number: x and y count from the same corner
+  drawBar();
+  clearPicture();
+}
+
+void loop() {
+  if (!ts.touched()) {
+    lastX = -1;
+    delay(5);
+    return;
+  }
+
+  TS_Point p = ts.getPoint();
+  int x = map(p.x, RAW_MIN, RAW_MAX, 0, tft.width() - 1);
+  int y = map(p.y, RAW_MIN, RAW_MAX, 0, tft.height() - 1);
+  x = constrain(x, 0, tft.width() - 1);
+  y = constrain(y, 0, tft.height() - 1);
+
+  if (y < BAR) {
+    // a press on the bar
+    if (lastX < 0) {
+      int i = x / (tft.width() / SWATCHES);
+      if (i >= 5) clearPicture();
+      else chosen = i;
+      drawBar();
+      Serial.print("Touched the bar at x = ");
+      Serial.println(x);
+    }
+  } else if (lastX >= 0 && lastY >= BAR) {
+    // a line from where the finger was, three pixels thick
+    tft.drawLine(lastX, lastY, x, y, colors[chosen]);
+    tft.drawLine(lastX + 1, lastY, x + 1, y, colors[chosen]);
+    tft.drawLine(lastX, lastY + 1, x, y + 1, colors[chosen]);
+  } else {
+    tft.fillCircle(x, y, 1, colors[chosen]);
+  }
+
+  lastX = x;
+  lastY = y;
+  delay(5);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'segments', group: 'display', title: 'Count on a 7-segment digit',
+    about: 'A digit made of seven LEDs counts from 0 to 9. Every segment has a pin and a resistor of its own.',
+    // The resistors of the segments on the left of the digit lead to the left, the two of A
+    // and B to the right; every wire comes straight from the header that faces the breadboard.
+    build: (b) => b.board().plug('sevenseg', 'ds1', 'g13')
+      .plug('resistor', 'r1', 'e9').plug('resistor', 'r2', 'd10').plug('resistor', 'r3', 'd16').plug('resistor', 'r4', 'e17')
+      .plug('resistor', 'r5', 'i9').plug('resistor', 'r6', 'h10').plug('resistor', 'r7', 'j12')
+      .wire('esp:D23', 'bb:a21', 'green').wire('esp:D22', 'bb:a20', 'green')
+      .wire('esp:D21', 'bb:b10', 'green').wire('esp:D19', 'bb:c9', 'green')
+      .wire('esp:D5', 'bb:f10', 'blue').wire('esp:D4', 'bb:g9', 'blue').wire('esp:D15', 'bb:g12', 'blue')
+      .wire('bb:a15', 'bb:tn15', 'black').wire('bb:tn29', 'bb:bn29', 'black').wire('esp:GND2', 'bb:bn1', 'black'),
+    code: `// Count from 0 to 9 on a 7-segment digit.
+// The segments are called A to G: A at the top, then clockwise, G in the middle.
+// This digit has a common cathode: its common leg is on GND, and HIGH lights a segment.
+
+//                       A   B   C   D  E  F   G
+const int SEG_PINS[7] = {22, 23, 15, 5, 4, 21, 19};
+
+// which segments make a digit: bit 0 is A, bit 6 is G
+const byte DIGITS[10] = {
+  0b0111111,   // 0
+  0b0000110,   // 1
+  0b1011011,   // 2
+  0b1001111,   // 3
+  0b1100110,   // 4
+  0b1101101,   // 5
+  0b1111101,   // 6
+  0b0000111,   // 7
+  0b1111111,   // 8
+  0b1101111    // 9
+};
+
+void show(int digit) {
+  for (int s = 0; s < 7; s++) {
+    digitalWrite(SEG_PINS[s], bitRead(DIGITS[digit], s));
+  }
+}
+
+void setup() {
+  for (int s = 0; s < 7; s++) pinMode(SEG_PINS[s], OUTPUT);
+}
+
+void loop() {
+  for (int n = 0; n <= 9; n++) {
+    show(n);
+    delay(700);
+  }
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'stopwatch', group: 'display', title: 'A stopwatch on a 4-digit display',
+    about: 'Minutes and seconds on a TM1637 display, with the colon blinking. The BOOT button of the board sets it back to zero.',
+    build: (b) => b.place('tm1637', 'ds1', 420, 200)
+      .wire('ds1:CLK', 'esp:D18', 'yellow').wire('ds1:DIO', 'esp:D19', 'green')
+      .wire('ds1:VCC', 'esp:3V3', 'red').wire('ds1:GND', 'esp:GND2', 'black'),
+    code: `// A stopwatch on a 4-digit display with a TM1637 chip.
+// It shows minutes and seconds; the BOOT button of the board starts it again at zero.
+
+#include <TM1637Display.h>
+
+const int CLK_PIN = 18;
+const int DIO_PIN = 19;
+const int BUTTON_PIN = 0;                   // the BOOT button: LOW while pressed
+
+TM1637Display display(CLK_PIN, DIO_PIN);
+
+unsigned long startedAt = 0;
+
+void setup() {
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  display.setBrightness(5);                 // 0 to 7
+}
+
+void loop() {
+  if (digitalRead(BUTTON_PIN) == LOW) startedAt = millis();
+
+  unsigned long ms = millis() - startedAt;
+  int seconds = (ms / 1000) % 60;
+  int minutes = (ms / 60000) % 100;
+
+  // the colon is on for the first half of every second
+  uint8_t dots = (ms % 1000 < 500) ? 0b01000000 : 0;
+  display.showNumberDecEx(minutes * 100 + seconds, dots, true);
+
+  delay(50);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'matrix', group: 'display', title: 'Pictures on an LED matrix',
+    about: 'Sixty-four LEDs behind a MAX7219 show a face that winks, and then a ball that bounces off the edges.',
+    build: (b) => b.place('max7219', 'ds1', 440, 60)
+      .wire('ds1:VCC', 'esp:VIN', 'red', TOP_VIN).wire('ds1:GND', 'esp:GND2', 'black')
+      .wire('ds1:DIN', 'esp:D23', 'blue').wire('ds1:CS', 'esp:D5', 'green').wire('ds1:CLK', 'esp:D18', 'orange'),
+    code: `// An 8 x 8 LED matrix with a MAX7219, driven by the LedControl library.
+// A picture is eight bytes, one for every row; the highest bit is the leftmost LED.
+
+#include <LedControl.h>
+
+const int DIN_PIN = 23;
+const int CLK_PIN = 18;
+const int CS_PIN = 5;
+
+LedControl lc = LedControl(DIN_PIN, CLK_PIN, CS_PIN, 1);    // one module
+
+const byte SMILE[8] = {
+  B00111100,
+  B01000010,
+  B10100101,
+  B10000001,
+  B10100101,
+  B10011001,
+  B01000010,
+  B00111100
+};
+
+const byte WINK[8] = {
+  B00111100,
+  B01000010,
+  B10101101,
+  B10000001,
+  B10100101,
+  B10011001,
+  B01000010,
+  B00111100
+};
+
+void draw(const byte picture[8]) {
+  for (int row = 0; row < 8; row++) {
+    lc.setRow(0, row, picture[row]);
+  }
+}
+
+void setup() {
+  lc.shutdown(0, false);                    // the chip starts asleep
+  lc.setIntensity(0, 6);                    // 0 to 15
+  lc.clearDisplay(0);
+}
+
+void loop() {
+  // the face, winking three times
+  for (int i = 0; i < 3; i++) {
+    draw(SMILE);
+    delay(900);
+    draw(WINK);
+    delay(250);
+  }
+  lc.clearDisplay(0);
+
+  // a ball that bounces off the edges
+  int x = 1, y = 3, dx = 1, dy = 1;
+  for (int step = 0; step < 60; step++) {
+    lc.setLed(0, y, x, true);
+    delay(70);
+    lc.setLed(0, y, x, false);
+    if (x + dx < 0 || x + dx > 7) dx = -dx;
+    if (y + dy < 0 || y + dy > 7) dy = -dy;
+    x += dx;
+    y += dy;
+  }
 }
 `,
   },
@@ -1366,6 +2350,167 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
+    id: 'stepper', group: 'power', title: 'A stepper motor turns by exact steps',
+    about: 'A 28BYJ-48 with its driver board goes a quarter turn forward, then back. 2048 steps are one turn.',
+    build: (b) => b.place('stepper', 'm1', 420, 300)
+      .wire('m1:IN1', 'esp:D13', 'blue').wire('m1:IN2', 'esp:D12', 'purple').wire('m1:IN3', 'esp:D14', 'yellow').wire('m1:IN4', 'esp:D27', 'orange')
+      .wire('m1:VCC', 'esp:VIN', 'red').wire('m1:GND', 'esp:GND1', 'black'),
+    code: `// A stepper motor (28BYJ-48 with its ULN2003 driver board).
+// It does not just run: it goes exactly as many steps as it is told.
+
+#include <Stepper.h>
+
+const int STEPS_PER_TURN = 2048;
+
+const int IN1 = 13;
+const int IN2 = 12;
+const int IN3 = 14;
+const int IN4 = 27;
+
+// mind the order: IN1, IN3, IN2, IN4
+Stepper motor(STEPS_PER_TURN, IN1, IN3, IN2, IN4);
+
+void setup() {
+  Serial.begin(115200);
+  motor.setSpeed(10);                       // turns a minute; above 15 it loses steps
+}
+
+void loop() {
+  Serial.println("a quarter turn clockwise");
+  motor.step(STEPS_PER_TURN / 4);
+  delay(1000);
+
+  Serial.println("and back");
+  motor.step(-STEPS_PER_TURN / 4);
+  delay(1000);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'accel', group: 'power', title: 'A stepper motor that speeds up and slows down',
+    about: 'AccelStepper swings the motor half a turn to and fro, gently, while the LED of the board blinks: nothing in the sketch waits.',
+    build: (b) => b.place('stepper', 'm1', 420, 300)
+      .wire('m1:IN1', 'esp:D13', 'blue').wire('m1:IN2', 'esp:D12', 'purple').wire('m1:IN3', 'esp:D14', 'yellow').wire('m1:IN4', 'esp:D27', 'orange')
+      .wire('m1:VCC', 'esp:VIN', 'red').wire('m1:GND', 'esp:GND1', 'black'),
+    code: `// A stepper motor with AccelStepper: it speeds up, runs, and slows down before it stops.
+// Nothing here waits. loop() comes round thousands of times a second, and each time
+// motor.run() makes a step if one is due. That is why the LED can blink meanwhile.
+
+#include <AccelStepper.h>
+
+const int IN1 = 13;
+const int IN2 = 12;
+const int IN3 = 14;
+const int IN4 = 27;
+
+// half steps: 4096 for one turn. Mind the order: IN1, IN3, IN2, IN4
+AccelStepper motor(AccelStepper::HALF4WIRE, IN1, IN3, IN2, IN4);
+
+const long HALF_TURN = 2048;
+
+unsigned long lastBlink = 0;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_BUILTIN, OUTPUT);
+
+  motor.setMaxSpeed(1000);                  // steps a second; more and it loses steps
+  motor.setAcceleration(400);               // steps a second, gained every second
+  motor.moveTo(HALF_TURN);
+}
+
+void loop() {
+  motor.run();                              // at most one step, never a wait
+
+  if (motor.distanceToGo() == 0) {          // arrived: turn round
+    Serial.print("at ");
+    Serial.println(motor.currentPosition());
+    motor.moveTo(motor.currentPosition() == 0 ? HALF_TURN : 0);
+  }
+
+  if (millis() - lastBlink >= 250) {
+    lastBlink = millis();
+    digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
+  }
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'driver', group: 'power', title: 'Two motors, forwards and backwards',
+    about: 'An L298N driver turns two motors either way from a battery pack of their own. PWM on its enable pins sets the speed.',
+    // The driver stands left of the board, its header towards the left header of the
+    // board; the wires leave it downwards and fan out without crossing. The battery pack
+    // lies below it: its plus wire goes round it on the left and its minus wire on the right.
+    build: (b) => {
+      b.place('l298n', 'u1', -420, 60, { props: { jumpers: false } })
+        .place('motor', 'm1', -570, -150).place('motor', 'm2', -100, -150)
+        .place('battery', 'bt1', -410, 310, { props: { volts: 6 } })
+        .wire('u1:OUT1', 'm1:P', 'red').wire('u1:OUT2', 'm1:N', 'black')
+        .wire('u1:OUT3', 'm2:P', 'red').wire('u1:OUT4', 'm2:N', 'black')
+        .wire('bt1:P', 'u1:VS', 'red', [[-430, 336], [-490, 310], [-490, 130]])
+        .wire('bt1:N', 'u1:GND', 'black', [[-370, 336], [-322, 310], [-322, 130]])
+        .wire('bt1:N', 'esp:GND1', 'black', [[-380, 362], [-60, 362]]);
+      const pins = [['ENA', 'D13', 'white'], ['IN1', 'D14', 'yellow'], ['IN2', 'D27', 'orange'], ['IN3', 'D26', 'green'], ['IN4', 'D25', 'blue'], ['ENB', 'D33', 'white']];
+      pins.forEach(([pin, gpio, color], i) => b.wire('u1:' + pin, 'esp:' + gpio, color, [[-300 + i * 20, 240 - i * 20 - (i ? 20 : 0)]]));
+      return b;
+    },
+    code: `// An L298N motor driver with two DC motors on a battery pack of their own.
+// IN1 and IN2 choose the direction of motor A, IN3 and IN4 that of motor B.
+// The jumpers on ENA and ENB are off: PWM on those pins sets the speed.
+
+const int ENA = 13, IN1 = 14, IN2 = 27;     // motor A
+const int IN3 = 26, IN4 = 25, ENB = 33;     // motor B
+
+// each speed from -255 (full speed backwards) to 255 (full speed forwards)
+void drive(int a, int b) {
+  digitalWrite(IN1, a > 0);
+  digitalWrite(IN2, a < 0);
+  analogWrite(ENA, abs(a));
+  digitalWrite(IN3, b > 0);
+  digitalWrite(IN4, b < 0);
+  analogWrite(ENB, abs(b));
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(ENA, OUTPUT);
+  pinMode(ENB, OUTPUT);
+}
+
+void loop() {
+  Serial.println("forwards");
+  drive(255, 255);
+  delay(2500);
+
+  Serial.println("slower");
+  drive(150, 150);
+  delay(2500);
+
+  Serial.println("turning on the spot");
+  drive(220, -220);
+  delay(2500);
+
+  Serial.println("backwards");
+  drive(-255, -255);
+  delay(2500);
+
+  Serial.println("stop");
+  drive(0, 0);
+  delay(1500);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
     id: 'wifi', group: 'net', title: 'Connect to WiFi',
     about: 'WiFi.begin() and the usual wait for the connection. Drag the router away and the signal sinks.',
     build: (b) => b.router(),
@@ -1489,7 +2634,7 @@ void loop() {
   },
   /* ------------------------------------------------------------ */
   {
-    id: 'prefs', group: 'net', title: 'A value that survives a reset',
+    id: 'prefs', group: 'time', title: 'A value that survives a reset',
     about: 'Preferences keeps a boot counter in flash memory.',
     build: (b) => b,
     code: `// Counts how often this board has started, and remembers the number without power.
@@ -1530,7 +2675,7 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
-    id: 'ticker', group: 'net', title: 'Two rhythms with Ticker',
+    id: 'ticker', group: 'time', title: 'Two rhythms with Ticker',
     about: 'A Ticker blinks one LED while loop() blinks another with delay().',
     build: (b) => ledOnD4(b).wire('bb:e13', 'esp:GND2', 'black'),
     code: `// Two LEDs, two rhythms. loop() only looks after the slow one.
@@ -1567,7 +2712,143 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
-    id: 'sleep', group: 'net', title: 'Deep sleep and wake up',
+    id: 'clock', group: 'time', title: 'The time from a DS3231 clock',
+    about: 'A clock chip with a coin cell keeps the date and the time, and ticks once a second.',
+    build: (b) => b.board().plug('ds3231', 'rtc1', 'a10')
+      .wire('bb:e11', 'esp:D4', 'green')
+      .wire('bb:d12', 'esp:D22', 'yellow')
+      .wire('bb:c13', 'esp:D21', 'blue')
+      .wire('esp:3V3', 'bb:e14', 'red')
+      .wire('bb:e15', 'esp:GND2', 'black'),
+    code: `// The date and the time from a DS3231 clock.
+// The clock goes on while the board is reset or off: its coin cell keeps it running.
+
+#include <Wire.h>
+#include <RTClib.h>
+
+RTC_DS3231 rtc;
+
+const int SQW_PIN = 4;          // the clock pulls this LOW once a second
+
+volatile bool tick = false;
+
+void IRAM_ATTR onSecond() {
+  tick = true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_BUILTIN, OUTPUT);
+
+  if (!rtc.begin()) {
+    Serial.println("DS3231 not found");
+    while (true) { delay(1000); }
+  }
+
+  // A new clock, or one that was without its cell, has lost the time.
+  if (rtc.lostPower()) {
+    Serial.println("The clock had stopped. Setting it to the time this sketch was compiled.");
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+  }
+
+  // A square wave of 1 Hz on SQW: its falling edge is the start of a second.
+  rtc.writeSqwPinMode(DS3231_SquareWave1Hz);
+  pinMode(SQW_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(SQW_PIN), onSecond, FALLING);
+}
+
+void loop() {
+  if (!tick) return;
+  tick = false;
+
+  DateTime now = rtc.now();
+
+  // The letters of the pattern are replaced by the numbers.
+  char line[] = "DDD DD.MM.YYYY hh:mm:ss";
+  Serial.print(now.toString(line));
+
+  Serial.print("   ");
+  Serial.print(rtc.getTemperature(), 2);
+  Serial.println(" C in the chip");
+
+  // a short flash for every second
+  digitalWrite(LED_BUILTIN, HIGH);
+  delay(40);
+  digitalWrite(LED_BUILTIN, LOW);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'sdlog', group: 'time', title: 'A data logger on an SD card',
+    about: 'Adds a line to a file on the card every two seconds. Press EN or Compile: the file is still there and goes on growing.',
+    build: (b) => b.place('sdcard', 'sd1', 420, 330)
+      .wire('sd1:CS', 'esp:D5', 'yellow').wire('sd1:SCK', 'esp:D18', 'orange').wire('sd1:MOSI', 'esp:D23', 'blue').wire('sd1:MISO', 'esp:D19', 'green')
+      .wire('sd1:VCC', 'esp:3V3', 'red').wire('sd1:GND', 'esp:GND2', 'black'),
+    code: `// A data logger: one line every two seconds into a file on the SD card.
+// The card keeps its files. Select the card module and open the Inspect tab to see them.
+
+#include <SPI.h>
+#include <SD.h>
+
+const int CS_PIN = 5;
+const char* FILE_NAME = "/log.csv";         // on an ESP32 a name starts with a slash
+
+void printFile() {
+  File file = SD.open(FILE_NAME);           // for reading
+  if (!file) {
+    Serial.println("There is no log yet.");
+    return;
+  }
+  Serial.print("The log so far, ");
+  Serial.print(file.size());
+  Serial.println(" bytes:");
+  while (file.available()) {
+    String line = file.readStringUntil('\\n');
+    line.trim();
+    Serial.print("  ");
+    Serial.println(line);
+  }
+  file.close();
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  if (!SD.begin(CS_PIN)) {
+    Serial.println("No card found. Check the wiring, and that a card is in the slot.");
+    while (true) delay(1000);
+  }
+
+  printFile();
+
+  if (!SD.exists(FILE_NAME)) {
+    File file = SD.open(FILE_NAME, FILE_WRITE);     // makes the file
+    file.println("seconds,chip temperature");
+    file.close();
+  }
+}
+
+void loop() {
+  File file = SD.open(FILE_NAME, FILE_APPEND);      // adds to its end
+  if (file) {
+    file.print(millis() / 1000);
+    file.print(",");
+    file.println(temperatureRead(), 1);
+    file.close();                                   // now the line is safely on the card
+    Serial.println("line written");
+  } else {
+    Serial.println("The file could not be opened.");
+  }
+  delay(2000);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'sleep', group: 'time', title: 'Deep sleep and wake up',
     about: 'Sleeps, and wakes every ten seconds or when the button is pressed.',
     build: (b) => ledAndButton(b)
       .plug('resistor', 'r2', 'i20', { props: { ohms: 10000 } })
@@ -1931,6 +3212,86 @@ void loop() {
     digitalWrite(LED_PIN, HIGH);
     delay(40);
     digitalWrite(LED_PIN, LOW);
+  }
+}
+`,
+    },
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'irlink', group: 'boards', title: 'Infrared from board to board',
+    about: 'ESP1 sends a code with an IR LED once a second, as a remote control does. ESP2 has an IR receiver, reads the code and switches its on-board LED. Nothing but light is between the two.',
+    build: (b) => b.second('esp32', 600, 0)
+      .place('resistor', 'r1', 280, 200, { props: { ohms: 100 } })
+      .place('irled', 'led1', 400, 200)
+      .wire('esp:D4', 'r1:1', 'yellow')
+      .wire('r1:2', 'led1:A', 'yellow')
+      .wire('led1:K', 'esp:GND2', 'black', [[420, 260]])
+      .place('irrecv', 'ir1', 880, 200)
+      .wire('ir1:OUT', 'esp2:D15', 'yellow', [[880, 240]])
+      .wire('ir1:GND', 'esp2:GND2', 'black', [[900, 260]])
+      .wire('ir1:VCC', 'esp2:3V3', 'red', [[920, 280]]),
+    code: `// ESP1: the sender.
+//
+// An IR receiver only sees light that flashes at about 38 kHz. A code is a
+// row of such flashes with pauses between them; the library makes them.
+// This one speaks NEC: an address, so that only the right device listens,
+// and a command.
+
+#include <IRremote.hpp>
+
+const int IR_LED_PIN = 4;
+
+const int ADDRESS = 0x10;
+const int LIGHT_ON = 0x01;
+const int LIGHT_OFF = 0x02;
+
+bool on = false;
+
+void setup() {
+  Serial.begin(115200);
+  IrSender.begin(IR_LED_PIN);
+}
+
+void loop() {
+  on = !on;
+  IrSender.sendNEC(ADDRESS, on ? LIGHT_ON : LIGHT_OFF, 0);
+  Serial.println(on ? "sent: on" : "sent: off");
+  delay(1000);
+}
+`,
+    sketches: {
+      esp2: `// ESP2: the receiver.
+//
+// decode() is true when a code has come in. The library has worked out the
+// protocol, the address and the command from how long the flashes were.
+
+#include <IRremote.hpp>
+
+const int IR_PIN = 15;
+const int LED_PIN = 2;
+
+const int ADDRESS = 0x10;
+const int LIGHT_ON = 0x01;
+const int LIGHT_OFF = 0x02;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  IrReceiver.begin(IR_PIN);
+}
+
+void loop() {
+  if (IrReceiver.decode()) {
+    IrReceiver.printIRResultShort(&Serial);
+
+    if (IrReceiver.decodedIRData.address == ADDRESS) {
+      int command = IrReceiver.decodedIRData.command;
+      if (command == LIGHT_ON) digitalWrite(LED_PIN, HIGH);
+      if (command == LIGHT_OFF) digitalWrite(LED_PIN, LOW);
+    }
+    IrReceiver.resume();          // listen for the next one
   }
 }
 `,

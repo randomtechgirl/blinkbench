@@ -12,6 +12,10 @@
 //   gpioEdge(gpio, level)             the sketch toggled an output (used by the HC-SR04)
 //   partsOn(type, pinName, gpio)      powered parts of a type whose pin reaches this GPIO
 //   i2cAddresses(sda, scl)            addresses of powered I2C parts wired to these GPIOs
+//   i2cTalk(sda, scl, address)        the part that answers there: { part, s, t }, its chip in s.dev (sensors.js)
+//   stateOf(part)                     what the simulation keeps for a part, such as where a touch panel is pressed
+//   t0                                the time on the bench at which this board started, in microseconds
+//   unwarn(prefix)                    takes back the warnings whose key starts like this
 //   touched(gpio)                     true while a touch pad on that pin is being touched
 //   radioPlace(dev, part)             puts the transceiver of an nRF24L01 into the air where its module lies (null: takes it out)
 //   net(notify)                       the WiFi chip of the board (devices.js), made on first use
@@ -25,9 +29,29 @@ const BRD = PG.board;
 const { VDD } = BRD;
 const { glyph } = PG.font;
 const { Nrf24, PA_NAME, airtime, addressText } = PG.nrf24;
+const SENS = PG.sensors;
 
-const TICK_US = 1;            // simulated cost of one loop iteration or call
-const FRAME_BUDGET = 60000;   // ticks we allow per animation frame
+const TICK_US = 0.25;         // simulated cost of one loop iteration or call of a sketch function
+const LOOP_US = 1;            // and of one round of loop(): what the core does between two calls
+const FRAME_BUDGET = 80000;   // ticks we allow per animation frame: a little more than a busy loop needs to keep up with the clock
+const TX_FIFO = 128;          // characters a serial port takes at once before print() has to wait
+
+// What a measurement is off by: mostly a little, now and then up to one and a half times amp.
+const noise = (amp) => (Math.random() + Math.random() + Math.random() - 1.5) * amp;
+
+// The analog-to-digital converter. It does not see the whole of 0 to 3.3 V: the readings
+// start a little above 0 V (lo) and are at their maximum before 3.3 V (hi), both in volts
+// at the full range of 11 dB. The classic ESP32 is the worst at this; the newer chips
+// start at 0 V. Less attenuation makes the range smaller (ADC_ATTEN: the share of it
+// for ADC_0db, ADC_2_5db, ADC_6db and ADC_11db). ADC_NOISE: what a reading jitters by,
+// in steps of 12 bits.
+const ADC_RANGE = { esp32: { lo: 0.14, hi: 3.15 }, other: { lo: 0, hi: 3.1 } };
+const ADC_ATTEN = [0.3, 0.4, 0.56, 1];
+const ADC_NOISE = 7;
+// What it is wired to should have no more than about 10 kilohms. ADC_SOURCE: the ohms at
+// which the noise has doubled; ADC_LEAK: the resistance the input itself has to ground.
+const ADC_SOURCE = 15000;
+const ADC_LEAK = 13e6;
 const OUT_R = 30;                    // output resistance of a GPIO driver, ohms
 const PULL_R = 45000;                // internal pull-up / pull-down, ohms
 
@@ -243,6 +267,8 @@ class Runtime {
     this.channels = [];         // LEDC channels (core 2.x style)
     this.ledcV3 = false;
     this.adcBits = 12;
+    this.adcAtten = 3;          // ADC_11db, and what single pins were given instead
+    this.pinAtten = {};
     this.awBits = 8;
     this.awFreq = 1000;
     this.isrCount = 0;
@@ -255,6 +281,7 @@ class Runtime {
     this.tcpServers = [];       // WiFiServer objects of the sketch
     this.irqCheck = false;
     this.unsettled = false;     // set by the host when it wants settle() before the next pin call
+    this.pwmPins = [];          // the pins that ever had PWM: they are watched for an infrared carrier
     this.irqOff = false;
     this.inISR = false;
     this.rand = Math.random;
@@ -268,9 +295,12 @@ class Runtime {
     this.wire = new TwoWire(this);
     this.spi = new SPIClass(this);
     this.radios = [];           // RF24 objects of the sketch
+    this.tfts = [];             // Adafruit_ILI9341 objects of the sketch
+    this.tms = [];              // TM1637Display objects of the sketch
+    this.rfids = [];            // MFRC522 objects of the sketch
     // WiFi and what builds on it live in netlib.js
-    this.o = { Serial: this.serial, Serial1: this.uarts[1], Serial2: this.uarts[2], Wire: this.wire, SPI: this.spi, WiFi: new PG.netlib.WiFiClass(this), ESP: new EspClass(this) };
-    this.cls = { Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_SSD1306, Preferences, Ticker, RF24, ...PG.netlib.classes };
+    this.o = { Serial: this.serial, Serial1: this.uarts[1], Serial2: this.uarts[2], Wire: this.wire, SPI: this.spi, WiFi: new PG.netlib.WiFiClass(this), ESP: new EspClass(this), SD: new SDClass(this), IrReceiver: new IRrecv(this), IrSender: new IRsend(this) };
+    this.cls = { Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_SSD1306, Adafruit_ILI9341, XPT2046_Touchscreen, Adafruit_MPU6050, Adafruit_BME280, RTC_DS3231, DateTime, Preferences, Ticker, RF24, Keypad, TM1637Display, Stepper, AccelStepper, OneWire, DallasTemperature, File, LedControl, IRrecv, IRsend, MFRC522, ...PG.netlib.classes };
     this.f = buildFunctions(this);
   }
 
@@ -304,8 +334,8 @@ class Runtime {
 
   // Called at every loop iteration and function entry. True means "pause the sketch
   // until the next animation frame".
-  tick() {
-    this.t += TICK_US;
+  tick(us) {
+    this.t += us === undefined ? TICK_US : us;
     if (this.events.length && this.events[0].t <= this.t) this.advanceTo(this.t);
     if (this.irqCheck) this.pollInterrupts();
     if (--this.budget <= 0) {
@@ -348,7 +378,7 @@ class Runtime {
   }
 
   // A struct of the libraries that a sketch declares as a variable.
-  struct(name) { return PG.netlib.STRUCTS[name](); }
+  struct(name) { return (LIB_STRUCTS[name] || PG.netlib.STRUCTS[name])(); }
   // A struct the sketch defines: returns the function that makes one.
   structType(name, rows) { return PG.netlib.structType(this, name, rows); }
   ip4(a, b, c, d) { return PG.netlib.ip4(a, b, c, d); }
@@ -400,7 +430,7 @@ class Runtime {
   /* ---- pins ---- */
 
   pin(n, fn) {
-    if (this.unsettled) { this.unsettled = false; this.host.settle(); }
+    if (this.unsettled) this.unsettled = this.host.settle() === true;
     const p = this.pins[n];
     if (p) {
       if (!p.used) { p.used = true; this.used.push(Number(n)); }
@@ -419,6 +449,21 @@ class Runtime {
   changed(structural = true) {
     this.host.dirty(structural);
     if (this.isrCount) this.irqCheck = true;
+    if (this.pwmPins.length) this.carriers();
+  }
+
+  // A pin that starts or stops flashing at 30 to 60 kHz is what an IR LED sends a remote
+  // control code with: the host hears of every such start and stop at once.
+  carriers() {
+    for (const n of this.pwmPins) {
+      const p = this.pins[n];
+      const live = p.mode === 'out' && !p.servo && p.dac === null && !!p.pwm;
+      const on = live && PG.parts.IR.carries(p.pwm);
+      if (on !== !!p.carrier) { p.carrier = on; this.host.carrier(n, on); }
+      // a buzzer changes its tone at this moment, not at the end of the frame
+      const sig = live ? p.pwm.freq + '/' + p.pwm.duty : '';
+      if (sig !== (p.sig || '')) { p.sig = sig; this.host.pwmChange(n, live ? p.pwm : null); }
+    }
   }
 
   // How a pin drives the circuit, or null when it is high impedance.
@@ -610,6 +655,7 @@ function buildFunctions(rt) {
     const p = rt.pins[n];
     const had = p.pwm;
     p.pwm = pwm;
+    if (pwm && !rt.pwmPins.includes(n)) rt.pwmPins.push(n);
     p.dac = null;
     if (pwm && p.mode !== 'out') p.mode = 'out';
     rt.changed(!had || !pwm || had.freq !== pwm.freq || had !== pwm);
@@ -638,6 +684,36 @@ function buildFunctions(rt) {
   }
 
   const maxDuty = (bits) => Math.pow(2, bits) - 1;
+  // a function of the core that takes `us` microseconds of the chip's time
+  const slow = (fn, us) => (a, b) => { rt.t += us; return fn(a, b); };
+
+  // The voltages between which the converter tells anything apart on a pin, at its attenuation.
+  function adcRange(n) {
+    const r = ADC_RANGE[board.type] || ADC_RANGE.other;
+    const k = ADC_ATTEN[rt.pinAtten[n] === undefined ? rt.adcAtten : rt.pinAtten[n]];
+    return { lo: r.lo * (0.5 + 0.5 * k), hi: r.hi * k };
+  }
+
+  // One reading of a pin, 0 to 1 of the converter's full scale, with what it costs in time.
+  function adcSample(n) {
+    rt.t += 40;
+    const r = host.readPin(n);
+    const jitter = noise(ADC_NOISE) / 4095;
+    if (r.floating) {
+      host.warn(`afloat-${n}`, `GPIO${n} is not connected to anything, so analogRead(${n}) returns drifting noise. Wire the pin to your sensor.`);
+      // what an open pin picks up: a slow wander, the hum of the mains, and noise
+      const x = 0.1 + 0.07 * Math.sin(rt.t * 0.0000041 + n) + 0.008 * Math.sin(rt.t * 0.000314 + rt.floatSeed) + jitter * 8;
+      return Math.max(0, Math.min(1, x));
+    }
+    const a = adcRange(n);
+    // The converter charges a small capacitor from the pin for every reading. Through more
+    // than some ten kilohms that takes too long: the readings scatter and come out low.
+    const ohms = host.pinOhms ? host.pinOhms(n) : 0;
+    const weak = Math.min(12, ohms / ADC_SOURCE);
+    const x = ((r.v * (1 - ohms / (ohms + ADC_LEAK))) - a.lo) / (a.hi - a.lo);
+    // at either end of its range the converter sticks to 0 or to its maximum
+    return x <= 0 ? 0 : x >= 1 ? 1 : Math.max(0, Math.min(1, x + jitter * (1 + weak)));
+  }
 
   const F = {
     /* ---- digital ---- */
@@ -706,28 +782,28 @@ function buildFunctions(rt) {
         host.warn(`noadc-${n}`, `GPIO${n} has no analog-to-digital converter, so analogRead(${n}) returns 0. ${board.hints.adc}`);
         return 0;
       }
-      rt.t += 40;
-      const max = Math.pow(2, rt.adcBits) - 1;
-      const r = host.readPin(n);
-      if (r.floating) {
-        host.warn(`afloat-${n}`, `GPIO${n} is not connected to anything, so analogRead(${n}) returns drifting noise. Wire the pin to your sensor.`);
-        const x = 0.22 + 0.12 * Math.sin(rt.t * 0.0000041 + n) + 0.05 * Math.sin(rt.t * 0.00031 + rt.floatSeed);
-        return Math.round(x * max);
+      if (/^ADC2/.test(GPIO[n].adc || '') && host.netDev && host.netDev.radio.on) {
+        host.warn(`adc2-wifi-${n}`, `analogRead(${n}) returns 0 while WiFi is on: GPIO${n} belongs to ADC2, and the radio uses that converter. Move the wire to a pin of ADC1. ${board.hints.adc}`);
+        return 0;
       }
-      return Math.max(0, Math.min(max, Math.round((r.v / VDD) * max)));
+      return Math.round(adcSample(n) * (Math.pow(2, rt.adcBits) - 1));
     },
 
+    // The core knows the curve of its converter and turns a reading back into volts, as far
+    // as the converter can see: what is below or above its range reads as the end of it.
     analogReadMilliVolts(n) {
+      n = int(n);
+      const a = adcRange(n);
       const bits = rt.adcBits;
       rt.adcBits = 12;
       const raw = F.analogRead(n);
       rt.adcBits = bits;
-      return Math.round((raw / 4095) * VDD * 1000);
+      return Math.round((a.lo + (raw / 4095) * (a.hi - a.lo)) * 1000);
     },
 
     analogReadResolution(bits) { rt.adcBits = Math.max(9, Math.min(12, int(bits))); },
-    analogSetAttenuation() {},
-    analogSetPinAttenuation() {},
+    analogSetAttenuation(a) { rt.adcAtten = Math.max(0, Math.min(3, int(a))); rt.pinAtten = {}; },
+    analogSetPinAttenuation(n, a) { rt.pinAtten[int(n)] = Math.max(0, Math.min(3, int(a))); },
 
     analogWrite(n, value) {
       n = int(n);
@@ -932,9 +1008,10 @@ function buildFunctions(rt) {
     abs: (x) => Math.abs(x),
     fabs: (x) => Math.abs(x),
     sq: (x) => x * x,
-    sqrt: Math.sqrt, pow: Math.pow, sin: Math.sin, cos: Math.cos, tan: Math.tan,
-    atan: Math.atan, atan2: Math.atan2, asin: Math.asin, acos: Math.acos,
-    exp: Math.exp, log: Math.log, log10: Math.log10, floor: Math.floor, ceil: Math.ceil,
+    // the chip has no hardware for these: each takes a few microseconds of calculating
+    sqrt: slow(Math.sqrt, 0.5), pow: slow(Math.pow, 8), sin: slow(Math.sin, 5), cos: slow(Math.cos, 5), tan: slow(Math.tan, 6),
+    atan: slow(Math.atan, 6), atan2: slow(Math.atan2, 6), asin: slow(Math.asin, 6), acos: slow(Math.acos, 6),
+    exp: slow(Math.exp, 5), log: slow(Math.log, 5), log10: slow(Math.log10, 5), floor: Math.floor, ceil: Math.ceil,
     round: (x) => (x < 0 ? -Math.round(-x) : Math.round(x)),
     fmod: (a, b) => a % b,
     isnan: (x) => Number.isNaN(x),
@@ -977,6 +1054,7 @@ function buildFunctions(rt) {
     isLowerCase: (c) => c >= 97 && c <= 122,
     toupper: (c) => (c >= 97 && c <= 122 ? c - 32 : c),
     tolower: (c) => (c >= 65 && c <= 90 ? c + 32 : c),
+    makeKeymap: (keys) => keys,
     strlen: (s) => cstr(s).length,
     strcmp: (a, b) => { a = cstr(a); b = cstr(b); return a < b ? -1 : a > b ? 1 : 0; },
     strcpy: (d, s) => { rt.strcpy(d, s); },
@@ -1061,6 +1139,7 @@ class HardwareSerial extends Print {
     this.baud = 115200;
     this.rx = [];
     this.timeout = 1000;
+    this.txEnd = 0;             // when the last character given to the port will have left it
     const pins = (this.port ? rt.board.uart && rt.board.uart[this.port] : rt.board.uart0) || null;
     this.rxPin = pins ? pins.rx : -1;
     this.txPin = pins ? pins.tx : -1;
@@ -1101,8 +1180,13 @@ class HardwareSerial extends Print {
       this.rt.host.warn(`serial-begin${this.port || ''}`, `${this.name} output is being dropped because ${this.name}.begin() was never called. Add ${this.name}.begin(${this.port ? '9600, SERIAL_8N1, rxPin, txPin' : '115200'}); to setup().`);
       return;
     }
-    // ten bits per character on the wire
-    this.rt.t += (s.length * 1e7) / this.baud;
+    // Ten bits per character on the wire. The port takes 128 characters at once and sends
+    // them by itself: print() only has to wait when more than that are still to go.
+    const rt = this.rt, per = 1e7 / this.baud;
+    const waiting = Math.max(0, this.txEnd - rt.t) / per + s.length;
+    rt.t += 2;
+    if (waiting > TX_FIFO) rt.t += (waiting - TX_FIFO) * per;
+    this.txEnd = rt.t + Math.min(waiting, TX_FIFO) * per;
     if (!this.port) this.rt.host.serialWrite(s);
     if (this.txPin >= 0) this.rt.host.uartSend(this, s);
   }
@@ -1118,7 +1202,8 @@ class HardwareSerial extends Print {
   available() { return this.rx.length; }
   read() { return this.rx.length ? this.rx.shift() : -1; }
   peek() { return this.rx.length ? this.rx[0] : -1; }
-  flush() {}
+  // waits until everything that was printed has left the port
+  flush() { if (this.begun && this.txEnd > this.rt.t) this.rt.t = this.txEnd; }
   setTimeout(ms) { this.timeout = Number(ms) || 0; }
 
   *waitForData(deadline) {
@@ -1176,26 +1261,91 @@ class HardwareSerial extends Print {
 /* Wire, ESP                                                          */
 /* ------------------------------------------------------------------ */
 
+// What a library hands back through its arguments, such as the three events of
+// mpu.getEvent(&a, &g, &temp): a struct with every field at zero.
+const LIB_STRUCTS = {
+  sensors_event_t: () => ({
+    version: 0, sensor_id: 0, type: 0, timestamp: 0,
+    acceleration: { x: 0, y: 0, z: 0 }, gyro: { x: 0, y: 0, z: 0 }, magnetic: { x: 0, y: 0, z: 0 },
+    temperature: 0, relative_humidity: 0, pressure: 0,
+  }),
+  TS_Point: () => ({ x: 0, y: 0, z: 0 }),
+  // IRremote: what decode(&results) fills in
+  decode_results: () => ({ value: 0, bits: 0, decode_type: 0, address: 0, command: 0, isRepeat: false, rawlen: 0, rawbuf: new Uint16Array(1), overflow: false }),
+  // MFRC522: the six bytes that unlock a sector of a card
+  MIFARE_Key: () => ({ keyByte: new Uint8Array(6) }),
+};
+
+// The I2C bus. The displays are driven through their libraries and only say that they
+// are there; the sensors have their registers (sensors.js) and take and give real bytes.
 class TwoWire {
-  constructor(rt) { this.rt = rt; this.sda = rt.board.consts.SDA; this.scl = rt.board.consts.SCL; this.begun = false; this.addr = -1; }
+  constructor(rt) {
+    this.rt = rt; this.sda = rt.board.consts.SDA; this.scl = rt.board.consts.SCL; this.begun = false; this.addr = -1;
+    this.hz = 100000;
+    this.tx = []; this.rx = []; this.at = 0;
+  }
   begin(sda, scl) {
     if (sda !== undefined && scl !== undefined && sda >= 0 && scl >= 0) { this.sda = Math.trunc(sda); this.scl = Math.trunc(scl); }
     this.begun = true;
     return true;
   }
-  setClock() {}
-  beginTransmission(addr) { this.addr = Math.trunc(addr); }
+  setClock(hz) { hz = Number(hz) || 0; if (hz >= 1000) this.hz = Math.min(1000000, hz); }
+  // nine clock pulses for every byte, and the address goes first
+  cost(bytes) { this.rt.t += ((bytes + 1) * 9e6) / this.hz + 20; }
+  beginTransmission(addr) { this.addr = Math.trunc(addr); this.tx = []; }
+  // one byte, an array with its length, or a text
+  write(v, n) {
+    if (typeof v === 'number') { this.tx.push(v & 255); return 1; }
+    if (typeof v === 'string') { for (let i = 0; i < v.length; i++) this.tx.push(v.charCodeAt(i) & 255); return v.length; }
+    if (v && typeof v === 'object' && 'length' in v) {
+      const len = n === undefined ? v.length : Math.max(0, Math.min(v.length, Math.trunc(n)));
+      for (let i = 0; i < len; i++) this.tx.push(v[i] & 255);
+      return len;
+    }
+    return 0;
+  }
   endTransmission() {
     if (!this.begun) { this.rt.host.warn('wire-begin', 'Wire.begin() has not been called, so the I2C bus is not running.'); return 4; }
-    this.rt.t += 250;
-    return this.rt.host.i2cAddresses(this.sda, this.scl).includes(this.addr) ? 0 : 2;
+    const bytes = this.tx;
+    this.tx = [];
+    this.cost(bytes.length);
+    const hit = this.rt.host.i2cTalk(this.sda, this.scl, this.addr);
+    if (!hit) return 2;
+    if (hit.s.dev && bytes.length) hit.s.dev.write(bytes, hit.t);
+    return 0;
   }
-  write() { return 1; }
-  requestFrom() { return 0; }
-  available() { return 0; }
-  read() { return -1; }
+  requestFrom(addr, count) {
+    this.rx = []; this.at = 0;
+    if (!this.begun) { this.rt.host.warn('wire-begin', 'Wire.begin() has not been called, so the I2C bus is not running.'); return 0; }
+    addr = Math.trunc(addr);
+    count = Math.max(0, Math.min(255, Math.trunc(count) || 0));
+    const hit = this.rt.host.i2cTalk(this.sda, this.scl, addr);
+    this.cost(hit ? count : 0);
+    if (!hit) return 0;
+    if (!hit.s.dev) {
+      this.rt.host.warn(`wire-read-${addr}`, `Wire.requestFrom(0x${addr.toString(16).toUpperCase()}, ${count}) asked a display for bytes. The displays on this bench are driven through their libraries and send nothing back.`);
+      return 0;
+    }
+    this.rx = Array.from(hit.s.dev.read(count, hit.t));
+    return this.rx.length;
+  }
+  available() { return this.rx.length - this.at; }
+  read() { return this.at < this.rx.length ? this.rx[this.at++] : -1; }
+  peek() { return this.at < this.rx.length ? this.rx[this.at] : -1; }
+  flush() {}
   // true when a device with this address is wired to the bus and powered
   present(addr) { return this.rt.host.i2cAddresses(this.sda, this.scl).includes(addr); }
+  // The chip of a sensor library: { dev, t } when a part of that kind answers at the
+  // address, otherwise null and, once, a line in the Problems tab that says what is wrong.
+  chip(addr, kind, name, hint) {
+    const rt = this.rt, hex = '0x' + addr.toString(16).toUpperCase();
+    const hit = rt.host.i2cTalk(this.sda, this.scl, addr);
+    if (hit && hit.s.dev && hit.s.dev.kind === kind) return { dev: hit.s.dev, t: hit.t };
+    if (hit && hit.clash) { rt.host.warn(`i2c-clash-${addr}`, `Two parts answer at I2C address ${hex}, so what ${name} sends is garbled by the other one. ${hint}`); return null; }
+    if (hit) rt.host.warn(`i2c-other-${addr}-${kind}`, `The part at I2C address ${hex} is not ${name}, so its library gets no sensible answer. ${hint}`);
+    else rt.host.warn(`i2c-missing-${addr}`, `No I2C device answered at address ${hex}. For ${name} check SDA to GPIO${this.sda}, SCL to GPIO${this.scl}, power and GND. ${hint}`);
+    return null;
+  }
 }
 
 class EspClass {
@@ -1394,7 +1544,9 @@ class DHT {
       rt.host.warn(`dht-missing-${this.pinNo}`, `No DHT sensor answered on GPIO${this.pinNo}, so the reading is NaN. Check that DATA goes to GPIO${this.pinNo}, VCC to 3V3 and GND to GND.`);
       return false;
     }
-    let t = Number(part.props.temperature), h = Number(part.props.humidity);
+    // the sensor answers in tenths, and two answers in a row differ by a tenth or two
+    let t = Math.round((Number(part.props.temperature) + noise(0.12)) * 10) / 10;
+    let h = Math.round(Math.max(0, Math.min(100, Number(part.props.humidity) + noise(0.35))) * 10) / 10;
     if (this.type === 11) { t = Math.round(t); h = Math.round(h); }
     this.t = t; this.h = h;
     return true;
@@ -1497,12 +1649,15 @@ class Adafruit_NeoPixel {
 /* SPI and the nRF24L01 radio                                         */
 /* ------------------------------------------------------------------ */
 
-// The SPI bus exists as the pins it uses. The one device behind it is the nRF24L01, and
-// that is simulated as whole packets on the air (nrf24.js), not as bytes on the bus.
+// The SPI bus exists as the pins it uses. The devices behind it are the nRF24L01, which is
+// simulated as whole packets on the air (nrf24.js), the touch display, which is a picture
+// in memory, and the SD card, which is its files: none of them is bytes on the bus.
 class SPIClass {
   constructor(rt) {
     const c = rt.board.consts;
     this.rt = rt; this.sck = c.SCK; this.miso = c.MISO; this.mosi = c.MOSI; this.ss = c.SS; this.begun = false;
+    this.lsbFirst = false;      // setBitOrder(LSBFIRST)
+    this.bitUs = 1;             // microseconds a bit takes: 1 MHz unless setFrequency() says otherwise
   }
   begin(sck, miso, mosi, ss) {
     if (sck !== undefined && sck >= 0) this.sck = Math.trunc(sck);
@@ -1510,17 +1665,49 @@ class SPIClass {
     if (mosi !== undefined && mosi >= 0) this.mosi = Math.trunc(mosi);
     if (ss !== undefined && ss >= 0) this.ss = Math.trunc(ss);
     this.begun = true;
+    this.rest(true);
     return true;
   }
-  end() { this.begun = false; }
-  setFrequency() {}
+  end() { if (this.begun) this.rest(false); this.begun = false; }
+  // The bus between two transfers: the clock and the data out are outputs and LOW. The data
+  // in is left alone: it is the selected part that drives it.
+  rest(on) {
+    const rt = this.rt;
+    let changed = false;
+    for (const gpio of [this.sck, this.mosi]) {
+      const p = rt.pins[gpio];
+      if (!p || rt.board.GPIO[gpio].inputOnly || (p.mode === 'out') === on) continue;
+      if (!p.used) { p.used = true; rt.used.push(Number(gpio)); }
+      p.mode = on ? 'out' : 'in'; p.level = 0; p.pwm = null;
+      changed = true;
+    }
+    if (changed) rt.changed(true);
+  }
+  setFrequency(hz) { hz = Number(hz); if (hz > 0) this.bitUs = Math.max(0.0125, 1e6 / hz); }
   setDataMode() {}
-  setBitOrder() {}
+  setBitOrder(order) { this.lsbFirst = order === 0; }
   setClockDivider() {}
-  transfer() {
-    this.rt.host.warn('spi-raw', 'SPI.transfer() sends a byte, but no part on this bench answers to raw SPI bytes, so it returns 0. The nRF24L01 is driven through the RF24 library.');
+  // One byte, bit by bit, on the clock and the data-out pin: a 74HC595 or a MAX7219 on them
+  // takes it in. Nothing on this bench sends bytes back, so what comes in is 0.
+  transfer(value, bits = 8) {
+    const rt = this.rt;
+    if (!this.begun) { rt.host.warn('spi-begin', 'SPI.transfer() was called before SPI.begin(), so the pins of the bus are not outputs yet and nothing is sent. Call SPI.begin() in setup().'); return 0; }
+    const ck = rt.pins[this.sck], mo = rt.pins[this.mosi];
+    if (!ck || !mo || ck.mode !== 'out' || mo.mode !== 'out') return 0;
+    value = Math.trunc(Number(value)) || 0;
+    let heard = 0;
+    for (let i = 0; i < bits; i++) {
+      const b = (this.lsbFirst ? value >> i : value >> (bits - 1 - i)) & 1;
+      if (mo.level !== b) { mo.level = b; heard += rt.host.gpioEdge(this.mosi, b) || 0; }
+      ck.level = 1; heard += rt.host.gpioEdge(this.sck, 1) || 0;
+      ck.level = 0; heard += rt.host.gpioEdge(this.sck, 0) || 0;
+    }
+    rt.t += bits * this.bitUs;
+    rt.changed(true);
+    if (!heard) rt.host.warn('spi-raw', 'SPI.transfer() sends its bits, but no part that takes raw SPI bytes has its clock on the SCK pin. A 74HC595 and a MAX7219 do; the nRF24L01, the touch display, the SD card and the RFID reader are driven through their libraries.');
     return 0;
   }
+  transfer16(value) { return this.transfer(value, 16); }
 }
 
 // What an argument passed by address holds: read(&value, sizeof(value)). The compiler hands
@@ -1877,43 +2064,17 @@ class LiquidCrystal_I2C extends Print {
 /* SSD1306 OLED with a small Adafruit GFX                             */
 /* ------------------------------------------------------------------ */
 
-class Adafruit_SSD1306 extends Print {
-  constructor(rt, w, h) {
+// The drawing functions of Adafruit GFX, shared by the OLED and the colour display. A
+// display says how wide and high it is (w, h) and how one pixel is set (drawPixel).
+class GFX extends Print {
+  constructor() {
     super();
-    this.rt = rt;
-    this.w = Math.trunc(w) || 128;
-    this.h = Math.trunc(h) || 64;
-    this.fb = new Uint8Array(this.w * this.h);
     this.cx = 0; this.cy = 0; this.size = 1; this.color = 1; this.bg = 1; this.wrap = true;
-    this.m = { kind: 'oled', w: this.w, h: this.h, shown: new Uint8Array(this.w * this.h), inverted: false, dim: false, inited: false, seq: 0 };
-    this.addr = 0x3C;
   }
-  begin(vcc, addr) {
-    const rt = this.rt;
-    this.addr = addr === undefined ? 0x3C : Math.trunc(addr);
-    rt.wire.begin();
-    rt.i2c.set(this.addr, this.m);
-    this.m.inited = true;
-    this.fb.fill(0);
-    rt.t += 20000;
-    if (!rt.wire.present(this.addr)) {
-      rt.host.warn(`i2c-missing-${this.addr}`, `No I2C device answered at address 0x${this.addr.toString(16).toUpperCase()}. For the OLED check SDA to GPIO${rt.wire.sda}, SCL to GPIO${rt.wire.scl}, VCC to 3V3 and GND to GND.`);
-    }
-    return true;
-  }
-  display() {
-    if (!this.m.inited) { this.rt.host.warn('oled-begin', 'display.display() was called before display.begin(), so the screen stays dark.'); return; }
-    this.m.shown.set(this.fb);
-    this.m.seq++;
-    this.rt.t += 2500;      // 1 kB over 400 kHz I2C
-  }
-  clearDisplay() { this.fb.fill(0); }
-  fillScreen(c) { this.fb.fill(c ? 1 : 0); }
-  invertDisplay(on) { this.m.inverted = !!on; this.m.seq++; }
-  dim(on) { this.m.dim = !!on; this.m.seq++; }
   width() { return this.w; }
   height() { return this.h; }
   setRotation() {}
+  beforeText() {}
   cp437() {}
   setTextSize(s) { this.size = Math.max(1, Math.trunc(s) || 1); }
   setTextColor(c, bg) { this.color = c; this.bg = bg === undefined ? c : bg; this.textColorSet = true; }
@@ -1922,12 +2083,6 @@ class Adafruit_SSD1306 extends Print {
   getCursorX() { return this.cx; }
   getCursorY() { return this.cy; }
 
-  drawPixel(x, y, c) {
-    x = Math.trunc(x); y = Math.trunc(y);
-    if (x < 0 || y < 0 || x >= this.w || y >= this.h) return;
-    const i = y * this.w + x;
-    if (c === 2) this.fb[i] ^= 1; else this.fb[i] = c ? 1 : 0;
-  }
   drawFastHLine(x, y, w, c) { for (let i = 0; i < w; i++) this.drawPixel(x + i, y, c); }
   drawFastVLine(x, y, h, c) { for (let i = 0; i < h; i++) this.drawPixel(x, y + i, c); }
   drawLine(x0, y0, x1, y1, c) {
@@ -2019,10 +2174,7 @@ class Adafruit_SSD1306 extends Print {
     }
   }
   writeText(s) {
-    if (!this.textColorSet) {
-      this.rt.host.warn('oled-color', 'Text was printed to the OLED before setTextColor(). The default colour is not visible on every library version: add display.setTextColor(SSD1306_WHITE);');
-      this.textColorSet = true;
-    }
+    this.beforeText();
     for (let i = 0; i < s.length; i++) {
       const c = s.charCodeAt(i);
       if (c === 10) { this.cx = 0; this.cy += 8 * this.size; continue; }
@@ -2034,5 +2186,2114 @@ class Adafruit_SSD1306 extends Print {
   }
 }
 
-PG.runtime = { TICK_US, FRAME_BUDGET, isBox, Print, SketchCrash, RestartSignal, SleepSignal, CStr, cstr, fmtValue, sprintf, describeValue, Runtime };
+class Adafruit_SSD1306 extends GFX {
+  constructor(rt, w, h) {
+    super();
+    this.rt = rt;
+    this.w = Math.trunc(w) || 128;
+    this.h = Math.trunc(h) || 64;
+    this.fb = new Uint8Array(this.w * this.h);
+    this.m = { kind: 'oled', w: this.w, h: this.h, shown: new Uint8Array(this.w * this.h), inverted: false, dim: false, inited: false, seq: 0 };
+    this.addr = 0x3C;
+  }
+  begin(vcc, addr) {
+    const rt = this.rt;
+    this.addr = addr === undefined ? 0x3C : Math.trunc(addr);
+    rt.wire.begin();
+    rt.i2c.set(this.addr, this.m);
+    this.m.inited = true;
+    this.fb.fill(0);
+    rt.t += 20000;
+    if (!rt.wire.present(this.addr)) {
+      rt.host.warn(`i2c-missing-${this.addr}`, `No I2C device answered at address 0x${this.addr.toString(16).toUpperCase()}. For the OLED check SDA to GPIO${rt.wire.sda}, SCL to GPIO${rt.wire.scl}, VCC to 3V3 and GND to GND.`);
+    }
+    return true;
+  }
+  display() {
+    if (!this.m.inited) { this.rt.host.warn('oled-begin', 'display.display() was called before display.begin(), so the screen stays dark.'); return; }
+    this.m.shown.set(this.fb);
+    this.m.seq++;
+    this.rt.t += 23500;     // 1 kB over 400 kHz I2C, nine bits a byte
+  }
+  clearDisplay() { this.fb.fill(0); }
+  fillScreen(c) { this.fb.fill(c ? 1 : 0); }
+  invertDisplay(on) { this.m.inverted = !!on; this.m.seq++; }
+  dim(on) { this.m.dim = !!on; this.m.seq++; }
+  drawPixel(x, y, c) {
+    x = Math.trunc(x); y = Math.trunc(y);
+    if (x < 0 || y < 0 || x >= this.w || y >= this.h) return;
+    const i = y * this.w + x;
+    this.rt.t += 0.05;          // a pixel in the memory of the chip: quick, but not free
+    if (c === 2) this.fb[i] ^= 1; else this.fb[i] = c ? 1 : 0;
+  }
+  beforeText() {
+    if (this.textColorSet) return;
+    this.rt.host.warn('oled-color', 'Text was printed to the OLED before setTextColor(). The default colour is not visible on every library version: add display.setTextColor(SSD1306_WHITE);');
+    this.textColorSet = true;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* ILI9341 colour display and the XPT2046 touch chip on top of it      */
+/* ------------------------------------------------------------------ */
+
+// A 16-bit colour (five bits of red, six of green, five of blue) as one pixel of a canvas.
+function rgba565(c) {
+  c &= 0xFFFF;
+  const r = (((c >> 11) & 31) * 527 + 23) >> 6, g = (((c >> 5) & 63) * 259 + 33) >> 6, b = ((c & 31) * 527 + 23) >> 6;
+  return (0xFF000000 | (b << 16) | (g << 8) | r) >>> 0;
+}
+
+const TFT_W = 240, TFT_H = 320;
+
+// The Adafruit_ILI9341 library. The picture is the memory of the display itself: what is
+// drawn is on the glass at once, and every pixel costs the time its 16 bits take on the
+// SPI bus. Whether the picture is seen is up to the part: it looks at the wiring.
+class Adafruit_ILI9341 extends GFX {
+  // (cs, dc, [rst]) on the SPI bus of the board, or (cs, dc, mosi, sclk, [rst, miso]) on pins of your choice
+  constructor(rt, cs, dc, a, b, c) {
+    super();
+    const pin = (x) => (x === undefined ? -1 : Math.trunc(x));
+    this.rt = rt;
+    this.cs = pin(cs); this.dc = pin(dc);
+    this.soft = b === undefined ? null : { mosi: pin(a), sck: pin(b) };
+    this.rst = this.soft ? pin(c) : pin(a);
+    this.rot = 0; this.w = TFT_W; this.h = TFT_H;
+    this.color = 0xFFFF; this.bg = 0xFFFF;
+    this.begun = false;
+    this.quiet = 0;             // while a shape is drawn pixel by pixel: counts them, charges once
+    // px: the picture, one canvas pixel for each of the 240 x 320, the pin header at the bottom
+    this.m = { kind: 'tft', w: TFT_W, h: TFT_H, px: new Uint32Array(TFT_W * TFT_H), inverted: false, seq: 0 };
+    rt.tfts.push(this);
+  }
+  bus() { return this.soft || { mosi: this.rt.spi.mosi, sck: this.rt.spi.sck }; }
+  begin() {
+    const rt = this.rt;
+    for (const [n, name] of [[this.cs, 'CS'], [this.dc, 'DC'], [this.rst, 'RESET']]) {
+      if (n < 0) continue;
+      const p = rt.pin(n, 'Adafruit_ILI9341');
+      if (p && !rt.board.GPIO[n].inputOnly) { p.mode = 'out'; p.level = 1; p.pwm = null; }
+      else if (p) rt.host.warn(`inonly-${n}`, `GPIO${n} is input only, so it cannot be the ${name} pin of the display.`);
+    }
+    if (!this.soft) rt.spi.begin();
+    this.begun = true;
+    this.m.px.fill(0xFFFFFFFF);         // the memory of a display that was just reset shows as white
+    this.m.inverted = false;
+    this.m.seq++;
+    this.cx = 0; this.cy = 0;
+    rt.changed(true);
+    rt.t += 270000;                     // the reset and the wake-up of the panel
+    if (this.cs < 0 || !rt.host.partsOn('tft', 'CS', this.cs).length) {
+      rt.host.warn(`tft-missing-${this.cs}`, `tft.begin() reaches no display: no powered TFT has its CS pin on GPIO${this.cs}. Check VCC, GND and CS, then DC to GPIO${this.dc}, SDI (MOSI) to GPIO${this.bus().mosi} and SCK to GPIO${this.bus().sck}.`);
+    }
+  }
+  ready() {
+    if (this.begun) return true;
+    this.rt.host.warn('tft-begin', 'The display was drawn on before tft.begin() was called, so nothing appears.');
+    return false;
+  }
+  // n pixels went over the bus: a few bytes that say where, then two bytes each at 40 MHz
+  sent(n) {
+    if (this.quiet) { this.quiet += n; return; }
+    this.m.seq++;
+    this.rt.t += 3 + n * 0.4;
+  }
+  // Runs a drawing function that sets its pixels one by one, as one transfer.
+  bulk(fn) {
+    if (this.quiet) { fn(); return; }
+    this.quiet = 1;
+    try { fn(); } finally { const n = this.quiet - 1; this.quiet = 0; this.sent(n); }
+  }
+  setRotation(r) {
+    this.rot = Math.trunc(r) & 3;
+    this.w = this.rot & 1 ? TFT_H : TFT_W;
+    this.h = this.rot & 1 ? TFT_W : TFT_H;
+  }
+  getRotation() { return this.rot; }
+  invertDisplay(on) { this.m.inverted = !!on; this.m.seq++; }
+  color565(r, g, b) { return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xFF) >> 3); }
+  setTextColor(c, bg) { this.color = c; this.bg = bg === undefined ? c : bg; }
+
+  drawPixel(x, y, c) {
+    x = Math.trunc(x); y = Math.trunc(y);
+    if (x < 0 || y < 0 || x >= this.w || y >= this.h || !this.ready()) return;
+    let nx = x, ny = y;
+    switch (this.rot) {
+      case 1: nx = TFT_W - 1 - y; ny = x; break;
+      case 2: nx = TFT_W - 1 - x; ny = TFT_H - 1 - y; break;
+      case 3: nx = y; ny = TFT_H - 1 - x; break;
+      default:
+    }
+    this.m.px[ny * TFT_W + nx] = rgba565(c);
+    this.sent(1);
+  }
+  fillRect(x, y, w, h, c) {
+    x = Math.trunc(x); y = Math.trunc(y); w = Math.trunc(w); h = Math.trunc(h);
+    if (w < 0) { x += w + 1; w = -w; }
+    if (h < 0) { y += h + 1; h = -h; }
+    const x1 = Math.min(this.w, x + w), y1 = Math.min(this.h, y + h);
+    x = Math.max(0, x); y = Math.max(0, y);
+    if (x >= x1 || y >= y1 || !this.ready()) return;
+    // the same rectangle on the panel as it is built: [nx0, nx1) x [ny0, ny1)
+    let nx0 = x, nx1 = x1, ny0 = y, ny1 = y1;
+    switch (this.rot) {
+      case 1: nx0 = TFT_W - y1; nx1 = TFT_W - y; ny0 = x; ny1 = x1; break;
+      case 2: nx0 = TFT_W - x1; nx1 = TFT_W - x; ny0 = TFT_H - y1; ny1 = TFT_H - y; break;
+      case 3: nx0 = y; nx1 = y1; ny0 = TFT_H - x1; ny1 = TFT_H - x; break;
+      default:
+    }
+    const v = rgba565(c), px = this.m.px;
+    for (let j = ny0; j < ny1; j++) px.fill(v, j * TFT_W + nx0, j * TFT_W + nx1);
+    this.sent((x1 - x) * (y1 - y));
+  }
+  drawFastHLine(x, y, w, c) { this.fillRect(x, y, w, 1, c); }
+  drawFastVLine(x, y, h, c) { this.fillRect(x, y, 1, h, c); }
+  fillScreen(c) { this.fillRect(0, 0, this.w, this.h, c); }
+  drawLine(x0, y0, x1, y1, c) { this.bulk(() => super.drawLine(x0, y0, x1, y1, c)); }
+  drawCircle(x, y, r, c) { this.bulk(() => super.drawCircle(x, y, r, c)); }
+  fillCircle(x, y, r, c) { this.bulk(() => super.fillCircle(x, y, r, c)); }
+  drawRoundRect(x, y, w, h, r, c) { this.bulk(() => super.drawRoundRect(x, y, w, h, r, c)); }
+  fillRoundRect(x, y, w, h, r, c) { this.bulk(() => super.fillRoundRect(x, y, w, h, r, c)); }
+  fillTriangle(x0, y0, x1, y1, x2, y2, c) { this.bulk(() => super.fillTriangle(x0, y0, x1, y1, x2, y2, c)); }
+  drawChar(x, y, code, color, bg, size) { this.bulk(() => super.drawChar(x, y, code, color, bg, size)); }
+}
+
+// The XPT2046_Touchscreen library. The chip measures where the panel is pressed as two
+// numbers from 0 to 4095; what it reports for the edges of the glass is about 200 and 3800.
+const TOUCH_MIN = 200, TOUCH_MAX = 3800;
+
+class XPT2046_Touchscreen {
+  constructor(rt, cs, irq) {
+    this.rt = rt;
+    this.cs = cs === undefined ? -1 : Math.trunc(cs);
+    this.irq = irq === undefined || irq === 255 ? -1 : Math.trunc(irq);
+    this.rot = 1;
+    this.begun = false;
+    this.last = { x: 0, y: 0, z: 0 };
+    this.lastAt = -Infinity;
+  }
+  begin() {
+    const rt = this.rt;
+    const p = this.cs >= 0 ? rt.pin(this.cs, 'XPT2046_Touchscreen') : null;
+    if (p && !rt.board.GPIO[this.cs].inputOnly) { p.mode = 'out'; p.level = 1; p.pwm = null; }
+    if (this.irq >= 0) { const q = rt.pin(this.irq, 'XPT2046_Touchscreen'); if (q) q.mode = 'in'; }
+    rt.spi.begin();
+    this.begun = true;
+    rt.changed(true);
+    if (!this.panel()) {
+      rt.host.warn(`touch-missing-${this.cs}`, `ts.begin() reaches no touch panel: ${this.why}. The touch chip of the display needs T_CS on GPIO${this.cs}, T_CLK on GPIO${rt.spi.sck}, T_DIN on GPIO${rt.spi.mosi} and T_DO on GPIO${rt.spi.miso}.`);
+    }
+    return true;
+  }
+  // The display whose touch chip the SPI wiring reaches, or null; this.why says what is missing.
+  panel() {
+    const h = this.rt.host, spi = this.rt.spi;
+    const on = (pin, gpio) => (gpio >= 0 ? h.partsOn('tft', pin, gpio) : []);
+    this.why = `no powered display has its T_CS pin on GPIO${this.cs}`;
+    for (const part of on('T_CS', this.cs)) {
+      const miss = [['T_CLK', spi.sck], ['T_DIN', spi.mosi], ['T_DO', spi.miso]].find(([pin, gpio]) => !on(pin, gpio).includes(part));
+      if (!miss) return part;
+      this.why = `its ${miss[0]} pin is not on GPIO${miss[1]}`;
+    }
+    return null;
+  }
+  setRotation(n) { this.rot = ((Math.trunc(n) % 4) + 4) % 4; }
+  // One measurement. The library asks the chip every three milliseconds at most.
+  sample() {
+    const rt = this.rt;
+    if (!this.begun) { rt.host.warn('touch-begin', 'The touch panel was read before ts.begin() was called.'); return this.last; }
+    if (rt.t - this.lastAt < 3000 && rt.t >= this.lastAt) return this.last;
+    this.lastAt = rt.t;
+    rt.t += 60;
+    const part = this.panel();
+    const at = part ? rt.host.stateOf(part).touch : null;
+    if (!at) { this.last = { x: this.last.x, y: this.last.y, z: 0 }; return this.last; }
+    // where that is on the picture as the display is turned
+    let sx = at.x, sy = at.y, w = TFT_W, h = TFT_H;
+    switch (this.rot) {
+      case 1: sx = at.y; sy = TFT_W - 1 - at.x; w = TFT_H; h = TFT_W; break;
+      case 2: sx = TFT_W - 1 - at.x; sy = TFT_H - 1 - at.y; break;
+      case 3: sx = TFT_H - 1 - at.y; sy = at.x; w = TFT_H; h = TFT_W; break;
+      default:
+    }
+    const raw = (v, n) => Math.round(TOUCH_MIN + (v / (n - 1)) * (TOUCH_MAX - TOUCH_MIN) + (Math.random() - 0.5) * 12);
+    this.last = { x: raw(sx, w), y: raw(sy, h), z: Math.round(1500 + (Math.random() - 0.5) * 300) };
+    return this.last;
+  }
+  touched() { return this.sample().z >= 400; }
+  tirqTouched() { return this.irq < 0 || this.touched(); }
+  bufferEmpty() { return false; }
+  bufferSize() { return 1; }
+  getPoint() { const p = this.sample(), out = LIB_STRUCTS.TS_Point(); out.x = p.x; out.y = p.y; out.z = p.z; return out; }
+  readData(x, y, z) {
+    const p = this.sample();
+    for (const [ref, v] of [[x, p.x], [y, p.y], [z, p.z]]) if (isBox(ref)) ref.v = v;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* The libraries of the I2C sensors (their chips are in sensors.js)   */
+/* ------------------------------------------------------------------ */
+
+// what a library was handed for &event: the struct itself, or a box around it
+const unbox = (ref) => (isBox(ref) ? ref.v : ref);
+
+class Adafruit_MPU6050 {
+  constructor(rt) { this.rt = rt; this.addr = 0x68; this.begun = false; }
+  chip() {
+    if (!this.begun) { this.rt.host.warn('mpu-begin', 'The MPU6050 was used before mpu.begin() was called, so it answers nothing.'); return null; }
+    return this.rt.wire.chip(this.addr, 'mpu6050', 'the MPU6050', this.addr === 0x68 ? 'With AD0 on 3V3 its address is 0x69: mpu.begin(0x69).' : 'With AD0 left empty its address is 0x68: mpu.begin().');
+  }
+  begin(addr) {
+    const rt = this.rt;
+    this.addr = addr === undefined ? 0x68 : Math.trunc(addr);
+    rt.wire.begin();
+    this.begun = true;
+    rt.t += 110000;                     // the reset of the chip takes 100 ms
+    const c = this.chip();
+    if (!c) return false;
+    c.dev.reset();
+    c.dev.reg[0x6B] = 0x01;             // awake, clocked by the X gyroscope
+    c.dev.reg[0x1B] = 1 << 3;           // 500 degrees a second, what the library sets
+    return true;
+  }
+  // reads a register, or sets some of its bits
+  reg(n, mask, value) {
+    const c = this.chip();
+    this.rt.wire.cost(2);
+    if (!c) return 0;
+    if (mask !== undefined) c.dev.reg[n] = (c.dev.reg[n] & ~mask) | (value & mask);
+    return n === 0x3A ? c.dev.get(n) : c.dev.reg[n];
+  }
+  setAccelerometerRange(r) { this.reg(0x1C, 0x18, (Math.trunc(r) & 3) << 3); }
+  getAccelerometerRange() { return (this.reg(0x1C) >> 3) & 3; }
+  setGyroRange(r) { this.reg(0x1B, 0x18, (Math.trunc(r) & 3) << 3); }
+  getGyroRange() { return (this.reg(0x1B) >> 3) & 3; }
+  setFilterBandwidth(b) { this.reg(0x1A, 0x07, Math.trunc(b) & 7); }
+  getFilterBandwidth() { return this.reg(0x1A) & 7; }
+  setSampleRateDivisor(n) { this.reg(0x19, 0xFF, Math.trunc(n) & 255); }
+  getSampleRateDivisor() { return this.reg(0x19); }
+  setHighPassFilter() {}
+  enableSleep(on) { this.reg(0x6B, 0x40, on ? 0x40 : 0); return true; }
+  setMotionDetectionThreshold(n) { this.reg(0x1F, 0xFF, Math.trunc(n) & 255); }
+  setMotionDetectionDuration(n) { this.reg(0x20, 0xFF, Math.trunc(n) & 255); }
+  setInterruptPinLatch(on) { this.reg(0x37, 0x20, on ? 0x20 : 0); }
+  setInterruptPinPolarity(low) { this.reg(0x37, 0x80, low ? 0x80 : 0); }
+  setMotionInterrupt(on) { this.reg(0x38, 0x40, on ? 0x40 : 0); }
+  getMotionInterruptStatus() { return !!(this.reg(0x3A) & 0x40); }
+  // Acceleration in m/s², rotation in radians a second, temperature in °C, in the steps
+  // the 16 bits of the chip can tell apart.
+  getEvent(a, g, temp) {
+    const A = unbox(a), G = unbox(g), T = unbox(temp);
+    const c = this.chip();
+    this.rt.wire.cost(15);
+    const m = c && !c.dev.asleep ? c.dev.measure() : { a: [0, 0, 0], g: [0, 0, 0], temp: 0 };
+    const al = c ? SENS.ACCEL_LSB[c.dev.accelRange] : 16384, gl = c ? SENS.GYRO_LSB[c.dev.gyroRange] : 131;
+    const stamp = Math.floor(this.rt.t / 1000);
+    if (A && A.acceleration) { ['x', 'y', 'z'].forEach((k, i) => { A.acceleration[k] = (Math.round(m.a[i] * al) / al) * 9.80665; }); A.timestamp = stamp; }
+    if (G && G.gyro) { ['x', 'y', 'z'].forEach((k, i) => { G.gyro[k] = ((Math.round(m.g[i] * gl) / gl) * Math.PI) / 180; }); G.timestamp = stamp; }
+    if (T && 'temperature' in T) { T.temperature = Math.round(m.temp * 340) / 340; T.timestamp = stamp; }
+    return !!c;
+  }
+}
+
+class Adafruit_BME280 {
+  constructor(rt) { this.rt = rt; this.addr = 0x77; this.begun = false; }
+  chip() {
+    if (!this.begun) { this.rt.host.warn('bme-begin', 'The BME280 was read before bme.begin() was called, so the reading is NaN.'); return null; }
+    return this.rt.wire.chip(this.addr, 'bme280', 'the BME280', `The address in bme.begin(0x${this.addr.toString(16).toUpperCase()}) must be the one of the part; most modules use 0x76.`);
+  }
+  begin(addr) {
+    const rt = this.rt;
+    this.addr = addr === undefined ? 0x77 : Math.trunc(addr);
+    rt.wire.begin();
+    this.begun = true;
+    rt.t += 12000;
+    const c = this.chip();
+    if (!c) return false;
+    c.dev.reset();
+    c.dev.ctrlHum = 5; c.dev.ctrlMeas = 0xB7;       // 16 samples for each value, measuring all the time
+    return true;
+  }
+  value(key, digits) {
+    const c = this.chip();
+    this.rt.wire.cost(8);
+    if (!c) return NaN;
+    const k = Math.pow(10, digits);
+    return Math.round(c.dev.measure()[key] * k) / k;
+  }
+  readTemperature() { return this.value('t', 2); }
+  readPressure() { return this.value('p', 1); }
+  readHumidity() { return this.value('h', 2); }
+  readAltitude(seaLevel) { return SENS.altitude(this.readPressure(), seaLevel === undefined ? 1013.25 : Number(seaLevel)); }
+  seaLevelForAltitude(altitude, atmospheric) { return atmospheric / Math.pow(1 - altitude / 44330, 5.255); }
+  sensorID() { return this.chip() ? 0x60 : 0; }
+  takeForcedMeasurement() { return !!this.chip(); }
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const two = (n) => String(n).padStart(2, '0');
+
+// A date and a time of day, as RTClib has it. It is a value: nothing changes one once it is made.
+class DateTime {
+  // nothing: 1 January 2000. One number: seconds since 1970. Two texts: __DATE__ and __TIME__. Otherwise year, month, day, hour, minute, second.
+  constructor(rt, a, b, c, d, e, f) {
+    const n = (x) => Math.trunc(Number(x) || 0);
+    if (a === undefined) this.ms = SENS.Y2K;
+    else if (typeof a === 'object' && a && 'ms' in a) this.ms = a.ms;
+    else if (typeof a === 'string' || (a && typeof a === 'object')) {
+      const date = /^(\w{3})\s+(\d+)\s+(\d+)/.exec(cstr(a)), time = /^(\d+):(\d+):(\d+)/.exec(cstr(b));
+      const mo = date ? Math.max(0, MONTHS.indexOf(date[1])) + 1 : 1;
+      this.ms = date ? SENS.stampOf(n(date[3]), mo, n(date[2]), time ? n(time[1]) : 0, time ? n(time[2]) : 0, time ? n(time[3]) : 0) : SENS.Y2K;
+    } else if (b === undefined) this.ms = n(a) * 1000;
+    else this.ms = SENS.stampOf(n(a) < 100 ? 2000 + n(a) : n(a), n(b), n(c), n(d), n(e), n(f));
+    this.f = SENS.fields(this.ms);
+  }
+  static at(ms) { return new DateTime(null, { ms: Math.floor(ms / 1000) * 1000 }); }
+  year() { return this.f.y; }
+  month() { return this.f.mo; }
+  day() { return this.f.d; }
+  hour() { return this.f.h; }
+  minute() { return this.f.mi; }
+  second() { return this.f.s; }
+  dayOfTheWeek() { return this.f.dow; }
+  twelveHour() { return this.f.h % 12 || 12; }
+  isPM() { return this.f.h >= 12 ? 1 : 0; }
+  unixtime() { return Math.floor(this.ms / 1000); }
+  secondstime() { return Math.floor((this.ms - SENS.Y2K) / 1000); }
+  isValid() { return this.f.y >= 2000 && this.f.y < 2100; }
+  timestamp(kind) {
+    const f = this.f, date = `${f.y}-${two(f.mo)}-${two(f.d)}`, time = `${two(f.h)}:${two(f.mi)}:${two(f.s)}`;
+    return kind === 1 ? time : kind === 2 ? date : `${date}T${time}`;
+  }
+  // Fills a pattern such as "DD.MM.YYYY hh:mm:ss" in place and returns the text.
+  toString(buffer) {
+    const f = this.f, ap = /AP|ap/.test(cstr(buffer));
+    const text = cstr(buffer).replace(/YYYY|YY|MMM|MM|DDD|DD|hh|mm|ss|AP|ap/g, (k) => ({
+      YYYY: String(f.y), YY: two(f.y % 100), MMM: MONTHS[f.mo - 1], MM: two(f.mo), DDD: WEEKDAYS[f.dow], DD: two(f.d),
+      hh: two(ap ? this.twelveHour() : f.h), mm: two(f.mi), ss: two(f.s), AP: f.h >= 12 ? 'PM' : 'AM', ap: f.h >= 12 ? 'pm' : 'am',
+    })[k]);
+    if (buffer && typeof buffer === 'object' && 'length' in buffer) {
+      for (let i = 0; i < buffer.length; i++) buffer[i] = i < text.length && i < buffer.length - 1 ? text.charCodeAt(i) & 255 : 0;
+    }
+    return text;
+  }
+}
+
+class RTC_DS3231 {
+  constructor(rt) { this.rt = rt; this.begun = false; }
+  chip() {
+    if (!this.begun) { this.rt.host.warn('rtc-begin', 'The clock was used before rtc.begin() was called, so it answers nothing.'); return null; }
+    const c = this.rt.wire.chip(0x68, 'ds3231', 'the DS3231 clock', 'An MPU6050 on the same bus has to move to 0x69: wire its AD0 pin to 3V3.');
+    this.rt.wire.cost(3);
+    return c;
+  }
+  begin() {
+    this.rt.wire.begin();
+    this.begun = true;
+    return !!this.chip();
+  }
+  adjust(dt) { const c = this.chip(); if (c && dt) { c.dev.setTime(dt.ms, c.t); c.dev.clock.lost = false; } }
+  now() { const c = this.chip(); this.rt.wire.cost(7); return c ? DateTime.at(c.dev.now(c.t)) : new DateTime(null); }
+  lostPower() { const c = this.chip(); return c ? c.dev.clock.lost : false; }
+  getTemperature() { return this.chip() ? 25.25 : 0; }
+  // the square wave is picked by two bits; with the bit next to them set, the pin is an interrupt for the alarms
+  writeSqwPinMode(mode) { const c = this.chip(); if (c) c.dev.ctrl = (c.dev.ctrl & ~0x1C) | (Math.trunc(mode) & 0x1C); }
+  readSqwPinMode() { const c = this.chip(); if (!c) return 0x1C; return c.dev.ctrl & 0x04 ? 0x1C : c.dev.ctrl & 0x18; }
+  setAlarm1(dt, mode) {
+    const c = this.chip();
+    if (!c || !dt) return false;
+    if (!(c.dev.ctrl & 0x04)) { this.rt.host.warn('rtc-alarm-sqw', 'rtc.setAlarm1() did nothing: the SQW pin is set to a square wave. An alarm needs rtc.writeSqwPinMode(DS3231_OFF) first.'); return false; }
+    const bcd = (n) => (Math.floor(n / 10) << 4) | (n % 10), f = dt.f, day = mode & 0x10;
+    c.dev.alarm.set([bcd(f.s) | ((mode & 1) << 7), bcd(f.mi) | ((mode & 2) << 6), bcd(f.h) | ((mode & 4) << 5), (day ? f.dow || 7 : bcd(f.d)) | ((mode & 8) << 4) | (day << 2)], 0);
+    c.dev.ctrl |= 1;
+    return true;
+  }
+  setAlarm2(dt, mode) {
+    const c = this.chip();
+    if (!c || !dt) return false;
+    if (!(c.dev.ctrl & 0x04)) { this.rt.host.warn('rtc-alarm-sqw', 'rtc.setAlarm2() did nothing: the SQW pin is set to a square wave. An alarm needs rtc.writeSqwPinMode(DS3231_OFF) first.'); return false; }
+    const bcd = (n) => (Math.floor(n / 10) << 4) | (n % 10), f = dt.f, day = mode & 8;
+    c.dev.alarm.set([bcd(f.mi) | ((mode & 1) << 7), bcd(f.h) | ((mode & 2) << 6), (day ? f.dow || 7 : bcd(f.d)) | ((mode & 4) << 5) | (day << 3)], 4);
+    c.dev.ctrl |= 2;
+    return true;
+  }
+  disableAlarm(n) { const c = this.chip(); if (c) c.dev.ctrl &= ~((1 << (Math.trunc(n) - 1)) & 3); }
+  clearAlarm(n) { const c = this.chip(); if (c) { c.dev.frame(c.t); c.dev.flags &= ~(1 << (Math.trunc(n) - 1)); this.rt.changed(true); } }
+  alarmFired(n) { const c = this.chip(); if (!c) return false; c.dev.frame(c.t); return !!((c.dev.flags >> (Math.trunc(n) - 1)) & 1); }
+  enable32K() { const c = this.chip(); if (c) c.dev.en32k = true; }
+  disable32K() { const c = this.chip(); if (c) c.dev.en32k = false; }
+  isEnabled32K() { const c = this.chip(); return c ? c.dev.en32k : false; }
+}
+
+/* ------------------------------------------------------------------ */
+/* Keypad: rows and columns of keys                                   */
+/* ------------------------------------------------------------------ */
+
+const KEY_IDLE = 0, KEY_PRESSED = 1, KEY_HOLD = 2, KEY_RELEASED = 3;
+
+// The Keypad library. It finds a key the way the real one does: every column in turn is
+// pulled LOW for a moment while the rows, held HIGH by their pull-ups, are read. The key
+// that joins a row to that column shows as LOW. The pins do this on the bench, so the
+// Scope shows the scan and a sketch that scans by hand reads the same.
+class Keypad {
+  constructor(rt, map, rowPins, colPins, rows, cols) {
+    this.rt = rt;
+    this.nr = Math.max(0, Math.trunc(rows) || 0);
+    this.nc = Math.max(0, Math.trunc(cols) || 0);
+    this.map = map;
+    const pins = (a, n) => (a && typeof a === 'object' && 'length' in a ? Array.from(a).slice(0, n).map((x) => Math.trunc(x)) : []);
+    this.rowPins = pins(rowPins, this.nr);
+    this.colPins = pins(colPins, this.nc);
+    this.debounce = 10; this.holdTime = 500;         // milliseconds
+    this.lastScan = -Infinity;
+    this.key = 0; this.state = KEY_IDLE; this.changed = false; this.holdAt = 0;
+    this.listener = null;
+    this.ready = false;
+  }
+  // what is printed on the key in row r, column c: a list of rows, or one list for all
+  charAt(r, c) {
+    const m = this.map;
+    if (!m || typeof m !== 'object') return 0;
+    const row = m[r];
+    const v = row !== null && typeof row === 'object' ? row[c] : m[r * this.nc + c];
+    return typeof v === 'string' ? v.charCodeAt(0) || 0 : Math.trunc(v) || 0;
+  }
+  // One pass over the columns. Returns the first key that is down, or 0.
+  scan() {
+    const rt = this.rt, F = rt.f;
+    if (!this.ready) {
+      this.ready = true;
+      if (this.rowPins.length < this.nr || this.colPins.length < this.nc) rt.host.warn('keypad-pins', `The keypad was made for ${this.nr} rows and ${this.nc} columns, but its pin arrays hold ${this.rowPins.length} and ${this.colPins.length} numbers.`);
+    }
+    for (const r of this.rowPins) if (!rt.pins[r] || rt.pins[r].mode !== 'pu') F.pinMode(r, 5);
+    let found = 0;
+    this.colPins.forEach((pin, c) => {
+      F.pinMode(pin, 3);
+      F.digitalWrite(pin, 0);
+      this.rowPins.forEach((r, i) => { if (!found && rt.pins[r] && !F.digitalRead(r)) found = this.charAt(i, c); });
+      F.digitalWrite(pin, 1);
+      F.pinMode(pin, 1);
+    });
+    rt.t += 40;
+    return found;
+  }
+  *to(state) {
+    this.state = state;
+    this.changed = true;
+    if (this.listener) yield* this.listener(this.key);
+  }
+  // Looks at the keys, at most once in every debounce time, and moves the one key it
+  // follows through IDLE, PRESSED, HOLD and RELEASED.
+  *update() {
+    const now = this.rt.t / 1000;
+    if (now - this.lastScan < this.debounce) return false;
+    this.lastScan = now;
+    this.changed = false;
+    const cur = this.scan();
+    switch (this.state) {
+      case KEY_IDLE: if (cur) { this.key = cur; this.holdAt = now + this.holdTime; yield* this.to(KEY_PRESSED); } break;
+      case KEY_PRESSED:
+        if (cur !== this.key) yield* this.to(KEY_RELEASED);
+        else if (now >= this.holdAt) yield* this.to(KEY_HOLD);
+        break;
+      case KEY_HOLD: if (cur !== this.key) yield* this.to(KEY_RELEASED); break;
+      default: yield* this.to(KEY_IDLE);
+    }
+    return this.changed;
+  }
+  *getKey() { return (yield* this.update()) && this.state === KEY_PRESSED ? this.key : 0; }
+  *getKeys() { return yield* this.update(); }
+  *waitForKey() {
+    for (;;) {
+      const k = yield* this.getKey();
+      if (k) return k;
+      yield* this.rt.sleepUntil(this.rt.t + 1000);
+    }
+  }
+  getState() { return this.state; }
+  keyStateChanged() { return this.changed; }
+  isPressed(ch) { return this.changed && this.state === KEY_PRESSED && this.key === (typeof ch === 'string' ? ch.charCodeAt(0) : Math.trunc(ch)); }
+  setDebounceTime(ms) { this.debounce = Math.max(1, Math.trunc(ms) || 0); }
+  setHoldTime(ms) { this.holdTime = Math.max(0, Math.trunc(ms) || 0); }
+  addEventListener(fn) { this.listener = typeof fn === 'function' ? fn : null; }
+}
+
+/* ------------------------------------------------------------------ */
+/* TM1637: four 7-segment digits on two wires                         */
+/* ------------------------------------------------------------------ */
+
+// which segments make a digit: bit 0 is segment A, bit 6 is G
+const TM_DIGITS = [0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F, 0x77, 0x7C, 0x39, 0x5E, 0x79, 0x71];
+
+// The TM1637Display library. What it sends is kept as the picture in the chip: a byte of
+// segments for every digit and a brightness. The part looks at the wiring and shows it.
+class TM1637Display {
+  constructor(rt, clk, dio, bitDelay) {
+    this.rt = rt;
+    this.clk = clk === undefined ? -1 : Math.trunc(clk);
+    this.dio = dio === undefined ? -1 : Math.trunc(dio);
+    this.bitDelay = bitDelay === undefined ? 100 : Math.max(1, Number(bitDelay) || 100);
+    this.level = 7; this.lit = true;            // what setBrightness() last asked for
+    this.m = { kind: 'tm1637', seg: new Uint8Array(6), bright: 7, on: false, seq: 0 };
+    rt.tms.push(this);
+    // both lines are let go: the resistors of the module hold them HIGH
+    for (const n of [this.clk, this.dio]) { const p = rt.pins[n]; if (p) { if (!p.used) { p.used = true; rt.used.push(n); } p.mode = 'in'; p.pwm = null; } }
+    rt.changed(true);
+  }
+  setBrightness(level, on) { this.level = Math.trunc(level) & 7; this.lit = on === undefined ? true : !!on; }
+  encodeDigit(d) { return TM_DIGITS[Math.trunc(d) & 15]; }
+  setSegments(data, length, pos) {
+    const rt = this.rt, m = this.m;
+    pos = pos === undefined ? 0 : Math.trunc(pos);
+    const n = length === undefined ? 4 : Math.trunc(length);
+    for (let i = 0; i < n; i++) if (pos + i >= 0 && pos + i < m.seg.length) m.seg[pos + i] = (data && data[i]) & 255;
+    m.bright = this.level; m.on = this.lit;
+    m.seq++;
+    // three commands and the bytes of the digits, nine clock pulses each
+    rt.t += (3 + Math.max(0, n)) * 9 * 2 * this.bitDelay + 6 * this.bitDelay;
+    if (!rt.pins[this.clk] || !rt.pins[this.dio]) rt.host.warn(`tm-pins-${this.clk}-${this.dio}`, `TM1637Display display(${this.clk}, ${this.dio}) names a pin this board does not have.`);
+    else if (!rt.host.partsOn('tm1637', 'CLK', this.clk).length) {
+      rt.host.warn(`tm-missing-${this.clk}`, `The sketch sends digits to a display on GPIO${this.clk}, but no powered 4-digit display has its CLK pin there. Check VCC, GND, CLK to GPIO${this.clk} and DIO to GPIO${this.dio}.`);
+    }
+  }
+  clear() { this.setSegments([0, 0, 0, 0]); }
+  showNumberDec(num, zero, length, pos) { this.showNumberDecEx(num, 0, zero, length, pos); }
+  showNumberDecEx(num, dots, zero, length, pos) { this.showBase(num < 0 ? -10 : 10, Math.abs(Math.trunc(num) || 0), dots, zero, length, pos); }
+  showNumberHexEx(num, dots, zero, length, pos) { this.showBase(16, Math.trunc(num) & 0xFFFF, dots, zero, length, pos); }
+  showBase(base, num, dots, zero, length, pos) {
+    let negative = false;
+    if (base < 0) { base = -base; negative = true; }
+    length = length === undefined ? 4 : Math.max(0, Math.min(4, Math.trunc(length)));
+    dots = Math.trunc(dots) || 0;
+    const digits = [0, 0, 0, 0];
+    if (num === 0 && !zero) digits[length - 1] = TM_DIGITS[0];
+    else {
+      for (let i = length - 1; i >= 0; i--) {
+        const digit = num % base;
+        digits[i] = digit === 0 && num === 0 && !zero ? 0 : TM_DIGITS[digit];
+        if (digit === 0 && num === 0 && negative) { digits[i] = 0x40; negative = false; }
+        num = Math.trunc(num / base);
+      }
+    }
+    // a bit of `dots` for every digit, the highest for the first: 0x40 is the colon of a clock display
+    if (dots) for (let i = 0; i < 4; i++) { digits[i] |= dots & 0x80; dots <<= 1; }
+    this.setSegments(digits, length, pos);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Stepper: four coils, one after the other                           */
+/* ------------------------------------------------------------------ */
+
+const STEP_4 = [[1, 0, 1, 0], [0, 1, 1, 0], [0, 1, 0, 1], [1, 0, 0, 1]];
+const STEP_2 = [[0, 1], [1, 1], [1, 0], [0, 0]];
+
+// The Stepper library of Arduino. It only switches its pins in the right order and waits
+// in between; whether a motor follows is up to the motor on the bench.
+class Stepper {
+  constructor(rt, steps, p1, p2, p3, p4) {
+    this.rt = rt;
+    this.steps = Math.max(1, Math.trunc(steps) || 1);
+    this.pins = [p1, p2, p3, p4].filter((p) => p !== undefined).map((p) => Math.trunc(p));
+    this.delayUs = 0;
+    this.n = 0;
+    this.last = 0;
+    for (const p of this.pins) rt.f.pinMode(p, 3);
+  }
+  setSpeed(rpm) { rpm = Number(rpm); this.delayUs = rpm > 0 ? 60e6 / this.steps / rpm : 0; }
+  version() { return 5; }
+  *step(count) {
+    const rt = this.rt;
+    count = Math.trunc(count) || 0;
+    if (!this.delayUs && count) rt.host.warn('stepper-speed', 'step() was called before setSpeed(), so the steps follow each other with no pause at all. No motor turns that fast: call setSpeed() first, for example motor.setSpeed(10) for ten turns a minute.');
+    const table = this.pins.length === 2 ? STEP_2 : STEP_4;
+    for (let left = Math.abs(count); left > 0; left--) {
+      const due = this.last + this.delayUs;
+      if (rt.t < due) yield* rt.sleepUntil(due);
+      else if (rt.tick()) yield;
+      this.last = rt.t;
+      this.n = (this.n + (count > 0 ? 1 : this.steps - 1)) % this.steps;
+      table[this.n % 4].forEach((v, i) => { if (this.pins[i] !== undefined) rt.f.digitalWrite(this.pins[i], v); });
+    }
+  }
+}
+
+// AccelStepper: a stepper that speeds up and slows down, and does not hold the sketch up.
+// loop() calls run() as often as it can, and run() makes at most one step when one is due.
+// The arithmetic is the library's own (an approximation by David Austin that needs no
+// square root for every step), so speeds and step times are the ones of the real thing.
+const ACCEL_STEP4 = [0b0101, 0b0110, 0b1010, 0b1001];
+const ACCEL_STEP8 = [0b0001, 0b0101, 0b0100, 0b0110, 0b0010, 0b1010, 0b1000, 0b1001];
+const ACCEL_STEP2 = [0b10, 0b11, 0b01, 0b00];
+const ACCEL_STEP3 = [0b100, 0b001, 0b010];
+const ACCEL_STEP6 = [0b100, 0b101, 0b001, 0b011, 0b010, 0b110];
+class AccelStepper {
+  constructor(rt, kind, p1, p2, p3, p4, enable) {
+    this.rt = rt;
+    this.kind = kind === undefined ? 4 : Math.trunc(kind);
+    const count = { 1: 2, 2: 2, 3: 3, 4: 4, 6: 3, 8: 4 }[this.kind] || 0;
+    this.pins = [p1 === undefined ? 2 : p1, p2 === undefined ? 3 : p2, p3 === undefined ? 4 : p3, p4 === undefined ? 5 : p4].slice(0, count).map((p) => Math.trunc(p));
+    this.inverted = [false, false, false, false];
+    this.enablePin = -1; this.enableInverted = false;
+    this.pos = 0; this.target = 0;
+    this.v = 0;                 // steps a second, negative: anticlockwise
+    this.vmax = 0; this.a = 0;
+    this.interval = 0;          // microseconds between two steps; 0: standing
+    this.lastStep = 0;
+    this.pulse = 1;
+    this.n = 0; this.c0 = 0; this.cn = 0; this.cmin = 1;
+    this.cw = false;
+    if (!count) rt.host.warn('accel-kind', `AccelStepper(${this.kind}, ...) names no kind of motor this bench knows. For the 28BYJ-48 use AccelStepper::HALF4WIRE or AccelStepper::FULL4WIRE.`);
+    if (enable === undefined || enable) this.enableOutputs();
+    this.setAcceleration(1);
+    this.setMaxSpeed(1);
+  }
+  write(mask) {
+    this.pins.forEach((pin, i) => this.rt.f.digitalWrite(pin, ((mask >> i) & 1) ^ (this.inverted[i] ? 1 : 0)));
+  }
+  step(n) {
+    const at = (table) => table[((n % table.length) + table.length) % table.length];
+    switch (this.kind) {
+      case 1: {
+        // a driver with a step and a direction input: one short pulse for every step
+        const dir = this.cw ? 0b10 : 0;
+        this.write(dir); this.write(dir | 1);
+        this.rt.t += this.pulse;
+        this.write(dir);
+        break;
+      }
+      case 2: this.write(at(ACCEL_STEP2)); break;
+      case 3: this.write(at(ACCEL_STEP3)); break;
+      case 4: this.write(at(ACCEL_STEP4)); break;
+      case 6: this.write(at(ACCEL_STEP6)); break;
+      case 8: this.write(at(ACCEL_STEP8)); break;
+      default:
+    }
+  }
+  distanceToGo() { return this.target - this.pos; }
+  targetPosition() { return this.target; }
+  currentPosition() { return this.pos; }
+  setCurrentPosition(p) { this.target = this.pos = Math.trunc(p) || 0; this.n = 0; this.interval = 0; this.v = 0; }
+  speed() { return this.v; }
+  maxSpeed() { return this.vmax; }
+  acceleration() { return this.a; }
+  isRunning() { return !(this.v === 0 && this.target === this.pos); }
+  moveTo(p) {
+    p = Math.trunc(p) || 0;
+    if (this.target !== p) { this.target = p; this.compute(); }
+  }
+  move(d) { this.moveTo(this.pos + (Math.trunc(d) || 0)); }
+  // the time to the next step, from where the motor is on its ramp
+  compute() {
+    const dist = this.distanceToGo();
+    const toStop = Math.trunc((this.v * this.v) / (2 * this.a));
+    if (dist === 0 && toStop <= 1) { this.interval = 0; this.v = 0; this.n = 0; return; }
+    if (dist > 0) {
+      if (this.n > 0) { if (toStop >= dist || !this.cw) this.n = -toStop; }
+      else if (this.n < 0) { if (toStop < dist && this.cw) this.n = -this.n; }
+    } else if (dist < 0) {
+      if (this.n > 0) { if (toStop >= -dist || this.cw) this.n = -toStop; }
+      else if (this.n < 0) { if (toStop < -dist && !this.cw) this.n = -this.n; }
+    }
+    if (this.n === 0) { this.cn = this.c0; this.cw = dist > 0; }
+    else { this.cn -= (2 * this.cn) / (4 * this.n + 1); this.cn = Math.max(this.cn, this.cmin); }
+    this.n++;
+    this.interval = this.cn;
+    this.v = 1e6 / this.cn;
+    if (!this.cw) this.v = -this.v;
+  }
+  setMaxSpeed(v) {
+    v = Math.abs(Number(v) || 0);
+    if (!v || this.vmax === v) return;
+    this.vmax = v;
+    this.cmin = 1e6 / v;
+    if (this.n > 0) { this.n = Math.trunc((this.v * this.v) / (2 * this.a)); this.compute(); }
+  }
+  setAcceleration(a) {
+    a = Math.abs(Number(a) || 0);
+    if (!a || this.a === a) return;
+    this.n = this.a ? this.n * (this.a / a) : this.n;
+    this.c0 = 0.676 * Math.sqrt(2 / a) * 1e6;
+    this.a = a;
+    this.compute();
+  }
+  setSpeed(v) {
+    v = Number(v) || 0;
+    if (v === this.v) return;
+    if (Math.abs(v) > this.vmax) this.rt.host.warn('accel-max', `setSpeed(${v}) is more than the ${this.vmax} steps a second that setMaxSpeed() allows, so the motor goes ${this.vmax}. Call setMaxSpeed() first, with the larger number.`);
+    v = Math.max(-this.vmax, Math.min(this.vmax, v));
+    if (v === 0) this.interval = 0;
+    else { this.interval = Math.abs(1e6 / v); this.cw = v > 0; }
+    this.v = v;
+  }
+  // one step if one is due, at the speed that is set
+  runSpeed() {
+    if (!this.interval) return false;
+    const now = this.rt.t;
+    if (now - this.lastStep < this.interval) return false;
+    this.pos += this.cw ? 1 : -1;
+    this.step(this.pos);
+    this.lastStep = now;
+    return true;
+  }
+  run() {
+    if (this.runSpeed()) this.compute();
+    return this.v !== 0 || this.distanceToGo() !== 0;
+  }
+  runSpeedToPosition() {
+    if (this.target === this.pos) return false;
+    this.cw = this.target > this.pos;
+    return this.runSpeed();
+  }
+  // The two that wait. They sleep to the moment of the next step, where the library spins.
+  *runToPosition() {
+    const rt = this.rt;
+    while (this.run()) {
+      const due = this.lastStep + this.interval;
+      if (this.interval && rt.t < due) yield* rt.sleepUntil(due);
+      else if (rt.tick()) yield;
+    }
+  }
+  *runToNewPosition(p) { this.moveTo(p); yield* this.runToPosition(); }
+  stop() {
+    if (this.v === 0) return;
+    const toStop = Math.trunc((this.v * this.v) / (2 * this.a)) + 1;
+    this.move(this.v > 0 ? toStop : -toStop);
+  }
+  enableOutputs() {
+    for (const pin of this.pins) this.rt.f.pinMode(pin, 3);
+    if (this.enablePin >= 0) { this.rt.f.pinMode(this.enablePin, 3); this.rt.f.digitalWrite(this.enablePin, this.enableInverted ? 0 : 1); }
+  }
+  disableOutputs() {
+    this.write(0);
+    if (this.enablePin >= 0) { this.rt.f.pinMode(this.enablePin, 3); this.rt.f.digitalWrite(this.enablePin, this.enableInverted ? 1 : 0); }
+  }
+  setMinPulseWidth(us) { this.pulse = Math.max(0, Math.trunc(us) || 0); }
+  setEnablePin(pin) {
+    this.enablePin = pin === undefined || pin === 0xff ? -1 : Math.trunc(pin);
+    if (this.enablePin >= 0) { this.rt.f.pinMode(this.enablePin, 3); this.rt.f.digitalWrite(this.enablePin, this.enableInverted ? 0 : 1); }
+  }
+  // (direction, step, enable) for a driver, (pin1, pin2, pin3, pin4, enable) for coils
+  setPinsInverted(a, b, c, d, e) {
+    if (d === undefined && e === undefined) { this.inverted[0] = !!b; this.inverted[1] = !!a; this.enableInverted = !!c; }
+    else { this.inverted = [!!a, !!b, !!c, !!d]; this.enableInverted = !!e; }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* LedControl: MAX7219 LED matrices                                   */
+/* ------------------------------------------------------------------ */
+
+// The library clocks its 16 bits out through the three pins with digitalWrite(), as the
+// real one does, and the MAX7219 on the bench takes them in edge by edge. Device 0 is the
+// module wired to the board; the others follow it on its DOUT.
+const LC_DIGITS = [0x7E, 0x30, 0x6D, 0x79, 0x33, 0x5B, 0x5F, 0x70, 0x7F, 0x7B, 0x77, 0x1F, 0x0D, 0x3D, 0x4F, 0x47];
+const LC_CHARS = { '-': 0x01, ' ': 0x00, '_': 0x08, '.': 0x80, H: 0x37, h: 0x17, L: 0x0E, l: 0x0E, P: 0x67, p: 0x67, E: 0x4F, e: 0x4F, A: 0x77, a: 0x77, B: 0x1F, b: 0x1F, C: 0x4E, c: 0x0D, D: 0x3D, d: 0x3D, F: 0x47, f: 0x47 };
+
+class LedControl {
+  constructor(rt, data, clk, cs, count) {
+    this.rt = rt;
+    this.data = data === undefined ? -1 : Math.trunc(data);
+    this.clk = clk === undefined ? -1 : Math.trunc(clk);
+    this.cs = cs === undefined ? -1 : Math.trunc(cs);
+    this.count = Math.max(1, Math.min(8, count === undefined ? 1 : Math.trunc(count) || 1));
+    this.status = new Uint8Array(64);
+    this.checked = false;
+    if (![this.data, this.clk, this.cs].every((n) => rt.pins[n])) {
+      rt.host.warn('lc-pins', `LedControl(${this.data}, ${this.clk}, ${this.cs}, ...) names a pin this board does not have. The three numbers are the GPIOs of DIN, CLK and CS.`);
+      this.dead = true;
+      return;
+    }
+    for (const n of [this.data, this.clk, this.cs]) rt.f.pinMode(n, 3);
+    rt.f.digitalWrite(this.cs, 1);
+    // every chip wakes up the same way: test off, all eight rows, no digit decoding, dark, asleep
+    for (let i = 0; i < this.count; i++) {
+      this.send(i, 15, 0);
+      this.send(i, 11, 7);
+      this.send(i, 9, 0);
+      for (let r = 0; r < 8; r++) this.send(i, r + 1, 0);
+      this.send(i, 12, 0);
+    }
+  }
+  // One register of one device. The other devices of the chain get a "nothing" in passing.
+  send(addr, op, value) {
+    if (this.dead) return;
+    const rt = this.rt, F = rt.f;
+    F.digitalWrite(this.cs, 0);
+    for (let i = this.count - 1; i >= 0; i--) {
+      F.shiftOut(this.data, this.clk, 1, i === addr ? op : 0);
+      F.shiftOut(this.data, this.clk, 1, i === addr ? value : 0);
+    }
+    F.digitalWrite(this.cs, 1);
+    rt.t += 30 * this.count;
+  }
+  // called by what the sketch asks for, so that a missing display is told once
+  ok(addr) {
+    if (this.dead) return false;
+    if (!this.checked) {
+      this.checked = true;
+      if (!this.rt.host.partsOn('max7219', 'CLK', this.clk).length) {
+        this.rt.host.warn(`lc-missing-${this.clk}`, `The sketch sends to an LED matrix on GPIO${this.clk}, but no powered MAX7219 has its CLK pin there. Check VCC to VIN, GND, DIN to GPIO${this.data}, CLK to GPIO${this.clk} and CS to GPIO${this.cs}.`);
+      }
+    }
+    addr = Math.trunc(addr);
+    return addr >= 0 && addr < this.count;
+  }
+  getDeviceCount() { return this.count; }
+  shutdown(addr, off) { if (this.ok(addr)) this.send(Math.trunc(addr), 12, off ? 0 : 1); }
+  setScanLimit(addr, limit) { limit = Math.trunc(limit); if (this.ok(addr) && limit >= 0 && limit < 8) this.send(Math.trunc(addr), 11, limit); }
+  setIntensity(addr, level) { level = Math.trunc(level); if (this.ok(addr) && level >= 0 && level < 16) this.send(Math.trunc(addr), 10, level); }
+  clearDisplay(addr) {
+    if (!this.ok(addr)) return;
+    addr = Math.trunc(addr);
+    for (let r = 0; r < 8; r++) { this.status[addr * 8 + r] = 0; this.send(addr, r + 1, 0); }
+  }
+  setLed(addr, row, col, on) {
+    row = Math.trunc(row); col = Math.trunc(col);
+    if (!this.ok(addr) || row < 0 || row > 7 || col < 0 || col > 7) return;
+    addr = Math.trunc(addr);
+    const at = addr * 8 + row, bit = 0x80 >> col;
+    this.status[at] = on ? this.status[at] | bit : this.status[at] & ~bit;
+    this.send(addr, row + 1, this.status[at]);
+  }
+  setRow(addr, row, value) {
+    row = Math.trunc(row);
+    if (!this.ok(addr) || row < 0 || row > 7) return;
+    addr = Math.trunc(addr);
+    this.status[addr * 8 + row] = value & 255;
+    this.send(addr, row + 1, value & 255);
+  }
+  setColumn(addr, col, value) {
+    col = Math.trunc(col);
+    if (!this.ok(addr) || col < 0 || col > 7) return;
+    for (let row = 0; row < 8; row++) this.setLed(addr, row, col, (value >> (7 - row)) & 1);
+  }
+  setDigit(addr, digit, value, dp) {
+    value = Math.trunc(value);
+    if (value < 0 || value > 15) return;
+    this.setRow(addr, digit, LC_DIGITS[value] | (dp ? 0x80 : 0));
+  }
+  setChar(addr, digit, ch, dp) {
+    const c = typeof ch === 'number' ? String.fromCharCode(ch) : String(ch)[0] || ' ';
+    const seg = c >= '0' && c <= '9' ? LC_DIGITS[Number(c)] : LC_CHARS[c] || 0;
+    this.setRow(addr, digit, seg | (dp ? 0x80 : 0));
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* IRremote: receiving and sending remote control codes                */
+/* ------------------------------------------------------------------ */
+
+// The receiver part pulls its OUT pin low while infrared light flashes, and it keeps the
+// times of what it saw. The library reads a code out of those times (irCode in sensors.js),
+// as the real one does out of what its timer measured: times that fit no protocol give
+// UNKNOWN and a hash. Both ways of writing a sketch work: IRrecv with decode_results, and
+// the IrReceiver object of version 3 and later.
+// Sending is a GPIO that flashes at the carrier frequency for every mark; the bench hands
+// that on to the IR LEDs it lights, and from there to every receiver.
+const IR_UNKNOWN = 0;
+const IR_REPEAT = 0xFFFFFFFF;        // what the old library reports while a key is held
+const IR_FLAGS = { REPEAT: 1, AUTO_REPEAT: 2, PARITY_FAILED: 4, TOGGLE: 8, OVERFLOW: 0x40, MSB_FIRST: 0x80 };
+const IR_SEND_PIN = 4;               // where the library sends when a sketch names no pin
+const IR_TICK = 50;                  // rawbuf counts in steps of 50 µs
+const irHex = (n) => '0x' + (Number(n) || 0).toString(16).toUpperCase();
+const irById = (id) => Object.keys(PG.sensors.irCode.PROTOCOLS).find((k) => PG.sensors.irCode.PROTOCOLS[k].id === id) || null;
+const irName = (id) => { const k = irById(id); return k ? PG.sensors.irCode.PROTOCOLS[k].name : 'UNKNOWN'; };
+
+class IRrecv {
+  constructor(rt, pin) {
+    this.rt = rt;
+    this.pin = pin === undefined ? -1 : Math.trunc(pin);
+    this.on = false;
+    this.since = 0;                  // bench time: frames that began before this are not for the sketch
+    this.seen = new Map();           // receiver part -> the number of the last frame taken from it
+    this.cur = null;                 // the frame decode() handed out and resume() has not let go
+    this.again = 0;
+    this.prev = null;                // the code before this one: a repeat is told by it
+    this.decodedIRData = { protocol: 0, address: 0, command: 0, extra: 0, numberOfBits: 0, flags: 0, decodedRawData: 0 };
+    this.results = LIB_STRUCTS.decode_results();
+  }
+  begin(pin) { if (pin !== undefined) this.pin = Math.trunc(pin); this.enableIRIn(); }
+  enableIRIn() {
+    const rt = this.rt;
+    const p = rt.pin(this.pin, 'the IR receiver');
+    if (!p) return;
+    rt.f.pinMode(this.pin, 1);
+    this.start();
+  }
+  start() { this.on = true; this.cur = null; this.since = this.rt.host.benchTime(); }
+  stop() { this.on = false; }
+  disableIRIn() { this.on = false; }
+  end() { this.on = false; }
+  blink13() {}
+  isIdle() { return !this.reading(); }
+  resume() { this.cur = null; this.again = 0; this.since = Math.max(this.since, this.rt.host.benchTime()); }
+  receivers() { return this.rt.host.partsOn('irrecv', 'OUT', this.pin); }
+  reading() { return this.receivers().some((part) => !!this.rt.host.stateOf(part).open); }
+  // The next frame that is over by now, from any receiver whose OUT is on the pin.
+  take() {
+    const rt = this.rt, now = rt.host.benchTime();
+    const parts = this.receivers();
+    if (!parts.length) {
+      rt.host.warn(`ir-missing-${this.pin}`, `The sketch listens for a remote control on GPIO${this.pin}, but no powered IR receiver has its OUT pin there. Check VCC to 3V3, GND, and OUT to GPIO${this.pin}.`);
+      return null;
+    }
+    let best = null;
+    for (const part of parts) {
+      const s = rt.host.stateOf(part);
+      PG.parts.DEFS.irrecv.close(s, now);
+      for (const f of s.frames) {
+        if (f.n <= (this.seen.get(part.id) || 0)) continue;
+        // what came while the sketch was not listening is gone
+        if (f.t0 < this.since) { this.seen.set(part.id, f.n); continue; }
+        if (!best || f.t0 < best.f.t0) best = { f, part };
+      }
+    }
+    if (!best) return null;
+    this.seen.set(best.part.id, best.f.n);
+    return best.f;
+  }
+  decode(results) {
+    const rt = this.rt;
+    if (!this.on) {
+      rt.host.warn('ir-begin', 'decode() was called before the receiver was started. Call IrReceiver.begin(pin) or irrecv.enableIRIn() in setup().');
+      return false;
+    }
+    if (this.cur) {
+      // not let go with resume(): the receiver stands still and has the same frame again
+      if (++this.again === 3) rt.host.warn('ir-resume', 'decode() gave a code, and resume() was never called after it. The receiver stops after every code until resume() lets it listen again, so the sketch gets the same code over and over.');
+    } else {
+      const fr = this.take();
+      if (!fr) return false;
+      this.cur = fr;
+      this.read(fr);
+    }
+    const d = this.decodedIRData;
+    const r = unbox(results) || this.results;
+    const fr = this.cur, f = this.frame;
+    r.decode_type = d.protocol;
+    r.value = !f ? d.decodedRawData : f.short ? IR_REPEAT : PG.sensors.irCode.value(f);
+    // the old library did not count the start bits of RC5 and RC6
+    r.bits = d.numberOfBits - (!f ? 0 : f.protocol === 'rc5' ? 2 : f.protocol === 'rc6' ? 1 : 0);
+    r.address = d.address; r.command = d.command;
+    r.isRepeat = !!(d.flags & IR_FLAGS.REPEAT);
+    r.rawlen = fr.raw.length + 1;
+    r.rawbuf = Uint16Array.from([0, ...fr.raw.map((us) => Math.round(us / IR_TICK))]);
+    r.overflow = !!fr.overflow;
+    return true;
+  }
+  // Works out the code of a frame from its times, and whether it is the one before again.
+  read(fr) {
+    const C = PG.sensors.irCode, d = this.decodedIRData, prev = this.prev;
+    const f = C.decode(fr.raw);
+    this.frame = f;
+    d.extra = 0;
+    d.flags = fr.overflow ? IR_FLAGS.OVERFLOW : 0;
+    if (!f) {
+      d.protocol = IR_UNKNOWN; d.address = 0; d.command = 0;
+      d.numberOfBits = (fr.raw.length + 1) >> 1;
+      d.decodedRawData = C.hash(fr.raw);
+      this.prev = null;
+      return;
+    }
+    const gap = prev ? fr.t0 - prev.t1 : Infinity;
+    if (f.short) {
+      // "still down": it carries no code, so it stands for the one before
+      const of = prev && gap < 200000 && (prev.protocol === 'nec' || prev.protocol === 'onkyo' || prev.protocol === 'lg') ? prev : { protocol: 'nec', address: 0, command: 0 };
+      d.protocol = C.PROTOCOLS[of.protocol].id; d.address = of.address; d.command = of.command;
+      d.numberOfBits = 0; d.decodedRawData = 0; d.flags |= IR_FLAGS.REPEAT;
+      if (prev) prev.t1 = fr.t1;
+      return;
+    }
+    d.protocol = C.PROTOCOLS[f.protocol].id;
+    d.address = f.address; d.command = f.command; d.extra = f.extra || 0;
+    d.numberOfBits = f.bits;
+    d.decodedRawData = C.rawData(f);
+    const same = prev && prev.protocol === f.protocol && prev.address === f.address && prev.command === f.command && prev.toggle === f.toggle;
+    if (f.repeat || (same && gap < C.PROTOCOLS[f.protocol].period)) d.flags |= IR_FLAGS.REPEAT;
+    if (f.parity) d.flags |= IR_FLAGS.PARITY_FAILED;
+    if (f.toggle) d.flags |= IR_FLAGS.TOGGLE;
+    if (f.msb) d.flags |= IR_FLAGS.MSB_FIRST;
+    this.prev = { protocol: f.protocol, address: f.address, command: f.command, toggle: f.toggle, t1: fr.t1 };
+  }
+  getProtocolString() { return irName(this.decodedIRData.protocol); }
+  line() {
+    const d = this.decodedIRData;
+    if (d.protocol === IR_UNKNOWN) return `Protocol=UNKNOWN Hash=${irHex(d.decodedRawData)} ${d.numberOfBits} bits (incl. gap and start) received`;
+    let out = `Protocol=${irName(d.protocol)} Address=${irHex(d.address)}, Command=${irHex(d.command)}`;
+    if (d.extra) out += `, Extra=${irHex(d.extra)}`;
+    if (d.flags & IR_FLAGS.PARITY_FAILED) out += ', Parity fail';
+    if (d.flags & IR_FLAGS.TOGGLE) out += ', Toggle=1';
+    if (d.flags & IR_FLAGS.REPEAT) out += ', Repeat';
+    if (d.numberOfBits) out += `, Raw-Data=${irHex(d.decodedRawData)}, ${d.numberOfBits} bits, ${d.flags & IR_FLAGS.MSB_FIRST ? 'MSB' : 'LSB'} first`;
+    return out;
+  }
+  printIRResultShort() { this.rt.serial.println(this.line()); }
+  printIRResultMinimal() { const d = this.decodedIRData; this.rt.serial.print(`P=${d.protocol} A=${irHex(d.address)} C=${irHex(d.command)}${d.flags & IR_FLAGS.REPEAT ? ' R' : ''}`); }
+  // how a sketch would send the same code
+  usage() {
+    const d = this.decodedIRData, k = irById(d.protocol);
+    if (!k) return `IrSender.sendRaw(rawData, ${this.cur ? this.cur.raw.length : 0}, 38);`;
+    const fn = { nec: 'sendNEC', onkyo: 'sendOnkyo', samsung: 'sendSamsung', lg: 'sendLG', jvc: 'sendJVC', panasonic: 'sendPanasonic', kaseikyo: 'sendKaseikyo', sony: 'sendSony', rc5: 'sendRC5', rc6: 'sendRC6' }[k];
+    const tail = k === 'sony' ? `, ${d.numberOfBits || 12}` : k === 'kaseikyo' ? `, ${irHex(d.extra)}` : '';
+    return `IrSender.${fn}(${irHex(d.address)}, ${irHex(d.command)}, <numberOfRepeats>${tail});`;
+  }
+  printIRSendUsage() { this.rt.serial.println('Send with: ' + this.usage()); }
+  // the times themselves, mark and space in turn
+  printIRResultRawFormatted(out, micros) {
+    const raw = this.cur ? this.cur.raw : [];
+    const unit = micros === false || micros === 0 ? IR_TICK : 1;
+    const ser = this.rt.serial;
+    ser.println(`rawData[${raw.length + 1}]:`);
+    for (let i = 0; i < raw.length; i += 2) {
+      const cell = (v, sign) => (sign + Math.round(v / unit)).padStart(6, ' ');
+      ser.print(cell(raw[i], '+') + (i + 1 < raw.length ? ',' + cell(raw[i + 1], '-') : ''));
+      ser.print((i / 2) % 4 === 3 || i + 2 >= raw.length ? '\n' : '  ');
+    }
+  }
+  compensateAndPrintIRResultAsCArray(out, micros) {
+    const raw = this.cur ? this.cur.raw : [];
+    const ticks = micros === false || micros === 0;
+    this.rt.serial.println(`${ticks ? 'uint8_t rawTicks' : 'uint16_t rawData'}[${raw.length}] = {${raw.map((us) => (ticks ? Math.round(us / IR_TICK) : Math.round(us / 10) * 10)).join(',')}};  // ${this.line()}`);
+  }
+  printIRResultAsCVariables() {
+    const d = this.decodedIRData;
+    if (d.protocol === IR_UNKNOWN) return;
+    const ser = this.rt.serial;
+    ser.println(`uint16_t address = ${irHex(d.address)};`);
+    ser.println(`uint16_t command = ${irHex(d.command)};`);
+    ser.println(`uint64_t rawData = ${irHex(d.decodedRawData)};`);
+  }
+}
+
+class IRsend {
+  constructor(rt, pin) {
+    this.rt = rt;
+    this.pin = pin === undefined ? IR_SEND_PIN : Math.trunc(pin);
+    this.khz = 38;
+    this.ready = false;
+    this.toggle = 0;
+    this.checked = false;
+  }
+  // begin(), begin(pin) and begin(pin, ENABLE_LED_FEEDBACK, feedbackPin)
+  begin(pin) { if (typeof pin === 'number') this.pin = Math.trunc(pin); this.setup(); }
+  setSendPin(pin) { this.pin = Math.trunc(pin); this.ready = false; }
+  setup() {
+    const rt = this.rt;
+    if (!rt.pin(this.pin, 'the IR LED')) return false;
+    if (!this.ready) { rt.f.pinMode(this.pin, 3); rt.f.digitalWrite(this.pin, 0); this.ready = true; }
+    return true;
+  }
+  enableIROut(khz) { this.khz = Math.max(1, Number(khz) || 38); this.setup(); }
+  // The pin flashes at the carrier frequency, a third of the time on, or rests LOW.
+  light(on) {
+    const rt = this.rt, p = rt.pins[this.pin];
+    if (on) {
+      p.pwm = { freq: this.khz * 1000, res: 8, duty: 0.33, raw: 84, ir: true };
+      p.mode = 'out'; p.dac = null;
+      if (!rt.pwmPins.includes(this.pin)) rt.pwmPins.push(this.pin);
+    } else { p.pwm = null; p.level = 0; }
+    rt.changed(true);
+  }
+  *mark(us) {
+    if (!this.setup()) return;
+    this.light(true);
+    yield* this.rt.sleepUntil(this.rt.t + Math.max(0, Number(us) || 0));
+    this.light(false);
+    if (!this.checked) {
+      this.checked = true;
+      if (!this.rt.host.irLeds(this.pin)) this.rt.host.warn(`ir-noled-${this.pin}`, `The sketch sends infrared on GPIO${this.pin}, but no IR LED lights up from that pin. Wire GPIO${this.pin} through a resistor (100 Ω) to the long leg of an IR LED, and its short leg to GND.`);
+    }
+  }
+  *space(us) { yield* this.rt.sleepUntil(this.rt.t + Math.max(0, Number(us) || 0)); }
+  *raw(list, khz) {
+    this.enableIROut(khz);
+    for (let i = 0; i < list.length; i++) { if (i % 2 === 0) yield* this.mark(list[i]); else yield* this.space(list[i]); }
+  }
+  // sendRaw(times, count, kHz): marks and spaces of the sketch's own making, in microseconds
+  *sendRaw(buffer, count, khz) {
+    const buf = unbox(buffer);
+    if (!buf || buf.length === undefined) return;
+    const n = Math.max(0, Math.min(buf.length, Math.trunc(count)));
+    yield* this.raw(Array.from({ length: n }, (_, i) => Number(buf[i]) || 0), khz === undefined ? 38 : khz);
+  }
+  // One frame and then `repeats` more, each as far from the one before as the protocol says.
+  *frames(f, repeats) {
+    const C = PG.sensors.irCode, P = C.PROTOCOLS[f.protocol];
+    const n = Math.max(0, Math.min(50, Math.trunc(Number(repeats) || 0)));
+    for (let i = 0; i <= n; i++) {
+      const t0 = this.rt.t;
+      yield* this.raw(C.encode({ ...f, repeat: i > 0 }), P.khz);
+      if (i < n) yield* this.rt.sleepUntil(Math.max(t0 + P.period, this.rt.t + C.GAP + 2000));
+    }
+  }
+  // The old library took the bits as one number, first bit sent on the left: sendNEC(0xFFA25D, 32).
+  *old(protocol, data, nbits, lead) {
+    nbits = Math.max(1, Math.min(48, Math.trunc(nbits)));
+    yield* this.frames({ protocol, sent: [...lead, ...PG.sensors.irCode.bits.msb((Number(data) >>> 0), nbits)] }, 0);
+  }
+  *sendNEC(address, command, repeats) {
+    if (repeats === undefined) return yield* this.old('nec', address, command, []);
+    yield* this.frames({ protocol: 'nec', address: address & 0xFFFF, command: command & 0xFF }, repeats);
+  }
+  *sendNECRaw(raw, repeats) { yield* this.frames({ protocol: 'nec', sent: PG.sensors.irCode.bits.lsb(Number(raw) >>> 0, 32) }, repeats); }
+  *sendNECMSB(data, nbits) { yield* this.old('nec', data, nbits, []); }
+  *sendNECRepeat() { yield* this.raw(PG.sensors.irCode.encode({ protocol: 'nec', repeat: true }), 38); }
+  *sendOnkyo(address, command, repeats) { yield* this.frames({ protocol: 'onkyo', address: address & 0xFFFF, command: command & 0xFFFF }, repeats); }
+  *sendSamsung(address, command, repeats) {
+    if (repeats === undefined) return yield* this.old('samsung', address, command, []);
+    yield* this.frames({ protocol: 'samsung', address: address & 0xFFFF, command: command & 0xFFFF }, repeats);
+  }
+  *sendLG(address, command, repeats) {
+    if (repeats === undefined) return yield* this.old('lg', address, command, []);
+    yield* this.frames({ protocol: 'lg', address: address & 0xFF, command: command & 0xFFFF }, repeats);
+  }
+  *sendJVC(address, command, repeats) { yield* this.frames({ protocol: 'jvc', address: address & 0xFF, command: command & 0xFF }, repeats); }
+  *sendPanasonic(address, command, repeats) { yield* this.frames({ protocol: 'panasonic', address: address & 0xFFF, command: command & 0xFF }, repeats); }
+  *sendKaseikyo(address, command, repeats, vendor) { yield* this.frames({ protocol: 'kaseikyo', address: address & 0xFFF, command: command & 0xFF, extra: vendor & 0xFFFF }, repeats); }
+  *sendSony(address, command, repeats, bits) {
+    if (repeats === undefined) return yield* this.old('sony', address, command, []);
+    const n = bits === 15 || bits === 20 ? bits : 12;
+    yield* this.frames({ protocol: 'sony', address: address & (2 ** (n - 7) - 1), command: command & 0x7F, bits: n }, repeats);
+  }
+  // RC5 and RC6 flip their toggle bit with every call, unless the sketch says not to.
+  *sendRC5(address, command, repeats, autoToggle) {
+    if (repeats === undefined) return yield* this.old('rc5', address, command, command <= 12 ? [1, 1] : [1]);
+    if (autoToggle !== false && autoToggle !== 0) this.toggle ^= 1;
+    yield* this.frames({ protocol: 'rc5', address: address & 0x1F, command: command & 0x7F, toggle: this.toggle }, repeats);
+  }
+  *sendRC6(address, command, repeats, autoToggle) {
+    if (repeats === undefined) return yield* this.old('rc6', address, command, command <= 16 ? [1, 0, 0, 0, 0].slice(0, 21 - Math.trunc(command)) : [1]);
+    if (autoToggle !== false && autoToggle !== 0) this.toggle ^= 1;
+    yield* this.frames({ protocol: 'rc6', address: address & 0xFF, command: command & 0xFF, toggle: this.toggle }, repeats);
+  }
+  // write(&IrReceiver.decodedIRData, repeats) and write(protocol, address, command, repeats)
+  *write(what, a, b, c) {
+    const d = unbox(what);
+    const o = d && typeof d === 'object' ? { id: d.protocol, address: d.address, command: d.command, extra: d.extra, bits: d.numberOfBits, repeats: a } : { id: what, address: a, command: b, repeats: c };
+    const k = irById(Math.trunc(o.id));
+    if (!k) { this.rt.host.warn('ir-write', 'IrSender.write() was given a protocol it cannot send. Codes that came in as UNKNOWN go out again with sendRaw().'); return 0; }
+    if (k === 'rc5' || k === 'rc6') this.toggle ^= 1;
+    yield* this.frames({ protocol: k, address: o.address, command: o.command, extra: o.extra || 0, bits: k === 'sony' ? o.bits || 12 : undefined, toggle: this.toggle }, o.repeats);
+    return 1;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* MFRC522: the RC522 RFID reader                                     */
+/* ------------------------------------------------------------------ */
+
+// As with the SD card, the bytes on the SPI wires are not modelled. The library looks for a
+// powered reader whose pins are where it expects them, and then talks to the tag that lies
+// on it (sensors.js). What a tag answers, and when it keeps silent, follows the real card:
+// a tag that was read stays selected until it is halted, a halted tag does not answer the
+// next request, and a block is only read or written after its sector was unlocked with a key.
+const RFID_STATUS = { OK: 0, ERROR: 1, COLLISION: 2, TIMEOUT: 3, NO_ROOM: 4, INTERNAL_ERROR: 5, INVALID: 6, CRC_WRONG: 7, MIFARE_NACK: 0xFF };
+const RFID_STATUS_NAMES = { 0: 'Success.', 1: 'Error in communication.', 2: 'Collission detected.', 3: 'Timeout in communication.', 4: 'A buffer is not big enough.', 5: 'Internal error in the code. Should not happen.', 6: 'Invalid argument.', 7: 'The CRC_A does not match.', 255: 'A MIFARE PICC responded with NAK.' };
+const RFID_TYPES = { 0: 'Unknown type', 1: 'PICC compliant with ISO/IEC 14443-4', 2: 'PICC compliant with ISO/IEC 18092 (NFC)', 3: 'MIFARE Mini, 320 bytes', 4: 'MIFARE 1KB', 5: 'MIFARE 4KB', 6: 'MIFARE Ultralight or Ultralight C', 7: 'MIFARE Plus', 8: 'MIFARE DESFire', 9: 'MIFARE TNP3XXX', 255: 'SAK indicates UID is not complete.' };
+const hex2 = (b) => (b & 255).toString(16).toUpperCase().padStart(2, '0');
+
+class MFRC522 {
+  constructor(rt, ss, rst) {
+    this.rt = rt;
+    this.ss = ss === undefined ? -1 : Math.trunc(ss);
+    this.rst = rst === undefined ? -1 : Math.trunc(rst);
+    this.begun = false;
+    this.antenna = true;
+    this.uid = { size: 0, uidByte: new Uint8Array(10), sak: 0 };
+    // how far the talk with the tag on the reader has got: idle, ready (answered a request),
+    // active (selected, its number read) or halt
+    this.state = 'idle';
+    this.tag = null;                 // the tag that state belongs to
+    this.sector = -1;                // the sector that is unlocked; -1: none, the link is not encrypted
+    rt.rfids.push(this);
+  }
+  bus() { const s = this.rt.spi; return { sck: s.sck, mosi: s.mosi, miso: s.miso }; }
+  PCD_Init(ss, rst) {
+    const rt = this.rt;
+    if (ss !== undefined) this.ss = Math.trunc(ss);
+    if (rst !== undefined) this.rst = Math.trunc(rst);
+    const p = rt.pin(this.ss, 'MFRC522');
+    if (!p) return;
+    rt.f.pinMode(this.ss, 3); rt.f.digitalWrite(this.ss, 1);
+    if (rt.pins[this.rst]) { rt.f.pinMode(this.rst, 3); rt.f.digitalWrite(this.rst, 1); }
+    this.begun = true; this.antenna = true;
+    this.state = 'idle'; this.tag = null; this.sector = -1;
+    rt.t += 50000;
+    rt.changed(true);
+    if (!rt.spi.begun) rt.host.warn('rfid-spi', 'PCD_Init() was called before SPI.begin(). The MFRC522 library does not start the SPI bus itself, so the reader hears nothing. Call SPI.begin(); before PCD_Init().');
+  }
+  PCD_Reset() { this.state = 'idle'; this.sector = -1; this.rt.t += 50000; }
+  PCD_AntennaOn() { this.antenna = true; }
+  PCD_AntennaOff() { this.antenna = false; this.state = 'idle'; }
+  PCD_GetAntennaGain() { return 0x40; }
+  PCD_SetAntennaGain() {}
+  PCD_PerformSelfTest() { return !!this.reader(); }
+  PCD_ReadRegister(reg) { return this.reader() && (reg & 0x7E) === 0x6E ? 0x92 : 0; }
+  PCD_WriteRegister() {}
+  // The reader this object talks to: { part, s }, or null with a warning that says why not.
+  reader(quiet) {
+    const rt = this.rt;
+    if (!this.begun) {
+      if (!quiet) rt.host.warn('rfid-init', 'The reader was used before PCD_Init(). Call SPI.begin(); and then PCD_Init(); in setup().');
+      return null;
+    }
+    if (!rt.spi.begun) return null;
+    let told = false;                // the part says itself which wire is missing
+    for (const part of rt.host.partsOn('rc522', 'SDA', this.ss)) {
+      const s = rt.host.stateOf(part);
+      if (s.lib === this && !s.why) return { part, s };
+      if (s.lib === this) told = true;
+    }
+    if (!quiet && !told) {
+      const bus = this.bus();
+      rt.host.warn(`rfid-missing-${this.ss}`, `No RFID reader answers on GPIO${this.ss}. The module needs 3.3V and GND, SDA on GPIO${this.ss}, SCK on GPIO${bus.sck}, MOSI on GPIO${bus.mosi}, MISO on GPIO${bus.miso}${this.rst >= 0 ? ` and RST on GPIO${this.rst}` : ''}.`);
+    }
+    return null;
+  }
+  // The tag in the field of the reader. A tag that left the field forgets where it was.
+  field() {
+    const r = this.reader();
+    const tag = r && this.antenna ? SENS.tagOn(r.part, r.s) : null;
+    if (tag !== this.tag) { this.tag = tag; this.state = 'idle'; this.sector = -1; }
+    return tag ? { tag, s: r.s } : null;
+  }
+  // A request: an idle tag answers it. A tag that is selected takes it as "start over" and
+  // keeps silent this once; a halted tag only answers a wake-up.
+  request(wake) {
+    const rt = this.rt;
+    const f = this.field();
+    if (this.sector >= 0) {
+      rt.host.warn('rfid-crypto', 'The reader still encrypts what it sends, because PCD_StopCrypto1() was not called after PCD_Authenticate(). No card answers that. Call PCD_StopCrypto1() when you are done with a card.');
+      rt.t += 25000;
+      return false;
+    }
+    if (!f) { rt.t += 25000; return false; }
+    if (this.state === 'idle' || (wake && this.state === 'halt')) { this.state = 'ready'; rt.t += 1200; return true; }
+    if (this.state !== 'halt') this.state = 'idle';
+    rt.t += 25000;
+    return false;
+  }
+  PICC_IsNewCardPresent() { return this.request(false); }
+  PICC_RequestA(buffer, size) { return this.atqa(this.request(false), buffer, size); }
+  PICC_WakeupA(buffer, size) { return this.atqa(this.request(true), buffer, size); }
+  atqa(ok, buffer, size) {
+    if (!ok) return RFID_STATUS.TIMEOUT;
+    const b = unbox(buffer);
+    if (b && b.length >= 2) { b[0] = 0x04; b[1] = 0x00; }
+    if (isBox(size)) size.v = 2;
+    return RFID_STATUS.OK;
+  }
+  PICC_ReadCardSerial() {
+    const rt = this.rt;
+    const f = this.field();
+    if (!f || this.state !== 'ready') { rt.t += f ? 2000 : 25000; return false; }
+    this.state = 'active';
+    this.uid.size = 4;
+    this.uid.uidByte.fill(0);
+    this.uid.uidByte.set(f.tag.uid, 0);
+    this.uid.sak = f.tag.sak;
+    f.s.reads++;
+    rt.t += 4500;
+    return true;
+  }
+  PICC_Select() { return this.PICC_ReadCardSerial() ? RFID_STATUS.OK : RFID_STATUS.TIMEOUT; }
+  PICC_HaltA() {
+    const f = this.field();
+    this.rt.t += 1500;
+    if (!f || this.state !== 'active') return RFID_STATUS.TIMEOUT;
+    this.state = 'halt';
+    return RFID_STATUS.OK;
+  }
+  PCD_StopCrypto1() { this.sector = -1; }
+  PCD_Authenticate(command, block, key, uid) {
+    const rt = this.rt;
+    block = Math.trunc(block);
+    const k = unbox(key);
+    const bytes = k && k.keyByte ? k.keyByte : k;
+    const f = this.field();
+    rt.t += 3000;
+    if (!f || this.state !== 'active' || block < 0 || block >= SENS.TAG_BLOCKS || !bytes || bytes.length < 6) return RFID_STATUS.TIMEOUT;
+    void uid;
+    const useB = (command & 255) === 0x61;
+    if (!f.tag.keyFits(block, bytes, useB)) {
+      // a wrong key: the tag says nothing and has to be picked again
+      this.state = 'idle'; this.sector = -1;
+      return RFID_STATUS.TIMEOUT;
+    }
+    this.sector = block >> 2;
+    this.useB = useB;
+    return RFID_STATUS.OK;
+  }
+  // The tag said no: the access bits of the sector do not allow it. As after a wrong key,
+  // the tag is gone until it is picked again.
+  refused(block, what) {
+    const tag = this.tag, sector = block >> 2;
+    this.state = 'idle';
+    if (!tag.bits(block).ok || !tag.bits(block | 3).ok) this.rt.host.warn(`rfid-locked-${sector}`, `Sector ${sector} of the tag is locked for good: the access bits in block ${sector * 4 + 3} do not agree with their inverted copies, and a tag answers that by refusing everything in the sector. "Reset the tag" in the Inspect tab of the reader puts a blank one on the bench.`);
+    else this.rt.host.warn(`rfid-access-${block}-${what}`, `The tag refused to ${what} block ${block}: the access bits of sector ${sector} do not allow that with key ${this.useB ? 'B' : 'A'}. They are in bytes 6 to 8 of block ${sector * 4 + 3}; PICC_DumpToSerial() prints them for every block.`);
+    return RFID_STATUS.MIFARE_NACK;
+  }
+  // The tag, when it is selected and `block` lies in the sector that is unlocked.
+  open(block) {
+    const f = this.field();
+    if (!f || this.state !== 'active') return { status: RFID_STATUS.TIMEOUT };
+    if (block < 0 || block >= SENS.TAG_BLOCKS || (block >> 2) !== this.sector) {
+      // asking for a block without its key: the tag refuses, and is gone until picked again
+      this.state = 'idle';
+      return { status: this.sector < 0 ? RFID_STATUS.MIFARE_NACK : RFID_STATUS.TIMEOUT };
+    }
+    return { tag: f.tag, s: f.s };
+  }
+  MIFARE_Read(block, buffer, size) {
+    const rt = this.rt;
+    block = Math.trunc(block);
+    const buf = unbox(buffer);
+    const room = isBox(size) ? Number(size.v) : Number(size);
+    if (!buf || buf.length === undefined || !(room >= 18) || buf.length < 18) return RFID_STATUS.NO_ROOM;
+    rt.t += 5000;
+    const o = this.open(block);
+    if (!o.tag) return o.status;
+    const data = o.tag.read(block, this.useB);
+    if (!data) return this.refused(block, 'read');
+    for (let i = 0; i < 16; i++) buf[i] = data[i];
+    buf[16] = 0; buf[17] = 0;                     // the two checksum bytes
+    if (isBox(size)) size.v = 18;
+    return RFID_STATUS.OK;
+  }
+  MIFARE_Write(block, buffer, size) {
+    const rt = this.rt;
+    block = Math.trunc(block);
+    const buf = typeof buffer === 'string' ? [...buffer].map((c) => c.charCodeAt(0)) : unbox(buffer);
+    if (!buf || buf.length === undefined || !(Number(size) >= 16)) return RFID_STATUS.INVALID;
+    rt.t += 9000;
+    const o = this.open(block);
+    if (!o.tag) return o.status;
+    const data = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) data[i] = Number(buf[i]) || 0;
+    const done = o.tag.write(block, data, this.useB);
+    if (done === 'block0') {
+      rt.host.warn('rfid-block0', 'MIFARE_Write() to block 0 was refused: that block holds the number of the tag and is read-only. Blocks 1 and 2, and 4, 5, 6 and so on, are for data; every fourth block (3, 7, 11, ...) holds the keys of its sector.');
+      return RFID_STATUS.MIFARE_NACK;
+    }
+    if (done !== 'ok') return this.refused(block, 'write');
+    o.s.stamp++;
+    if ((block & 3) === 3 && !o.tag.bits(block).ok) this.refused(block, 'write');     // says why the sector is dead from now on
+    return RFID_STATUS.OK;
+  }
+  // The numbers a tag keeps and counts itself: see MifareTag.load().
+  count(block, op, delta) {
+    const rt = this.rt;
+    block = Math.trunc(block);
+    rt.t += 6000;
+    const o = this.open(block);
+    if (!o.tag) return o.status;
+    if ((block & 3) !== 3 && !o.tag.valueOf(block) && o.tag.may(block, op === 'inc' ? 'inc' : 'dec', this.useB)) {
+      rt.host.warn(`rfid-value-${block}`, `Block ${block} is not a value block, so the tag does not count with it. MIFARE_SetValue(${block}, number) writes one: the number three times, one of them inverted.`);
+      this.state = 'idle';
+      return RFID_STATUS.MIFARE_NACK;
+    }
+    if (!o.tag.load(block, op, Math.trunc(Number(delta) || 0), this.useB)) return this.refused(block, op === 'inc' ? 'increment' : op === 'dec' ? 'decrement' : 'restore');
+    return RFID_STATUS.OK;
+  }
+  MIFARE_Increment(block, delta) { return this.count(block, 'inc', delta); }
+  MIFARE_Decrement(block, delta) { return this.count(block, 'dec', delta); }
+  MIFARE_Restore(block) { return this.count(block, 'restore', 0); }
+  MIFARE_Transfer(block) {
+    const rt = this.rt;
+    block = Math.trunc(block);
+    rt.t += 9000;
+    const o = this.open(block);
+    if (!o.tag) return o.status;
+    if (!o.tag.held) {
+      rt.host.warn('rfid-transfer', 'MIFARE_Transfer() had nothing to store: it writes what MIFARE_Increment(), MIFARE_Decrement() or MIFARE_Restore() has just worked out, so one of them comes first.');
+      this.state = 'idle';
+      return RFID_STATUS.MIFARE_NACK;
+    }
+    if (!o.tag.transfer(block, this.useB)) return this.refused(block, 'transfer to');
+    o.s.stamp++;
+    return RFID_STATUS.OK;
+  }
+  MIFARE_GetValue(block, value) {
+    const buf = new Uint8Array(18);
+    const status = this.MIFARE_Read(block, buf, 18);
+    if (status === RFID_STATUS.OK && isBox(value)) value.v = (buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24)) | 0;
+    return status;
+  }
+  MIFARE_SetValue(block, value) {
+    block = Math.trunc(block);
+    return this.MIFARE_Write(block, SENS.MifareTag.valueBytes(Math.trunc(Number(value) || 0), block), 16);
+  }
+  // The three bytes that go between the keys, from the access bits of the four blocks of a
+  // sector, each a number from 0 to 7 (C1 C2 C3).
+  MIFARE_SetAccessBits(buffer, g0, g1, g2, g3) {
+    const arr = isBox(buffer) ? buffer.a : buffer, at = isBox(buffer) ? Math.trunc(buffer.i) : 0;
+    if (!arr || arr.length === undefined || at + 3 > arr.length) return;
+    const g = [g0, g1, g2, g3].map((x) => Math.trunc(x) & 7);
+    let c1 = 0, c2 = 0, c3 = 0;
+    g.forEach((x, i) => { c1 |= ((x >> 2) & 1) << i; c2 |= ((x >> 1) & 1) << i; c3 |= (x & 1) << i; });
+    arr[at] = ((~c2 & 15) << 4) | (~c1 & 15);
+    arr[at + 1] = (c1 << 4) | (~c3 & 15);
+    arr[at + 2] = (c3 << 4) | c2;
+  }
+  PICC_GetType(sak) {
+    sak = sak & 0x7F;
+    return { 0x04: 255, 0x09: 3, 0x08: 4, 0x18: 5, 0x00: 6, 0x10: 7, 0x11: 7, 0x01: 9, 0x20: 1, 0x40: 2 }[sak] || 0;
+  }
+  PICC_GetTypeName(type) { return RFID_TYPES[type] || RFID_TYPES[0]; }
+  GetStatusCodeName(code) { return RFID_STATUS_NAMES[code] || 'Unknown error'; }
+  PCD_DumpVersionToSerial() {
+    const out = this.rt.serial;
+    if (this.reader(true)) { out.println('Firmware Version: 0x92 = v2.0'); return; }
+    out.println('Firmware Version: 0x0 = (unknown)');
+    out.println('WARNING: Communication failure, is the MFRC522 properly connected?');
+    this.reader();
+  }
+  PICC_DumpDetailsToSerial(uid) {
+    const u = unbox(uid) || this.uid, out = this.rt.serial;
+    let line = 'Card UID:';
+    for (let i = 0; i < u.size; i++) line += ' ' + hex2(u.uidByte[i]);
+    out.println(line);
+    out.println('Card SAK: ' + hex2(u.sak));
+    out.println('PICC type: ' + this.PICC_GetTypeName(this.PICC_GetType(u.sak)));
+  }
+  // Everything on the tag, sector by sector from the last one down, as the library prints
+  // it. It tries the key of a new tag (FF FF FF FF FF FF) and halts the tag when done.
+  PICC_DumpToSerial(uid) {
+    const out = this.rt.serial;
+    this.PICC_DumpDetailsToSerial(uid);
+    out.println('Sector Block   0  1  2  3   4  5  6  7   8  9 10 11  12 13 14 15  AccessBits');
+    const key = [255, 255, 255, 255, 255, 255];
+    for (let sector = 15; sector >= 0; sector--) {
+      const first = sector * 4;
+      if (this.PCD_Authenticate(0x60, first, key, null) !== RFID_STATUS.OK) {
+        out.println(`${String(sector).padStart(4)}   ${String(first + 3).padStart(4)}  PCD_Authenticate() failed: Timeout in communication.`);
+        break;
+      }
+      for (let k = 3; k >= 0; k--) {
+        const block = first + k, d = this.tag.read(block, false), c = this.tag.bits(block);
+        let line = (k === 3 ? String(sector).padStart(4) : '    ') + '   ' + String(block).padStart(4) + '  ';
+        if (!d) { out.println(line + ' MIFARE_Read() failed: A MIFARE PICC responded with NAK.'); continue; }
+        for (let i = 0; i < 16; i++) line += ' ' + hex2(d[i]) + (i % 4 === 3 ? ' ' : '');
+        line += ` [ ${(c.c >> 2) & 1} ${(c.c >> 1) & 1} ${c.c & 1} ] `;
+        if (!c.ok) line += ' Inverted access bits did not match! ';
+        const v = k < 3 && (c.c === 6 || c.c === 1) ? this.tag.valueOf(block) : null;
+        if (v) line += ` Value=0x${(v.value >>> 0).toString(16).toUpperCase()} Adr=0x${v.addr.toString(16).toUpperCase()}`;
+        out.println(line);
+      }
+      this.rt.t += 20000;
+    }
+    this.PICC_HaltA();
+    this.PCD_StopCrypto1();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* OneWire and the DS18B20 thermometers on it                         */
+/* ------------------------------------------------------------------ */
+
+// The 1-Wire line, byte by byte. A reset wakes every chip on the line, a ROM command picks
+// one of them (or all), and the command after that is for the ones picked. The chips are
+// in sensors.js; the single bits and their timing are not modelled, only how long they take.
+class OneWire {
+  constructor(rt, pin) {
+    this.rt = rt;
+    this.pinNo = pin === undefined ? -1 : Math.trunc(pin);
+    this.sel = [];              // the chips the next command is for
+    this.phase = 'idle';        // idle | rom | match | fn | config
+    this.out = [];              // bytes waiting to be read
+    this.inbuf = [];
+    this.last = 0;              // the command that was sent last
+    this.at = 0;                // how far search() has got
+    this.ok = false;
+  }
+  now() { return (this.rt.host.t0 || 0) + this.rt.t; }
+  // the chips of every powered sensor on this pin, in the order a search finds them
+  devices() {
+    const rt = this.rt;
+    if (!rt.pins[this.pinNo]) return [];
+    const bit = (rom, i) => (rom[i >> 3] >> (i & 7)) & 1;
+    return rt.host.partsOn('ds18b20', 'DQ', this.pinNo).map((p) => rt.host.stateOf(p).dev).filter(Boolean)
+      .sort((a, b) => { for (let i = 0; i < 64; i++) { const d = bit(a.rom, i) - bit(b.rom, i); if (d) return d; } return 0; });
+  }
+  // 1 when at least one chip answers
+  reset() {
+    const rt = this.rt, n = this.pinNo;
+    this.phase = 'idle'; this.sel = []; this.out = []; this.ok = false;
+    const p = rt.pin(n, 'OneWire');
+    if (!p) return 0;
+    // the pin lets go of the line: from here on only the resistor pulls it up
+    if (p.mode !== 'in' || p.pwm) { p.mode = 'in'; p.pwm = null; p.dac = null; rt.changed(true); }
+    rt.t += 960;
+    const r = rt.host.readPin(n);
+    if (r.floating) {
+      rt.host.warn(`ow-pullup-${n}`, `The 1-Wire line on GPIO${n} floats: nothing pulls it HIGH, so no sensor can answer. Put a resistor of 4.7 kΩ between the data line and 3V3.`);
+      return 0;
+    }
+    if (r.v < VDD * 0.6) {
+      rt.host.warn(`ow-low-${n}`, `The 1-Wire line on GPIO${n} rests at ${r.v.toFixed(1)} V. It has to rest HIGH: check the 4.7 kΩ resistor from the data line to 3V3, and that nothing joins the line to GND.`);
+      return 0;
+    }
+    const devs = this.devices();
+    if (!devs.length) {
+      rt.host.warn(`ow-none-${n}`, `No sensor answers on the 1-Wire line of GPIO${n}. Check that the middle leg of the DS18B20 (DQ) goes to GPIO${n}, VDD to 3V3 and GND to GND.`);
+      return 0;
+    }
+    this.ok = true;
+    this.phase = 'rom';
+    return 1;
+  }
+  write(v) {
+    const rt = this.rt, t = this.now();
+    v = Math.trunc(v) & 255;
+    rt.t += 560;
+    if (!this.ok) return;
+    switch (this.phase) {
+      case 'rom':
+        this.out = [];
+        if (v === 0xCC) { this.sel = this.devices(); this.phase = 'fn'; }
+        else if (v === 0x55) { this.inbuf = []; this.phase = 'match'; }
+        else if (v === 0x33) { this.sel = this.devices(); this.out = this.wiredAnd(this.sel.map((d) => d.rom)); this.phase = 'fn'; }
+        else {
+          if (v === 0xF0 || v === 0xEC) rt.host.warn('ow-search-raw', 'The search command of the 1-Wire line (0xF0) works bit by bit, which this bench does not model. Use search(address) of the OneWire object: it finds every sensor on the line.');
+          this.phase = 'idle';
+        }
+        break;
+      case 'match':
+        this.inbuf.push(v);
+        if (this.inbuf.length === 8) { this.sel = this.devices().filter((d) => d.rom.every((b, i) => b === this.inbuf[i])); this.phase = 'fn'; }
+        break;
+      case 'fn':
+        this.last = v;
+        this.out = [];
+        if (v === 0x44) for (const d of this.sel) d.convert(t);
+        else if (v === 0xBE) this.out = this.wiredAnd(this.sel.map((d) => d.scratchpad(t)));
+        else if (v === 0x4E) { this.inbuf = []; this.phase = 'config'; return; }
+        else if (v === 0xB4) this.out = [0xFF];                   // every chip has a supply of its own
+        this.phase = 'idle';
+        break;
+      case 'config':
+        this.inbuf.push(v);
+        if (this.inbuf.length === 3) { for (const d of this.sel) d.configure(...this.inbuf); this.phase = 'idle'; }
+        break;
+      default:
+    }
+  }
+  // Several chips that talk at once: a bit stays HIGH only if every one of them leaves it HIGH.
+  wiredAnd(lists) {
+    if (!lists.length) return [];
+    return Array.from(lists[0], (_, i) => lists.reduce((v, l) => v & l[i], 255));
+  }
+  // while a measurement runs the chips hold the line LOW; nobody talking reads as ones
+  read() {
+    this.rt.t += 560;
+    if (this.out.length) return this.out.shift();
+    return this.ok && this.last === 0x44 && this.sel.some((d) => d.busy(this.now())) ? 0 : 0xFF;
+  }
+  read_bit() {
+    this.rt.t += 70;
+    if (this.out.length) return this.out[0] & 1;
+    return this.ok && this.last === 0x44 && this.sel.some((d) => d.busy(this.now())) ? 0 : 1;
+  }
+  write_bit() { this.rt.t += 70; }
+  read_bytes(buf, count) { for (let i = 0; i < Math.trunc(count); i++) { const v = this.read(); if (buf && i < buf.length) buf[i] = v; } }
+  write_bytes(buf, count) { for (let i = 0; i < Math.trunc(count); i++) this.write(buf ? buf[i] : 0); }
+  select(rom) { this.write(0x55); for (let i = 0; i < 8; i++) this.write(rom ? rom[i] : 0); }
+  skip() { this.write(0xCC); }
+  depower() {}
+  reset_search() { this.at = 0; }
+  target_search() { this.at = 0; }
+  // The address of the next chip on the line goes into the array; 0 when there is none left.
+  search(addr) {
+    if (!this.reset()) { this.at = 0; return 0; }
+    this.rt.t += 13500;                  // 64 bits, three time slots each
+    const devs = this.devices();
+    this.phase = 'idle';
+    if (this.at >= devs.length) { this.at = 0; return 0; }
+    const rom = devs[this.at++].rom;
+    if (addr && typeof addr === 'object') for (let i = 0; i < 8 && i < addr.length; i++) addr[i] = rom[i];
+    return 1;
+  }
+  crc8(data, len) { return SENS.crc8(data || [], len === undefined ? (data ? data.length : 0) : Math.trunc(len)); }
+}
+
+// The DallasTemperature library, on top of a OneWire object.
+class DallasTemperature {
+  constructor(rt, wire) {
+    this.rt = rt;
+    this.wire = wire instanceof OneWire ? wire : null;
+    this.roms = [];
+    this.bits = 9;
+    this.wait = true; this.check = true;
+    this.begun = false;
+  }
+  setOneWire(wire) { this.wire = wire instanceof OneWire ? wire : null; }
+  bus() {
+    if (this.wire) return this.wire;
+    this.rt.host.warn('dallas-wire', 'DallasTemperature needs the OneWire object of its data pin: OneWire oneWire(4); DallasTemperature sensors(&oneWire);');
+    return null;
+  }
+  // looks who is on the line
+  begin() {
+    const w = this.bus();
+    this.begun = true;
+    this.roms = [];
+    this.bits = 9;
+    if (!w) return;
+    w.reset_search();
+    const rom = new Uint8Array(8);
+    while (w.search(rom)) {
+      this.roms.push(Uint8Array.from(rom));
+      const pad = this.pad(rom);
+      if (pad) this.bits = Math.max(this.bits, 9 + ((pad[4] >> 5) & 3));
+    }
+  }
+  ready() {
+    if (this.begun) return true;
+    this.rt.host.warn('dallas-begin', 'The sensors were used before sensors.begin() was called, so the library knows of none.');
+    return false;
+  }
+  getDeviceCount() { return this.roms.length; }
+  getDS18Count() { return this.roms.length; }
+  validAddress(addr) { return !!addr && SENS.crc8(addr, 7) === addr[7]; }
+  validFamily(addr) { return !!addr && [0x10, 0x28, 0x22, 0x3B, 0x42].includes(addr[0]); }
+  getAddress(addr, index) {
+    index = Math.trunc(index) || 0;
+    if (!this.ready() || index < 0 || index >= this.roms.length) return false;
+    if (addr && typeof addr === 'object') for (let i = 0; i < 8 && i < addr.length; i++) addr[i] = this.roms[index][i];
+    return true;
+  }
+  // the nine bytes of one sensor, or null when it does not answer or the checksum is wrong
+  pad(addr) {
+    const w = this.bus();
+    if (!w || !addr || !w.reset()) return null;
+    w.select(addr);
+    w.write(0xBE);
+    const pad = new Uint8Array(9);
+    for (let i = 0; i < 9; i++) pad[i] = w.read();
+    w.reset();
+    return SENS.crc8(pad, 8) === pad[8] && pad.some((b) => b !== 0) ? pad : null;
+  }
+  isConnected(addr) { return !!this.pad(addr); }
+  millisToWaitForConversion(bits) { return [94, 188, 375, 750][Math.max(9, Math.min(12, bits === undefined ? this.bits : Math.trunc(bits))) - 9]; }
+  isConversionComplete() { const w = this.bus(); return !w || w.read_bit() === 1; }
+  isParasitePowerMode() { return false; }
+  setWaitForConversion(on) { this.wait = !!on; }
+  getWaitForConversion() { return this.wait; }
+  setCheckForConversion(on) { this.check = !!on; }
+  getCheckForConversion() { return this.check; }
+  // Tells the sensors to measure, and waits until they are done unless told not to.
+  *started() {
+    if (!this.wait) return;
+    const rt = this.rt, w = this.wire, end = rt.t + this.millisToWaitForConversion() * 1000;
+    while (rt.t < end && !(this.check && w.read_bit() === 1)) yield* rt.sleepUntil(Math.min(end, rt.t + 1000));
+  }
+  *requestTemperatures() {
+    const w = this.bus();
+    if (!this.ready() || !w || !w.reset()) return false;
+    w.skip();
+    w.write(0x44);
+    yield* this.started();
+    return true;
+  }
+  *requestTemperaturesByAddress(addr) {
+    const w = this.bus();
+    if (!this.ready() || !w || !addr || !w.reset()) return false;
+    w.select(addr);
+    w.write(0x44);
+    yield* this.started();
+    return true;
+  }
+  *requestTemperaturesByIndex(index) {
+    index = Math.trunc(index) || 0;
+    if (!this.ready() || index < 0 || index >= this.roms.length) return false;
+    return yield* this.requestTemperaturesByAddress(this.roms[index]);
+  }
+  // in sixteenths of a degree times eight, the unit the library counts in
+  getTemp(addr) {
+    const pad = this.pad(addr);
+    if (!pad) return -7040;
+    return (((pad[1] << 8) | pad[0]) << 16 >> 16) * 8;
+  }
+  getTempC(addr) { const raw = this.getTemp(addr); return raw <= -7040 ? -127 : raw / 128; }
+  getTempF(addr) { const raw = this.getTemp(addr); return raw <= -7040 ? -196.6 : (raw / 128) * 1.8 + 32; }
+  byIndex(index) { index = Math.trunc(index) || 0; return this.ready() && index >= 0 && index < this.roms.length ? this.roms[index] : null; }
+  getTempCByIndex(index) {
+    const rom = this.byIndex(index);
+    if (!rom && this.begun) this.rt.host.warn(`dallas-index-${Math.trunc(index) || 0}`, `getTempCByIndex(${Math.trunc(index) || 0}) has no sensor to ask: sensors.begin() found ${this.roms.length} on the line, so it returns -127 (DEVICE_DISCONNECTED_C).`);
+    return rom ? this.getTempC(rom) : -127;
+  }
+  getTempFByIndex(index) { const rom = this.byIndex(index); return rom ? this.getTempF(rom) : -196.6; }
+  toFahrenheit(c) { return c * 1.8 + 32; }
+  toCelsius(f) { return (f - 32) / 1.8; }
+  rawToCelsius(raw) { return raw / 128; }
+  rawToFahrenheit(raw) { return (raw / 128) * 1.8 + 32; }
+  // setResolution(bits) for every sensor, or setResolution(address, bits) for one
+  setResolution(a, b) {
+    const one = a !== null && typeof a === 'object';
+    const bits = Math.max(9, Math.min(12, Math.trunc(one ? b : a) || 9));
+    const w = this.bus();
+    if (!w || !this.ready()) return false;
+    let ok = true;
+    for (const rom of one ? [a] : this.roms) {
+      const pad = this.pad(rom);
+      if (!pad || !w.reset()) { ok = false; continue; }
+      w.select(rom);
+      w.write(0x4E); w.write(pad[2]); w.write(pad[3]); w.write(((bits - 9) << 5) | 0x1F);
+      w.reset();
+    }
+    if (!one) this.bits = bits;
+    else this.bits = Math.max(bits, ...this.roms.map((rom) => { const pad = this.pad(rom); return pad ? 9 + ((pad[4] >> 5) & 3) : 9; }));
+    return ok;
+  }
+  getResolution(addr) {
+    if (addr === undefined || addr === null || typeof addr !== 'object') return this.bits;
+    const pad = this.pad(addr);
+    return pad ? 9 + ((pad[4] >> 5) & 3) : 0;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* SD: files on a memory card                                         */
+/* ------------------------------------------------------------------ */
+
+const CARD_MAX = 16 * 1024 * 1024;      // what the simulated card takes before it says it is full
+
+// What is on a card: every file and folder by its full path. A file is its bytes. The
+// card of a part keeps one of these (parts.js), and it outlives the sketch.
+class CardFs {
+  constructor() {
+    this.files = new Map([['/', { dir: true, data: null, at: 0 }]]);
+    this.seq = 0;               // goes up with every change, for the drawing and the Inspect tab
+    this.bytes = 0;
+    this.last = null;           // the file that was written last
+    this.lost = [];             // [path, bytes] of what cut() took away
+  }
+  static path(p) {
+    let s = cstr(p).replace(/\/+/g, '/');
+    if (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+    return s;
+  }
+  static parent(path) { const i = path.lastIndexOf('/'); return i <= 0 ? '/' : path.slice(0, i); }
+  // the names directly inside a folder, in the order they were made
+  list(dir) {
+    const pre = dir === '/' ? '/' : dir + '/';
+    return [...this.files.keys()].filter((k) => k !== '/' && k.startsWith(pre) && !k.slice(pre.length).includes('/'));
+  }
+  // The card loses its supply, is pulled out, or the board starts again: what was written to
+  // a file since its last flush() or close() is gone, because the length of a file only gets
+  // onto the card then.
+  cut() {
+    for (const [path, e] of this.files) {
+      if (e.safe === undefined) continue;
+      const n = e.data.length - e.safe;
+      if (n > 0) { e.data.length = e.safe; this.bytes -= n; this.lost.push([path, n]); this.seq++; }
+      delete e.safe;
+    }
+  }
+  // A file put on the card from outside the sketch, as on a computer: the folders on the way
+  // to it are made, a file of that name is replaced. false if a file is where a folder must be.
+  add(path, bytes) {
+    const p = CardFs.path(path);
+    let dir = '';
+    for (const name of p.split('/').slice(1, -1)) {
+      dir += '/' + name;
+      const e = this.files.get(dir);
+      if (e && !e.dir) return false;
+      if (!e) this.files.set(dir, { dir: true, data: null, at: 0 });
+    }
+    const old = this.files.get(p);
+    if (p === '/' || (old && old.dir)) return false;
+    if (old) this.bytes -= old.data.length;
+    this.files.set(p, { dir: false, data: Array.from(bytes), at: 0 });
+    this.bytes += bytes.length;
+    this.seq++;
+    return true;
+  }
+  // takes a file away, or a folder with all that is in it
+  drop(path) {
+    const p = CardFs.path(path);
+    for (const [k, e] of [...this.files]) {
+      if (k === '/' || (k !== p && !k.startsWith(p + '/'))) continue;
+      if (!e.dir) this.bytes -= e.data.length;
+      this.files.delete(k);
+      if (this.last === k) this.last = null;
+    }
+    this.seq++;
+  }
+  // What the card holds for good, in the order it was made: [[path, bytes or null for a folder], ...].
+  // What a sketch has written but not yet closed or flushed is not among it.
+  entries() {
+    return [...this.files].filter(([k]) => k !== '/').map(([k, e]) => [k, e.dir ? null : e.safe === undefined ? e.data : e.data.slice(0, e.safe)]);
+  }
+  static from(entries) {
+    const fs = new CardFs();
+    for (const [path, bytes] of entries) {
+      if (bytes === null) fs.files.set(CardFs.path(path), { dir: true, data: null, at: 0 });
+      else fs.add(path, bytes);
+    }
+    fs.seq = 0;
+    return fs;
+  }
+  // what cut() took away and nobody was told about yet, as a sentence; '' if nothing
+  takeLost() {
+    if (!this.lost.length) return '';
+    const [path, n] = this.lost[0];
+    this.lost = [];
+    return `${path} lost its last ${n} byte${n === 1 ? '' : 's'}: the file was still open when the card went away or the board started again. What is written only gets onto the card for good with close() or flush().`;
+  }
+}
+
+// The SD library of the ESP32 core. The card is not a stream of SPI bytes here: the library
+// looks at the wiring of the module, and then reads and writes the files of its card.
+class SDClass {
+  constructor(rt) {
+    this.rt = rt;
+    this.cs = rt.board.consts.SS;
+    this.tried = false;         // begin() was called: the part looks for this object from then on
+    this.mounted = false;
+    this.why = '';
+  }
+  bus() { const s = this.rt.spi; return { sck: s.sck, mosi: s.mosi, miso: s.miso }; }
+  // The module whose card the wiring reaches, or null; this.why says what is missing.
+  module() {
+    const h = this.rt.host, bus = this.bus();
+    const on = (pin, gpio) => (gpio >= 0 && this.rt.pins[gpio] ? h.partsOn('sdcard', pin, gpio) : []);
+    this.why = `no powered card module has its CS pin on GPIO${this.cs}`;
+    for (const part of on('CS', this.cs)) {
+      const miss = [['SCK', bus.sck], ['MOSI', bus.mosi], ['MISO', bus.miso]].find(([pin, gpio]) => !on(pin, gpio).includes(part));
+      if (miss) { this.why = `its ${miss[0]} pin is not on GPIO${miss[1]}`; continue; }
+      if (part.props.card === false) { this.why = 'there is no card in the slot'; continue; }
+      return part;
+    }
+    return null;
+  }
+  begin(cs) {
+    const rt = this.rt;
+    this.cs = cs === undefined || cs < 0 ? rt.board.consts.SS : Math.trunc(cs);
+    const p = rt.pin(this.cs, 'SD.begin');
+    if (p && !rt.board.GPIO[this.cs].inputOnly) { p.mode = 'out'; p.level = 1; p.pwm = null; }
+    else if (p) rt.host.warn(`inonly-${this.cs}`, `GPIO${this.cs} is input only, so it cannot be the CS pin of the card.`);
+    rt.spi.begin();
+    this.tried = true;
+    rt.changed(true);
+    rt.t += 40000;                      // the card wakes up and says what it is
+    const part = this.module();
+    this.mounted = !!part;
+    if (!part) {
+      const bus = this.bus();
+      rt.host.warn(`sd-missing-${this.cs}`, `SD.begin(${this.cs}) found no card: ${this.why}. The module needs VCC and GND, CS on GPIO${this.cs}, SCK on GPIO${bus.sck}, MOSI on GPIO${bus.mosi} and MISO on GPIO${bus.miso}.`);
+      return false;
+    }
+    if (rt.host.unwarn) rt.host.unwarn(`sd-missing-${this.cs}`);
+    // a file the sketch before this start left open
+    const fs = this.fs();
+    if (fs) { fs.cut(); const lost = fs.takeLost(); if (lost) rt.host.warn('sd-cut', `On the SD card, ${lost}`); }
+    rt.changed(true);
+    return true;
+  }
+  end() { this.mounted = false; this.rt.changed(true); }
+  part() {
+    if (!this.mounted) { this.rt.host.warn('sd-begin', this.tried ? 'The card is used although SD.begin() returned false, so nothing is read or written. Check what begin() returns before going on.' : 'The card was used before SD.begin() was called, so nothing is read or written.'); return null; }
+    const part = this.module();
+    if (!part) this.rt.host.warn('sd-gone', `The card no longer answers: ${this.why}. Until SD.begin() has run again, nothing is read or written.`);
+    return part;
+  }
+  // the files of the card, or null when it cannot be reached
+  fs() {
+    const part = this.part();
+    if (!part) return null;
+    const s = this.rt.host.stateOf(part);
+    if (!s.fs) s.fs = new CardFs();
+    return s.fs;
+  }
+  checked(path, fn) {
+    const p = CardFs.path(path);
+    if (p.startsWith('/')) return p;
+    this.rt.host.warn(`sd-path-${p}`, `${fn}("${p}") finds nothing: on an ESP32 the name of a file starts with a slash, as in "/${p}".`);
+    return null;
+  }
+  open(path, mode) {
+    const rt = this.rt;
+    const m = (typeof mode === 'number' ? String.fromCharCode(mode) : cstr(mode === undefined ? 'r' : mode))[0] || 'r';
+    const p = this.checked(path, 'SD.open'), fs = p === null ? null : this.fs();
+    rt.t += 1500;
+    if (!fs) return new File(rt);
+    let e = fs.files.get(p);
+    if (m === 'r') return e ? new File(rt, this, fs, p, 'r') : new File(rt);
+    if (e && e.dir) return new File(rt);
+    if (!e) {
+      const up = fs.files.get(CardFs.parent(p));
+      if (!up || !up.dir) { rt.host.warn(`sd-nodir-${p}`, `SD.open("${p}") cannot make the file: the folder ${CardFs.parent(p)} does not exist. Make it first with SD.mkdir("${CardFs.parent(p)}").`); return new File(rt); }
+      e = { dir: false, data: [], at: rt.t };
+      fs.files.set(p, e);
+      fs.seq++;
+    } else if (m === 'w') { fs.bytes -= e.data.length; e.data = []; fs.seq++; }
+    return new File(rt, this, fs, p, m);
+  }
+  exists(path) { const p = this.checked(path, 'SD.exists'), fs = p === null ? null : this.fs(); return !!fs && fs.files.has(p); }
+  remove(path) {
+    const p = this.checked(path, 'SD.remove'), fs = p === null ? null : this.fs();
+    const e = fs && fs.files.get(p);
+    if (!e || e.dir) return false;
+    fs.bytes -= e.data.length;
+    fs.files.delete(p);
+    fs.seq++;
+    this.rt.t += 3000;
+    return true;
+  }
+  rename(from, to) {
+    const a = this.checked(from, 'SD.rename'), b = this.checked(to, 'SD.rename'), fs = a === null || b === null ? null : this.fs();
+    if (!fs || !fs.files.has(a) || fs.files.has(b) || a === '/' || !fs.files.has(CardFs.parent(b))) return false;
+    // a folder takes what is in it along
+    for (const k of [...fs.files.keys()]) {
+      if (k !== a && !k.startsWith(a + '/')) continue;
+      fs.files.set(b + k.slice(a.length), fs.files.get(k));
+      fs.files.delete(k);
+    }
+    fs.seq++;
+    this.rt.t += 3000;
+    return true;
+  }
+  mkdir(path) {
+    const p = this.checked(path, 'SD.mkdir'), fs = p === null ? null : this.fs();
+    if (!fs || fs.files.has(p)) return !!fs && !!fs.files.get(p) && fs.files.get(p).dir;
+    const up = fs.files.get(CardFs.parent(p));
+    if (!up || !up.dir) return false;
+    fs.files.set(p, { dir: true, data: null, at: this.rt.t });
+    fs.seq++;
+    this.rt.t += 3000;
+    return true;
+  }
+  rmdir(path) {
+    const p = this.checked(path, 'SD.rmdir'), fs = p === null ? null : this.fs();
+    const e = fs && fs.files.get(p);
+    if (!e || !e.dir || p === '/' || fs.list(p).length) return false;
+    fs.files.delete(p);
+    fs.seq++;
+    return true;
+  }
+  size() { const part = this.mounted ? this.module() : null; return part ? (Number(part.props.size) || 8) : 0; }
+  cardType() { const gb = this.size(); return !gb ? 0 : gb <= 2 ? 2 : 3; }
+  cardSize() { return Math.floor((this.size() * 1e9 * 0.992) / 512) * 512; }
+  totalBytes() { return Math.floor((this.size() * 1e9 * 0.99) / 32768) * 32768; }
+  usedBytes() {
+    const fs = this.mounted ? this.fs() : null;
+    let sum = 0;
+    if (fs) for (const e of fs.files.values()) sum += e.dir ? 0 : Math.ceil(Math.max(1, e.data.length) / 32768) * 32768;
+    return sum;
+  }
+  numSectors() { return this.cardSize() / 512; }
+  sectorSize() { return this.size() ? 512 : 0; }
+}
+
+// A file or a folder that SD.open() handed out. One that could not be opened is empty and
+// counts as false in an if.
+class File extends Print {
+  constructor(rt, sd, fs, path, mode) {
+    super();
+    this.rt = rt; this.sd = sd || null; this.fs = fs || null;
+    this.p = path || ''; this.mode = mode || 'r';
+    this.e = fs ? fs.files.get(path) || null : null;
+    this.pos = this.e && !this.e.dir && this.mode === 'a' ? this.e.data.length : 0;
+    this.at = 0;                // how far openNextFile() has got in a folder
+    this.timeout = 1000;
+  }
+  // still open, and its card still there
+  ok() { return !!this.e && !!this.fs && this.fs.files.get(this.p) === this.e; }
+  data() { return this.ok() && !this.e.dir && this.sd.part() ? this.e.data : null; }
+  put(bytes) {
+    const d = this.data();
+    if (!d) return 0;
+    if (this.mode === 'r') { this.rt.host.warn(`sd-ro-${this.p}`, `${this.p} was opened for reading, so nothing can be written to it. Open it with SD.open("${this.p}", FILE_WRITE) to start it afresh, or with FILE_APPEND to add to its end.`); return 0; }
+    if (this.fs.bytes + bytes.length > CARD_MAX) { this.rt.host.warn('sd-full', 'The simulated card takes 16 MB of files, and they are full. Remove a file with SD.remove().'); return 0; }
+    if (this.mode === 'a') this.pos = d.length;
+    if (this.e.safe === undefined) this.e.safe = d.length;      // as long as the card knows it to be
+    const grow = Math.max(0, this.pos + bytes.length - d.length);
+    for (let i = 0; i < bytes.length; i++) d[this.pos++] = bytes[i] & 255;
+    this.fs.bytes += grow;
+    this.fs.seq++;
+    this.fs.last = this.p;
+    this.e.at = this.rt.t;
+    this.rt.t += 30 + bytes.length * 2;
+    return bytes.length;
+  }
+  writeText(s) { const b = new Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i) & 255; this.put(b); }
+  println(v, fmt, isFloat) {
+    const n = v === undefined ? 0 : this.print(v, fmt, isFloat);
+    this.writeText('\r\n');
+    return n + 2;
+  }
+  // write(byte), write(text) or write(buffer, length)
+  write(v, n) {
+    if (typeof v === 'number') return this.put([v]);
+    if (n !== undefined && v && typeof v === 'object') return this.put(Array.from(v).slice(0, Math.max(0, Math.trunc(n))));
+    const s = cstr(v);
+    this.writeText(s);
+    return s.length;
+  }
+  available() { const d = this.data(); return d ? Math.max(0, d.length - this.pos) : 0; }
+  // read() gives one byte, read(buffer, length) fills an array
+  read(buf, n) {
+    const d = this.data();
+    if (buf !== undefined && buf !== null && typeof buf === 'object') {
+      let i = 0;
+      for (; d && i < Math.trunc(n) && i < buf.length && this.pos < d.length; i++) buf[i] = d[this.pos++];
+      this.rt.t += 30 + i * 2;
+      return i;
+    }
+    this.rt.t += 3;
+    return d && this.pos < d.length ? d[this.pos++] : -1;
+  }
+  readBytes(buf, n) { return this.read(buf, n); }
+  peek() { const d = this.data(); return d && this.pos < d.length ? d[this.pos] : -1; }
+  text(stop) {
+    const d = this.data();
+    let s = '';
+    while (d && this.pos < d.length) {
+      const c = d[this.pos++];
+      if (c === stop) break;
+      s += String.fromCharCode(c);
+    }
+    this.rt.t += 30 + s.length * 2;
+    return s;
+  }
+  readString() { return this.text(-1); }
+  readStringUntil(term) { return this.text(typeof term === 'string' ? term.charCodeAt(0) : Math.trunc(term)); }
+  number(dot) {
+    const d = this.data();
+    if (!d) return 0;
+    const isDigit = (c) => c >= 48 && c <= 57;
+    while (this.pos < d.length && !isDigit(d[this.pos]) && d[this.pos] !== 45) this.pos++;
+    let s = '';
+    if (d[this.pos] === 45) { s = '-'; this.pos++; }
+    while (this.pos < d.length && (isDigit(d[this.pos]) || (dot && d[this.pos] === 46 && !s.includes('.')))) s += String.fromCharCode(d[this.pos++]);
+    return Number(s) || 0;
+  }
+  parseInt() { return Math.trunc(this.number(false)); }
+  parseFloat() { return this.number(true); }
+  setTimeout(ms) { this.timeout = ms; }
+  seek(pos) { const d = this.data(); if (!d || pos < 0 || pos > d.length) return false; this.pos = Math.trunc(pos); return true; }
+  position() { return this.pos; }
+  size() { return this.ok() && !this.e.dir ? this.e.data.length : 0; }
+  flush() { if (this.ok() && this.mode !== 'r') { delete this.e.safe; this.rt.t += 4000; } }
+  close() { this.flush(); this.e = null; }
+  name() { return this.ok() ? (this.p === '/' ? '/' : this.p.slice(this.p.lastIndexOf('/') + 1)) : ''; }
+  path() { return this.ok() ? this.p : ''; }
+  isDirectory() { return this.ok() && !!this.e.dir; }
+  // the next entry of a folder, an empty File after the last one
+  openNextFile(mode) {
+    if (!this.ok() || !this.e.dir || !this.sd.part()) return new File(this.rt);
+    const names = this.fs.list(this.p);
+    this.rt.t += 500;
+    if (this.at >= names.length) return new File(this.rt);
+    const m = (typeof mode === 'number' ? String.fromCharCode(mode) : cstr(mode === undefined ? 'r' : mode))[0] || 'r';
+    return new File(this.rt, this.sd, this.fs, names[this.at++], m);
+  }
+  rewindDirectory() { this.at = 0; }
+}
+
+PG.runtime = { CardFs, CARD_MAX, TICK_US, LOOP_US, FRAME_BUDGET, isBox, Print, SketchCrash, RestartSignal, SleepSignal, CStr, cstr, fmtValue, sprintf, describeValue, Runtime };
 })(globalThis.PG = globalThis.PG || {});

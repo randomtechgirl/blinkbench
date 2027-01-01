@@ -13,7 +13,8 @@
 // null frames, deauthentication, the vendor action frames of ESP-NOW, and the
 // acknowledgement of every frame that is sent to one receiver. The air says how strong a
 // frame arrives and what else was sent at the same time; the data rate follows from the
-// signal; a frame is lost with the probability that rate has at that signal.
+// signal; a frame is lost with the probability that rate has at that signal. A chip also
+// takes a moment to work out each answer, and how long differs from time to time.
 //
 // What is not: the bits of a frame, the encryption (a wrong password is found by
 // comparing a hash), aggregation (A-MPDU), RTS/CTS, channels of 40 MHz and more, power
@@ -44,18 +45,26 @@ const mhzOf = (ch) => (ch >= 36 ? 5000 + 5 * ch : ch === 14 ? 2484 : 2407 + 5 * 
 // sensitivity in dBm, transmit power in dBm]. Sensitivity and power are the figures of the
 // ESP32 data sheet: a faster rate needs a stronger signal and is sent with less power.
 const RATES = [
-  ['1 Mbit/s', 1, 'dsss', -98, 19.5], ['2 Mbit/s', 2, 'dsss', -96, 19.5], ['5.5 Mbit/s', 5.5, 'dsss', -93, 19.5],
-  ['6 Mbit/s', 6, 'ofdm', -93, 18], ['MCS0', 6.5, 'ht', -92, 18], ['9 Mbit/s', 9, 'ofdm', -91, 18],
-  ['11 Mbit/s', 11, 'dsss', -88, 19.5], ['12 Mbit/s', 12, 'ofdm', -89, 18], ['MCS1', 13, 'ht', -88, 18],
-  ['18 Mbit/s', 18, 'ofdm', -87, 18], ['MCS2', 19.5, 'ht', -86, 18], ['24 Mbit/s', 24, 'ofdm', -84, 17],
-  ['MCS3', 26, 'ht', -83, 17], ['36 Mbit/s', 36, 'ofdm', -80, 17], ['MCS4', 39, 'ht', -80, 16],
-  ['48 Mbit/s', 48, 'ofdm', -76, 16], ['MCS5', 52, 'ht', -76, 15], ['54 Mbit/s', 54, 'ofdm', -75, 16],
-  ['MCS6', 58.5, 'ht', -74, 14], ['MCS7', 65, 'ht', -72, 14],
+  ['1 Mbit/s', 1, 'dsss', -97, 19.5], ['2 Mbit/s', 2, 'dsss', -95, 19.5], ['5.5 Mbit/s', 5.5, 'dsss', -92, 19.5],
+  ['6 Mbit/s', 6, 'ofdm', -92, 18], ['MCS0', 6.5, 'ht', -91, 18], ['9 Mbit/s', 9, 'ofdm', -90, 18],
+  ['11 Mbit/s', 11, 'dsss', -88, 19.5], ['12 Mbit/s', 12, 'ofdm', -88, 18], ['MCS1', 13, 'ht', -87, 18],
+  ['18 Mbit/s', 18, 'ofdm', -86, 18], ['MCS2', 19.5, 'ht', -85, 18], ['24 Mbit/s', 24, 'ofdm', -83, 17],
+  ['MCS3', 26, 'ht', -82, 17], ['36 Mbit/s', 36, 'ofdm', -79, 17], ['MCS4', 39, 'ht', -78, 16],
+  ['48 Mbit/s', 48, 'ofdm', -74, 16], ['MCS5', 52, 'ht', -74, 15], ['54 Mbit/s', 54, 'ofdm', -72, 16],
+  ['MCS6', 58.5, 'ht', -72, 14], ['MCS7', 65, 'ht', -70, 14],
 ].map(([name, mbps, kind, sens, dbm], i) => ({ i, name, mbps, kind, sens, dbm }));
 const RATE_1M = RATES[0], RATE_6M = RATES[3];
 const basicRate = (band) => (band === 5 ? RATE_6M : RATE_1M);
 
-const NOISE_DBM = -95;        // what a receiver hears when nobody sends
+// A data sheet measures the sensitivity over a cable in a shielded box, where the receiver
+// hears nothing but the thermal noise of its bandwidth and its own amplifier. On a bench
+// in a building the 2.4 and 5 GHz bands are never that quiet, and the board's own
+// electronics sit next to its antenna: the floor is a few dB higher, and every rate needs
+// that much more signal than its data sheet figure.
+const QUIET_DBM = -95;        // the floor the sensitivities were measured on
+const NOISE_DBM = -90;        // what a receiver hears here when nobody sends
+const snrFor = (rate) => rate.sens - QUIET_DBM;      // dB over the noise a rate needs for its data sheet loss
+const RATE_MARGIN = 5;        // dB a chip wants on top of that before it picks a rate
 const CCA_DBM = -82;          // a WiFi signal this strong makes the channel count as busy
 const ED_DBM = -62;           // and anything else in the band from here on
 const ccaLimit = (x) => (x.sys === SYS ? CCA_DBM : ED_DBM);
@@ -63,6 +72,10 @@ const RETRY_LIMIT = 7;        // transmissions of one frame before the chip give
 const QUEUE_LIMIT = 32;       // frames a chip holds for sending
 const BEACON_US = 102400;     // 100 time units of 1024 µs
 const DWELL_US = 120000;      // how long a scan listens on one channel
+const WAKE_US = [5000, 40000];        // a radio that was idle needs this long before a scan begins
+const HOP_US = [2000, 5000];  // and this long on a new channel before it asks
+const KEY_TRIES = 3;          // how often an access point sends a message of the handshake
+const WEAK_DBM = -85;         // below this a failed handshake says nothing about the password
 const BEACON_LOSS_US = 6e6;   // a station gives up on its access point after this long without a beacon
 const STA_IDLE_US = 300e6;    // an access point forgets a station it has not heard for this long
 const KEEPALIVE_US = 10e6;
@@ -83,13 +96,20 @@ function ackRate(band, rate) {
   return rate.mbps >= 24 ? RATES[11] : rate.mbps >= 12 ? RATES[7] : RATE_6M;
 }
 
-// The chance that a frame of this length is lost, when it arrives `margin` dB above the
-// sensitivity of its rate. A data sheet gives the sensitivity as the level at which one
-// frame of 1000 bytes in ten is lost; from there the errors grow tenfold with every
-// 2.5 dB less, so a few dB decide between nearly all frames and nearly none.
+// The chance that a frame of this length is lost, when it arrives `margin` dB above what
+// its rate needs. A data sheet gives the sensitivity as the level at which one frame of
+// 1000 bytes in ten is lost; from there the errors grow tenfold with every 1.5 dB less,
+// so two or three dB decide between nearly all frames and nearly none. The preamble has
+// to be found as well, which is why a short frame counts as a little longer than it is.
+// That the edge of the range is wide all the same comes from the fading in radio.js: the
+// level of a far link moves by more dB than that within a second.
+const PREAMBLE_BYTES = 24;
 function lossChance(margin, bytes) {
-  return 1 - Math.exp(-0.105 * Math.pow(10, -margin / 2.5) * Math.max(bytes, 14) / 1000);
+  return 1 - Math.exp(-0.105 * Math.pow(10, -margin / 1.5) * (Math.max(bytes, 14) + PREAMBLE_BYTES) / 1000);
 }
+
+// A time between two limits, in microseconds: how long a chip takes for something.
+const between = (air, lo, hi) => lo + air.rand() * (hi - lo);
 
 const BROADCAST = 'FF:FF:FF:FF:FF:FF';
 const isGroup = (mac) => (parseInt(mac.slice(0, 2), 16) & 1) === 1;
@@ -177,7 +197,7 @@ class Radio {
     const air = this.air;
     const r = air.receive(x, this, { mhz: x.mhz, bw: x.bw, noise: NOISE_DBM });
     if (r.deaf) return { ok: false, rssi: r.rssi, hit: true };
-    const ok = air.rand() >= lossChance(r.rssi - x.rate.sens - r.rise, x.bytes);
+    const ok = air.rand() >= lossChance(r.sinr - snrFor(x.rate), x.bytes);
     return { ok, rssi: r.rssi, hit: !ok && r.rise > 3 };
   }
 
@@ -205,7 +225,7 @@ class Radio {
     let best = base;
     for (const r of RATES) {
       if (this.band === 5 && r.kind === 'dsss') continue;
-      if (r.sens <= p.rssi - 5 && r.mbps > best.mbps) best = r;
+      if (snrFor(r) + RATE_MARGIN <= p.rssi - NOISE_DBM && r.mbps > best.mbps) best = r;
     }
     let i = best.i - 2 * (tries >> 1);
     while (i > base.i && this.band === 5 && RATES[i].kind === 'dsss') i--;
@@ -360,8 +380,11 @@ class MacIf {
     this.enabled = true;        // false: the chip does not use this interface right now
     this.input = null;          // (src, dst, proto, packet): a packet for the host behind this interface
     this.onAction = null;       // (frame, rssi): a vendor action frame (ESP-NOW)
+    this.lag = [1000, 6000];    // µs the chip takes to work out an answer: least and most
     radio.ifs.push(this);
   }
+  // Runs fn once the chip has worked out its next step; `times` as long for the harder ones.
+  think(fn, times = 1) { return this.air.after(times * between(this.air, this.lag[0], this.lag[1]), fn); }
   detach() { const i = this.radio.ifs.indexOf(this); if (i >= 0) this.radio.ifs.splice(i, 1); }
   tx(frame, done) { frame.ta = this.mac; return this.radio.send(frame, done); }
 }
@@ -448,35 +471,24 @@ class ApIf extends MacIf {
     switch (f.kind) {
       case 'probe-req':
         if (f.ssid === this.ssid || (f.ssid === '' && !this.hidden)) {
-          this.tx({ kind: 'probe-resp', ra: mac, bssid: this.mac, ssid: this.ssid, ch: this.radio.ch, secure: this.secure, limit: 4, len: HDR + 12 + 2 + this.ssid.length + 14 + 6 + (this.secure ? 22 : 0) + 28 });
+          this.think(() => {
+            if (!this.up) return;
+            this.tx({ kind: 'probe-resp', ra: mac, bssid: this.mac, ssid: this.ssid, ch: this.radio.ch, secure: this.secure, limit: 4, len: HDR + 12 + 2 + this.ssid.length + 14 + 6 + (this.secure ? 22 : 0) + 28 });
+          });
         }
         break;
-      case 'auth':
+      case 'auth': {
         if (f.bssid !== this.mac || f.step !== 1) break;
         if (s) this.drop(mac);
-        this.stations.set(mac, { state: 'auth', aid: 0, since: this.air.t, last: this.air.t, rssi, away: false, held: [], tries: 0, timer: null });
-        this.tx({ kind: 'auth', ra: mac, bssid: this.mac, step: 2, status: 0, len: HDR + 6 });
+        const fresh = { state: 'auth', aid: 0, since: this.air.t, last: this.air.t, rssi, away: false, held: [], tries: 0, timer: null };
+        this.stations.set(mac, fresh);
+        this.think(() => { if (this.stations.get(mac) === fresh) this.tx({ kind: 'auth', ra: mac, bssid: this.mac, step: 2, status: 0, len: HDR + 6 }); });
         break;
+      }
       case 'assoc-req': {
         if (f.bssid !== this.mac) break;
         if (!s) { this.tx({ kind: 'deauth', ra: mac, bssid: this.mac, reason: REASON.NOT_AUTHED, len: HDR + 2, limit: 3 }); break; }
-        if (f.ssid !== this.ssid) { this.tx({ kind: 'assoc-resp', ra: mac, bssid: this.mac, status: 1, aid: 0, len: HDR + 6 + 30 }); this.drop(mac); break; }
-        if (this.count() >= this.max) { this.tx({ kind: 'assoc-resp', ra: mac, bssid: this.mac, status: 17, aid: 0, len: HDR + 6 + 30 }); this.drop(mac); break; }
-        const used = new Set([...this.stations.values()].map((x) => x.aid));
-        let aid = 1;
-        while (used.has(aid)) aid++;
-        s.aid = aid;
-        s.state = 'assoc';
-        this.tx({ kind: 'assoc-resp', ra: mac, bssid: this.mac, status: 0, aid, len: HDR + 6 + 30 });
-        if (!this.secure) { this.join(mac, s); break; }
-        // WPA2: the access point opens the handshake and repeats its first message for a while
-        s.anonce = Math.floor(this.air.rand() * 0xffffffff);
-        const first = () => {
-          if (s.tries++ >= 3) { this.kick(mac, REASON.HANDSHAKE_4WAY_TIMEOUT); return; }
-          this.data(mac, this.mac, 'eapol', { msg: 1, nonce: s.anonce, len: 95 });
-          s.timer = this.air.after(1e6, first);
-        };
-        first();
+        this.think(() => { if (this.stations.get(mac) === s) this.admit(mac, s, f); });
         break;
       }
       case 'data':
@@ -496,9 +508,15 @@ class ApIf extends MacIf {
           if (s.state !== 'assoc') break;
           if (f.pkt.msg === 2) {
             if (f.pkt.mic !== hash32(pmkOf(this.ssid, this.pass) + ':' + s.anonce + ':' + f.pkt.nonce)) { s.badKey = true; break; }
+            // the key fits: the third message, repeated like the first until the fourth comes
             this.air.cancel(s.timer);
-            this.data(mac, this.mac, 'eapol', { msg: 3, nonce: s.anonce, len: 151 });
-            s.timer = this.air.after(3e6, () => this.kick(mac, REASON.HANDSHAKE_4WAY_TIMEOUT));
+            s.tries = 0;
+            const third = () => {
+              if (s.tries++ >= KEY_TRIES) { this.kick(mac, REASON.HANDSHAKE_4WAY_TIMEOUT); return; }
+              this.data(mac, this.mac, 'eapol', { msg: 3, nonce: s.anonce, len: 151 });
+              s.timer = this.air.after(1e6, third);
+            };
+            s.timer = this.think(third, 2);
           } else if (f.pkt.msg === 4) this.join(mac, s);
           break;
         }
@@ -515,6 +533,31 @@ class ApIf extends MacIf {
         break;
       default:
     }
+  }
+
+  // Answers an association request of a station that has authenticated.
+  admit(mac, s, f) {
+    if (f.ssid !== this.ssid) { this.tx({ kind: 'assoc-resp', ra: mac, bssid: this.mac, status: 1, aid: 0, len: HDR + 6 + 30 }); this.drop(mac); return; }
+    if (this.count() >= this.max) { this.tx({ kind: 'assoc-resp', ra: mac, bssid: this.mac, status: 17, aid: 0, len: HDR + 6 + 30 }); this.drop(mac); return; }
+    const used = new Set([...this.stations.values()].map((x) => x.aid));
+    let aid = 1;
+    while (used.has(aid)) aid++;
+    s.aid = aid;
+    s.state = 'assoc';
+    if (!this.secure) { this.tx({ kind: 'assoc-resp', ra: mac, bssid: this.mac, status: 0, aid, len: HDR + 6 + 30 }); this.join(mac, s); return; }
+    // WPA2: the access point opens the handshake and repeats its first message for a while
+    s.anonce = Math.floor(this.air.rand() * 0xffffffff);
+    s.tries = 0;
+    const first = () => {
+      if (s.tries++ >= KEY_TRIES) { this.kick(mac, REASON.HANDSHAKE_4WAY_TIMEOUT); return; }
+      this.data(mac, this.mac, 'eapol', { msg: 1, nonce: s.anonce, len: 95 });
+      s.timer = this.air.after(1e6, first);
+    };
+    this.air.cancel(s.timer);
+    s.timer = null;
+    this.tx({ kind: 'assoc-resp', ra: mac, bssid: this.mac, status: 0, aid, len: HDR + 6 + 30 }, () => {
+      if (this.stations.get(mac) === s && s.state === 'assoc' && !s.timer) s.timer = this.think(first, 2);
+    });
   }
 
   // A frame from a station: to the host behind the access point, to another station, or both.
@@ -572,6 +615,7 @@ class StaIf extends MacIf {
     this.failures = 0;
     this.authTries = 0;
     this.away = false;
+    this.keyed = false;         // the access point has acknowledged this station's answer in the handshake
   }
 
   /* ---- scanning ---- */
@@ -597,11 +641,14 @@ class StaIf extends MacIf {
       const hit = o.first ? [...found.values()].filter((e) => e.ssid === o.ssid) : [];
       if (i >= o.channels.length || hit.length) { leave([...found.values()]); return; }
       radio.tune(o.channels[i++]);
-      this.tx({ kind: 'probe-req', ra: BROADCAST, bssid: BROADCAST, ssid: o.ssid || '', len: HDR + 2 + (o.ssid || '').length + 14 + 28 });
-      this.timer = air.after(o.dwell || DWELL_US, step);
+      this.timer = air.after(between(air, HOP_US[0], HOP_US[1]), () => {
+        if (job.stop) return;
+        this.tx({ kind: 'probe-req', ra: BROADCAST, bssid: BROADCAST, ssid: o.ssid || '', len: HDR + 2 + (o.ssid || '').length + 14 + 28 });
+        this.timer = air.after(o.dwell || DWELL_US, step);
+      });
     };
     radio.away = true;
-    if (linked) { this.doze(true); this.timer = air.after(3000, step); } else step();
+    if (linked) { this.doze(true); this.timer = air.after(3000, step); } else this.timer = air.after(between(air, WAKE_US[0], WAKE_US[1]), step);
   }
 
   // Tells the access point that this station is off the channel for a while.
@@ -658,7 +705,8 @@ class StaIf extends MacIf {
       this.ap = { ...fit[0] };
       this.radio.tune(this.ap.ch);
       this.authTries = 0;
-      this.auth();
+      this.state = 'auth';
+      this.timer = this.think(() => this.auth(), 3);
     });
   }
 
@@ -694,7 +742,7 @@ class StaIf extends MacIf {
 
   retry(us) {
     this.air.cancel(this.timer);
-    this.timer = this.air.after(us, () => { if (this.state === 'idle' && this.want) this.search(); });
+    this.timer = this.air.after(us * (0.75 + 0.5 * this.air.rand()), () => { if (this.state === 'idle' && this.want) this.search(); });
   }
 
   // Leaves the network. quiet: do not report it as a loss.
@@ -748,7 +796,10 @@ class StaIf extends MacIf {
         this.air.cancel(this.timer);
         if (f.status !== 0) { this.lost(REASON.AUTH_FAIL); break; }
         this.state = 'assoc';
-        this.tx({ kind: 'assoc-req', ra: ap.bssid, bssid: ap.bssid, ssid: ap.ssid, len: HDR + 4 + 2 + ap.ssid.length + 14 + (ap.secure ? 22 : 0) + 28 });
+        this.think(() => {
+          if (this.ap !== ap || this.state !== 'assoc') return;
+          this.tx({ kind: 'assoc-req', ra: ap.bssid, bssid: ap.bssid, ssid: ap.ssid, len: HDR + 4 + 2 + ap.ssid.length + 14 + (ap.secure ? 22 : 0) + 28 });
+        });
         this.timer = this.air.after(1e6, () => this.lost(REASON.ASSOC_EXPIRE));
         break;
       case 'assoc-resp':
@@ -758,17 +809,27 @@ class StaIf extends MacIf {
         this.aid = f.aid;
         if (!ap.secure) { this.linked(); break; }
         this.state = 'key';
+        this.keyed = false;
         this.timer = this.air.after(4e6, () => this.lost(REASON.HANDSHAKE_TIMEOUT));
         break;
       case 'data':
         if (f.proto === 'eapol') {
+          // the fourth message got lost and the access point asks again
+          if (this.state === 'run' && f.pkt.msg === 3) { this.l2raw(ap.bssid, 'eapol', { msg: 4, len: 95 }); break; }
           if (this.state !== 'key') break;
           if (f.pkt.msg === 1) {
-            const nonce = Math.floor(this.air.rand() * 0xffffffff);
-            this.l2raw(ap.bssid, 'eapol', { msg: 2, nonce, mic: hash32(pmkOf(ap.ssid, this.pass) + ':' + f.pkt.nonce + ':' + nonce), len: 117 });
+            // working out the keys takes the chip a moment
+            this.think(() => {
+              if (this.ap !== ap || this.state !== 'key') return;
+              const nonce = Math.floor(this.air.rand() * 0xffffffff);
+              this.l2raw(ap.bssid, 'eapol', { msg: 2, nonce, mic: hash32(pmkOf(ap.ssid, this.pass) + ':' + f.pkt.nonce + ':' + nonce), len: 117 }, (ok) => { if (ok && this.ap === ap) this.keyed = true; });
+            }, 3);
           } else if (f.pkt.msg === 3) {
-            this.l2raw(ap.bssid, 'eapol', { msg: 4, len: 95 });
-            this.linked();
+            this.think(() => {
+              if (this.ap !== ap || this.state !== 'key') return;
+              this.l2raw(ap.bssid, 'eapol', { msg: 4, len: 95 });
+              this.linked();
+            });
           }
           break;
         }
@@ -777,7 +838,10 @@ class StaIf extends MacIf {
       case 'deauth':
       case 'disassoc':
         if (this.state === 'idle' || this.state === 'scan') break;
-        // thrown out in the middle of the handshake: the password did not fit
+        // Thrown out in the middle of the handshake: the password did not fit, if the access
+        // point got this station's answer and still did not go on. If it never got it, or
+        // the signal is weak, the handshake just timed out.
+        if (f.reason === REASON.HANDSHAKE_4WAY_TIMEOUT && this.state === 'key' && (!this.keyed || ap.rssi < WEAK_DBM)) { this.lost(REASON.HANDSHAKE_TIMEOUT); break; }
         this.lost(f.reason);
         break;
       default:
@@ -826,7 +890,7 @@ function describe(f, ip) {
 }
 
 PG.wifi = {
-  SYS, Radio, ApIf, StaIf, RATES, CHANNELS, REASON, REASON_TEXT, BROADCAST, BEACON_US, KIND_NAME, NOISE_DBM,
+  SYS, Radio, ApIf, StaIf, RATES, CHANNELS, REASON, REASON_TEXT, BROADCAST, BEACON_US, KIND_NAME, NOISE_DBM, QUIET_DBM, WEAK_DBM,
   bandOf, mhzOf, bwOf, airtime, lossChance, isGroup, macAdd, hash32, describe,
 };
 })(globalThis.PG = globalThis.PG || {});

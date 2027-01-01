@@ -1,10 +1,19 @@
 // compiler.js
 // Translates a subset of Arduino C++ into a JavaScript generator program.
 //
-//   tokenize()  text -> tokens, including #define / #ifdef handling
+//   tokenize()  text -> tokens, including #define / #ifdef / #include "file.h" handling
 //   Parser      tokens -> syntax tree
 //   Gen         syntax tree -> JavaScript source, with enough static typing to get
 //               integer division, char printing and narrow-integer wrap-around right
+//
+// A sketch is one file or several, as in the Arduino IDE. The .ino files together are one
+// translation unit and every .cpp or .c file is one of its own; a header is compiled
+// wherever it is included. Each unit is read with its own macros, types and declarations,
+// and the Linker joins them: one definition per function and per variable, found by the
+// other units through a prototype or an extern declaration.
+//
+// A place in the source is one number: the index of the file times FILE_STEP plus the line.
+// For the first file, the sketch itself, that is simply the line.
 //
 // Every user function becomes a generator (function*), so delay() can suspend the
 // sketch and the simulator can advance virtual time. User identifiers are prefixed
@@ -15,6 +24,12 @@
 
 const { CONSTS, PIN_CONSTS, FLOAT_CONSTS, FUNCS, CLASSES, OBJECTS, CLASS_ALIASES, STRING_METHODS } = PG.api;
 
+const FILE_STEP = 100000;       // lines a file can have; see the note on places above
+// A place -> { file: index in the list of files, line }
+const locate = (pos) => ({ file: Math.floor((pos || 0) / FILE_STEP), line: (pos || 0) % FILE_STEP });
+
+// line is a place while the error travels through the compiler; compile() turns it into
+// the line and the name of the file (`file`) before it leaves.
 class CompileError extends Error {
   constructor(message, line, col) {
     super(message);
@@ -176,29 +191,41 @@ function stripComment(text) {
   return out.trim();
 }
 
-function tokenize(src) {
-  // Pass 1: split into directive lines and code chunks, applying #if logic.
-  src = src.replace(/\r\n?/g, '\n');
-  const lines = src.split('\n');
+const MAIN_FILE = 'sketch.ino';      // what the sketch itself is called among its files
+// Headers of the C library: they do not bring the Arduino functions with them.
+const C_HEADERS = new Set(['math.h', 'stdio.h', 'stdlib.h', 'string.h', 'stdint.h']);
+
+// What a file of a sketch is, by its name: 'ino' (part of the sketch itself), 'header'
+// (read where it is included), 'source' (compiled on its own), or null.
+function fileKind(name) {
+  if (/\.ino$/i.test(name)) return 'ino';
+  if (/\.(h|hpp)$/i.test(name)) return 'header';
+  if (/\.(cpp|c)$/i.test(name)) return 'source';
+  return null;
+}
+
+// Reads one translation unit into a list of tokens.
+//   files   every file of the sketch, [{ name, code }]; a place names a file by its index
+//   roots   the indexes of the files the unit is made of: the .ino files, or one .cpp file
+//   isC     the unit is a .c file, which is compiled as C
+// An #include of a file of the sketch is read in place, with the macros that are defined
+// at that point; any other #include is noted in `includes`.
+// Returns { tokens, includes, macros, used, counts }: used holds the files that were read,
+// and counts says how often each of them added code (a second reading that an include guard
+// skips adds none).
+function tokenize(files, roots, isC) {
+  if (typeof files === 'string') files = [{ name: MAIN_FILE, code: files }];
+  if (!roots) roots = [0];
   const macros = new Map();   // name -> tokens
-  for (const [name, value] of [['ESP32', 1], ['ARDUINO', 10819], ['ARDUINO_ARCH_ESP32', 1]]) {
-    macros.set(name, [{ t: 'num', v: value, isFloat: false, line: 1, col: 1 }]);
+  for (const [name, value] of [['ESP32', 1], ['ARDUINO', 10819], ['ARDUINO_ARCH_ESP32', 1], ['__cplusplus', isC ? 0 : 201703]]) {
+    if (value) macros.set(name, [{ t: 'num', v: value, isFloat: false, line: 1, col: 1 }]);
   }
   const includes = [];
   const out = [];
-  const condStack = [];       // { active, taken, parentActive, line }
-  let active = true;
-  let inBlockComment = false;
-  let rawEnd = null;            // inside a raw string that runs over several lines: its closing text
-  let chunk = '', chunkLine = 1;
-
-  const flush = () => {
-    if (chunk.trim()) {
-      const raw = lexRaw(chunk, chunkLine);
-      for (const t of raw) expandInto(t, out, 0);
-    }
-    chunk = '';
-  };
+  const once = new Set();     // files that said #pragma once
+  const used = new Set();
+  const counts = new Map();
+  const stack = [];           // the files being read, the innermost last
 
   function expandInto(tok, target, depth) {
     if (tok.t === 'id' && macros.has(tok.v) && depth < 20) {
@@ -206,94 +233,147 @@ function tokenize(src) {
     } else target.push(tok);
   }
 
-  for (let li = 0; li < lines.length; li++) {
-    let text = lines[li];
-    const lineNo = li + 1;
-    const trimmed = text.trimStart();
-
-    if (!inBlockComment && !rawEnd && trimmed.startsWith('#')) {
-      // join continuation lines
-      let full = trimmed;
-      let extra = 0;
-      while (full.endsWith('\\') && li + 1 < lines.length) { full = full.slice(0, -1) + ' ' + lines[++li]; extra++; }
-      flush();
-      chunkLine = lineNo + extra + 1;
-      const body = stripComment(full.slice(1));
-      const m = /^([a-zA-Z_]+)\s*(.*)$/.exec(body);
-      if (!m) continue;
-      const dir = m[1], rest = m[2].trim();
-      const fail = (msg) => { throw new CompileError(msg, lineNo, 1); };
-
-      if (dir === 'ifdef' || dir === 'ifndef' || dir === 'if') {
-        let cond;
-        if (dir === 'ifdef') cond = macros.has(rest);
-        else if (dir === 'ifndef') cond = !macros.has(rest);
-        else cond = evalIf(rest, macros);
-        condStack.push({ parentActive: active, taken: cond, line: lineNo });
-        active = active && cond;
-      } else if (dir === 'elif' || dir === 'else') {
-        const top = condStack[condStack.length - 1];
-        if (!top) fail(`#${dir} without a matching #if`);
-        const cond = dir === 'else' ? true : evalIf(rest, macros);
-        active = top.parentActive && !top.taken && cond;
-        if (active) top.taken = true;
-      } else if (dir === 'endif') {
-        const top = condStack.pop();
-        if (!top) fail('#endif without a matching #if');
-        active = top.parentActive;
-      } else if (!active) {
-        // skipped region
-      } else if (dir === 'include') {
-        const inc = /^[<"]([^>"]+)[>"]/.exec(rest);
-        if (!inc) fail('#include needs a file name, for example #include <Wire.h>');
-        includes.push({ name: inc[1], line: lineNo });
-      } else if (dir === 'define') {
-        const dm = /^([A-Za-z_][A-Za-z0-9_]*)(\(?)(.*)$/.exec(rest);
-        if (!dm) fail('#define needs a name, for example #define LED_PIN 4');
-        if (dm[2] === '(') fail(`Macros with parameters, such as ${dm[1]}(...), are not supported here. Write a normal function instead.`);
-        const repl = lexRaw(dm[3], lineNo);
-        const expanded = [];
-        for (const t of repl) expandInto(t, expanded, 0);
-        macros.set(dm[1], expanded);
-      } else if (dir === 'undef') {
-        macros.delete(rest);
-      } else if (dir === 'pragma' || dir === 'error' || dir === 'warning' || dir === 'line') {
-        if (dir === 'error') fail('#error ' + rest);
-      } else {
-        fail(`Unknown preprocessor directive #${dir}`);
+  // #include: a file of the sketch is read here and now, a library is only noted.
+  function include(name, quoted, lineNo, fail) {
+    const plain = name.replace(/^\.\//, '');
+    let at = files.findIndex((f) => f.name === plain);
+    if (at >= 0 && !quoted && KNOWN_HEADERS.has(plain)) at = -1;      // <Wire.h> is the library, whatever the sketch holds
+    if (at < 0) {
+      if (quoted && !KNOWN_HEADERS.has(name)) {
+        const near = files.find((f) => f.name.toLowerCase() === plain.toLowerCase());
+        if (near) fail(`There is no file "${name}" in this sketch, but there is "${near.name}". Capital and small letters count.`);
+        if (/[\\/]/.test(plain)) fail(`"${name}" names a folder, and a sketch here is a flat list of files. Add the file to the sketch and include it by its name alone.`);
+        fail(`There is no file "${name}" in this sketch, and no built-in library of that name. Add the file with the + next to the file names, or check the spelling.`);
       }
-      continue;
+      includes.push({ name, line: lineNo });
+      return;
     }
-
-    if (!active) {
-      // keep line numbering, drop content (but track block comments roughly)
-      if (!chunk) chunkLine = lineNo + 1;
-      else chunk += '\n';
-      continue;
+    const kind = fileKind(files[at].name);
+    if (kind !== 'header') {
+      fail(kind === 'ino' ? `"${plain}" is a part of the sketch itself: all .ino files are joined into one before compiling, so it needs no #include.`
+        : `"${plain}" is compiled on its own, so it cannot be included. Put the declarations other files need into a header (${plain.replace(/\.\w+$/, '.h')}) and include that.`);
     }
-    if (!chunk) chunkLine = lineNo;
-    chunk += text + '\n';
-    // track /* */ across lines so a '#' inside a comment is not a directive
-    let k = 0;
-    while (k < text.length) {
-      if (inBlockComment) { const e = text.indexOf('*/', k); if (e < 0) break; inBlockComment = false; k = e + 2; continue; }
-      if (rawEnd) { const e = text.indexOf(rawEnd, k); if (e < 0) break; k = e + rawEnd.length; rawEnd = null; continue; }
-      const ch = text[k];
-      if (ch === 'R' && text[k + 1] === '"' && !(k > 0 && isIdPart(text[k - 1]))) {
-        const open = text.indexOf('(', k + 2);
-        if (open >= 0) { rawEnd = ')' + text.slice(k + 2, open) + '"'; k = open + 1; continue; }
-      }
-      if (ch === '"' || ch === "'") { k++; while (k < text.length && text[k] !== ch) { if (text[k] === '\\') k++; k++; } k++; continue; }
-      if (ch === '/' && text[k + 1] === '/') break;
-      if (ch === '/' && text[k + 1] === '*') { inBlockComment = true; k += 2; continue; }
-      k++;
-    }
+    if (once.has(at)) return;
+    if (stack.length > 40) fail(`"${plain}" includes itself, directly or through another header. Put #pragma once on its first line.`);
+    read(at);
   }
-  flush();
-  if (condStack.length) throw new CompileError('This #if is never closed with #endif', condStack[condStack.length - 1].line, 1);
-  const lastLine = lines.length;
-  out.push({ t: 'eof', v: '<end of sketch>', line: lastLine, col: 1 });
-  return { tokens: out, includes, macros };
+
+  function read(fi) {
+    const base = fi * FILE_STEP;
+    const lines = files[fi].code.replace(/\r\n?/g, '\n').split('\n');
+    if (lines.length >= FILE_STEP) throw new CompileError(`${files[fi].name} is too long for this simulator`, base + 1, 1);
+    used.add(fi);
+    stack.push(fi);
+    const before = out.length;
+    const condStack = [];       // { taken, parentActive, line }
+    let active = true;
+    let inBlockComment = false;
+    let rawEnd = null;            // inside a raw string that runs over several lines: its closing text
+    let chunk = '', chunkLine = base + 1;
+
+    const flush = () => {
+      if (chunk.trim()) {
+        const raw = lexRaw(chunk, chunkLine);
+        for (const t of raw) expandInto(t, out, 0);
+      }
+      chunk = '';
+    };
+
+    for (let li = 0; li < lines.length; li++) {
+      const text = lines[li];
+      const lineNo = base + li + 1;
+      const trimmed = text.trimStart();
+
+      if (!inBlockComment && !rawEnd && trimmed.startsWith('#')) {
+        // join continuation lines
+        let full = trimmed;
+        let extra = 0;
+        while (full.endsWith('\\') && li + 1 < lines.length) { full = full.slice(0, -1) + ' ' + lines[++li]; extra++; }
+        flush();
+        chunkLine = lineNo + extra + 1;
+        const body = stripComment(full.slice(1));
+        const m = /^([a-zA-Z_]+)\s*(.*)$/.exec(body);
+        if (!m) continue;
+        const dir = m[1], rest = m[2].trim();
+        const fail = (msg) => { throw new CompileError(msg, lineNo, 1); };
+
+        if (dir === 'ifdef' || dir === 'ifndef' || dir === 'if') {
+          let cond;
+          if (dir === 'ifdef') cond = macros.has(rest);
+          else if (dir === 'ifndef') cond = !macros.has(rest);
+          else cond = evalIf(rest, macros);
+          condStack.push({ parentActive: active, taken: cond, line: lineNo });
+          active = active && cond;
+        } else if (dir === 'elif' || dir === 'else') {
+          const top = condStack[condStack.length - 1];
+          if (!top) fail(`#${dir} without a matching #if`);
+          const cond = dir === 'else' ? true : evalIf(rest, macros);
+          active = top.parentActive && !top.taken && cond;
+          if (active) top.taken = true;
+        } else if (dir === 'endif') {
+          const top = condStack.pop();
+          if (!top) fail('#endif without a matching #if');
+          active = top.parentActive;
+        } else if (!active) {
+          // skipped region
+        } else if (dir === 'include') {
+          const inc = /^([<"])([^>"]+)[>"]/.exec(rest);
+          if (!inc) fail('#include needs a file name, for example #include <Wire.h>');
+          include(inc[2].trim(), inc[1] === '"', lineNo, fail);
+        } else if (dir === 'define') {
+          const dm = /^([A-Za-z_][A-Za-z0-9_]*)(\(?)(.*)$/.exec(rest);
+          if (!dm) fail('#define needs a name, for example #define LED_PIN 4');
+          if (dm[2] === '(') fail(`Macros with parameters, such as ${dm[1]}(...), are not supported here. Write a normal function instead.`);
+          const repl = lexRaw(dm[3], lineNo);
+          const expanded = [];
+          for (const t of repl) expandInto(t, expanded, 0);
+          macros.set(dm[1], expanded);
+        } else if (dir === 'undef') {
+          macros.delete(rest);
+        } else if (dir === 'pragma' || dir === 'error' || dir === 'warning' || dir === 'line') {
+          if (dir === 'error') fail('#error ' + rest);
+          if (dir === 'pragma' && /^once\b/.test(rest)) once.add(fi);
+        } else {
+          fail(`Unknown preprocessor directive #${dir}`);
+        }
+        continue;
+      }
+
+      if (!active) {
+        // keep line numbering, drop content (but track block comments roughly)
+        if (!chunk) chunkLine = lineNo + 1;
+        else chunk += '\n';
+        continue;
+      }
+      if (!chunk) chunkLine = lineNo;
+      chunk += text + '\n';
+      // track /* */ across lines so a '#' inside a comment is not a directive
+      let k = 0;
+      while (k < text.length) {
+        if (inBlockComment) { const e = text.indexOf('*/', k); if (e < 0) break; inBlockComment = false; k = e + 2; continue; }
+        if (rawEnd) { const e = text.indexOf(rawEnd, k); if (e < 0) break; k = e + rawEnd.length; rawEnd = null; continue; }
+        const ch = text[k];
+        if (ch === 'R' && text[k + 1] === '"' && !(k > 0 && isIdPart(text[k - 1]))) {
+          const open = text.indexOf('(', k + 2);
+          if (open >= 0) { rawEnd = ')' + text.slice(k + 2, open) + '"'; k = open + 1; continue; }
+        }
+        if (ch === '"' || ch === "'") { k++; while (k < text.length && text[k] !== ch) { if (text[k] === '\\') k++; k++; } k++; continue; }
+        if (ch === '/' && text[k + 1] === '/') break;
+        if (ch === '/' && text[k + 1] === '*') { inBlockComment = true; k += 2; continue; }
+        k++;
+      }
+    }
+    flush();
+    if (condStack.length) throw new CompileError('This #if is never closed with #endif', condStack[condStack.length - 1].line, 1);
+    stack.pop();
+    if (out.length > before) counts.set(fi, (counts.get(fi) || 0) + 1);
+    return base + lines.length;
+  }
+
+  let last = 1;
+  for (const fi of roots) last = read(fi);
+  out.push({ t: 'eof', v: '<end of file>', what: roots[0] === 0 ? 'the end of the sketch' : `the end of ${files[roots[0]].name}`, line: last, col: 1 });
+  return { tokens: out, includes, macros, used, counts };
 }
 
 function evalIf(expr, macros) {
@@ -398,17 +478,42 @@ const UNSUPPORTED_KEYWORDS = {
 };
 
 const LIB_ENUMS = ['esp_sleep_wakeup_cause_t', 'gpio_num_t', 'esp_err_t', 'wl_status_t', 'wifi_band_t', 'wifi_band_mode_t', 'wifi_auth_mode_t',
-  'WiFiEvent_t', 'arduino_event_id_t', 'wifi_mode_t', 'wifi_power_t', 'wifi_interface_t', 'wifi_second_chan_t', 'esp_now_send_status_t', 'esp_mac_type_t', 'wifi_err_reason_t'];
+  'WiFiEvent_t', 'arduino_event_id_t', 'wifi_mode_t', 'wifi_power_t', 'wifi_interface_t', 'wifi_second_chan_t', 'esp_now_send_status_t', 'esp_mac_type_t', 'wifi_err_reason_t', 'KeyState', 'sdcard_type_t'];
 // what a callback gets handed, and what a sketch fills in itself (those can be declared)
-const LIB_STRUCTS = ['WiFiEventInfo_t', 'arduino_event_info_t', 'esp_now_recv_info_t', 'esp_now_recv_info', 'wifi_tx_info_t', 'esp_now_peer_info_t'];
-const DECLARABLE = new Set(['esp_now_peer_info_t']);
+const LIB_STRUCTS = ['WiFiEventInfo_t', 'arduino_event_info_t', 'esp_now_recv_info_t', 'esp_now_recv_info', 'wifi_tx_info_t', 'esp_now_peer_info_t', 'sensors_event_t', 'TS_Point', 'decode_results', 'MIFARE_Key', 'MFRC522_Uid'];
+const DECLARABLE = new Set(['esp_now_peer_info_t', 'sensors_event_t', 'TS_Point', 'decode_results', 'MIFARE_Key']);
+// names the libraries give to plain types. fixed: an array of that many, as in "DeviceAddress probe;"
+const LIB_TYPES = [['KeypadEvent', 'char'], ['DeviceAddress', { arr: 'u8', fixed: 8 }],
+  ['MFRC522_StatusCode', 'i32'], ['MFRC522_PICC_Type', 'i32'], ['MFRC522_PICC_Command', 'i32'], ['decode_type_t', 'i32'], ['IRData', 'unknown']];
+
+// A type that a library class keeps inside itself, as in MFRC522::MIFARE_Key key; The three
+// tokens become one, with the name the type has in the tables above.
+function scopedTypes(tokens) {
+  const out = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const a = tokens[i], b = tokens[i + 1], c = tokens[i + 2];
+    const types = a.t === 'id' && Object.prototype.hasOwnProperty.call(CLASSES, a.v) ? CLASSES[a.v].types : null;
+    if (types && b && b.t === 'op' && b.v === '::' && c && c.t === 'id' && Object.prototype.hasOwnProperty.call(types, c.v)) {
+      out.push({ ...a, v: types[c.v] });
+      i += 2;
+    } else {
+      // MFRC522::Something name: a declaration with a type the class does not have
+      const d = tokens[i + 3];
+      if (types && b && b.t === 'op' && b.v === '::' && c && c.t === 'id' && d && d.t === 'id' && !(CLASSES[a.v].consts && c.v in CLASSES[a.v].consts)) {
+        throw new CompileError(`${a.v} has no type called "${c.v}". It has: ${Object.keys(types).map((n) => `${a.v}::${n}`).join(', ')}.`, c.line, c.col);
+      }
+      out.push(a);
+    }
+  }
+  return out;
+}
 
 class Parser {
   constructor(tokens) {
-    this.toks = tokens;
+    this.toks = scopedTypes(tokens);
     this.p = 0;
     // enum names of the libraries -> 'i32'; their structs -> 'unknown', read field by field
-    this.userTypes = new Map([...LIB_ENUMS.map((n) => [n, 'i32']), ...LIB_STRUCTS.map((n) => [n, 'unknown'])]);
+    this.userTypes = new Map([...LIB_ENUMS.map((n) => [n, 'i32']), ...LIB_STRUCTS.map((n) => [n, 'unknown']), ...LIB_TYPES]);
   }
 
   get tok() { return this.toks[this.p]; }
@@ -421,7 +526,7 @@ class Parser {
   fail(msg, tok) { tok = tok || this.tok; throw new CompileError(msg, tok.line, tok.col); }
 
   describe(tok) {
-    if (tok.t === 'eof') return 'the end of the sketch';
+    if (tok.t === 'eof') return tok.what || 'the end of the sketch';
     if (tok.t === 'str') return 'a string';
     if (tok.t === 'num') return `"${tok.v}"`;
     if (tok.t === 'chr') return 'a character';
@@ -455,7 +560,7 @@ class Parser {
   parseTypeSpec() {
     // qualifiers and base type words in any order
     const start = this.tok;
-    let isConst = false, isStatic = false, isRtc = false;
+    let isConst = false, isStatic = false, isRtc = false, isExtern = false, isInline = false;
     const words = [];
     let cls = null, user = null;
     for (;;) {
@@ -464,6 +569,8 @@ class Parser {
       if (QUALIFIERS.has(t.v)) {
         if (t.v === 'const' || t.v === 'constexpr') isConst = true;
         if (t.v === 'static') isStatic = true;
+        if (t.v === 'extern') isExtern = true;
+        if (t.v === 'inline') isInline = true;
         if (t.v === 'RTC_DATA_ATTR') isRtc = true;
         this.p++;
         continue;
@@ -492,7 +599,7 @@ class Parser {
     else if (user) type = this.userTypes.get(user);
     else if (!words.length) this.fail(`Expected a type but found ${this.describe(this.tok)}`, start);
     else type = this.combineWords(words, start);
-    return { type, isConst, isStatic, isRtc, tok: start, struct: user && DECLARABLE.has(user) ? user : null };
+    return { type, isConst, isStatic, isRtc, isExtern, isInline, tok: start, struct: user && DECLARABLE.has(user) ? user : null };
   }
 
   combinable(words, w) {
@@ -513,15 +620,20 @@ class Parser {
   }
 
   // After a type spec: optional * or & in front of a declarator name.
+  // this.constSelf says whether the thing declared is const itself: "const int x" and
+  // "char* const p" are, "const char* p" is a pointer that can change. It decides whether
+  // a global variable belongs to its file alone.
   parsePointerSuffix(spec) {
     let type = spec.type;
+    this.constSelf = spec.isConst;
     while (this.isOp('*') || this.isOp('&')) {
       const t = this.next();
       if (t.v === '&') this.fail('Reference parameters and variables (&) are not supported in this simulator. Return a value or use a global variable.', t);
       if (type === 'char') type = 'String';            // char* is treated as text
       else if (type === 'String') type = { arr: 'String', ptr: true };
       else type = { arr: type, ptr: true };
-      while (this.isId('const')) this.p++;
+      this.constSelf = false;
+      while (this.isId('const')) { this.p++; this.constSelf = true; }
     }
     return type;
   }
@@ -530,10 +642,25 @@ class Parser {
 
   parseProgram() {
     const decls = [];
+    const cBlocks = [];           // the extern "C" { blocks that are open
+    let cNext = false;            // extern "C" in front of a single declaration
     while (this.tok.t !== 'eof') {
       if (this.eatOp(';')) continue;
-      decls.push(this.parseTopLevel());
+      if (this.isId('extern') && this.peek().t === 'str') {
+        // extern "C": what follows is linked the way a .c file names its functions
+        const kw = this.next(), lang = this.next();
+        if (lang.v !== 'C' && lang.v !== 'C++') this.fail(`extern "${lang.v}" does not exist. The only one in use is extern "C".`, lang);
+        if (this.eatOp('{')) cBlocks.push({ tok: kw, c: lang.v === 'C' });
+        else cNext = lang.v === 'C';
+        continue;
+      }
+      if (cBlocks.length && this.isOp('}')) { this.next(); cBlocks.pop(); continue; }
+      const d = this.parseTopLevel();
+      if (cNext || (cBlocks.length && cBlocks[cBlocks.length - 1].c)) d.cLink = true;
+      cNext = false;
+      decls.push(d);
     }
+    if (cBlocks.length) this.fail('This extern "C" { is never closed with "}"', cBlocks[cBlocks.length - 1].tok);
     return { kind: 'Program', decls };
   }
 
@@ -552,7 +679,7 @@ class Parser {
     const spec = this.parseTypeSpec();
     const type = this.parsePointerSuffix(spec);
     const nameTok = this.expectId('after the type');
-    if (this.isOp('(') && this.looksLikeFunction(type)) return this.parseFunction(type, nameTok);
+    if (this.isOp('(') && this.looksLikeFunction(type)) return this.parseFunction(type, nameTok, spec);
     return this.parseVarDeclRest(spec, type, nameTok, true);
   }
 
@@ -697,7 +824,9 @@ class Parser {
     return { kind: 'Lambda', body, tok: open };
   }
 
-  parseFunction(retType, nameTok) {
+  parseFunction(retType, nameTok, spec) {
+    // static and inline: the function belongs to the file it is written in
+    const own = { isStatic: spec.isStatic, isInline: spec.isInline };
     this.expectOp('(');
     const params = [];
     if (this.isId('void') && this.peek().t === 'op' && this.peek().v === ')') this.p++;
@@ -717,10 +846,10 @@ class Parser {
       if (!this.eatOp(',')) break;
     }
     this.expectOp(')', 'after the parameter list');
-    if (this.eatOp(';')) return { kind: 'Proto', name: nameTok.v, ret: retType, params, line: nameTok.line };
+    if (this.eatOp(';')) return { kind: 'Proto', name: nameTok.v, ret: retType, params, line: nameTok.line, tok: nameTok, ...own };
     if (!this.isOp('{')) this.fail(`Expected "{" to start the body of ${nameTok.v}() but found ${this.describe(this.tok)}`);
     const body = this.parseBlock();
-    return { kind: 'Func', name: nameTok.v, ret: retType, params, body, line: nameTok.line, tok: nameTok };
+    return { kind: 'Func', name: nameTok.v, ret: retType, params, body, line: nameTok.line, tok: nameTok, ...own };
   }
 
   // Parses the rest of "type name ..." after the first name has been read.
@@ -728,7 +857,7 @@ class Parser {
     const decls = [];
     let type = firstType, nameTok = firstName;
     for (;;) {
-      const d = { name: nameTok.v, tok: nameTok, type, dims: [], init: null, ctorArgs: null };
+      const d = { name: nameTok.v, tok: nameTok, type, dims: [], init: null, ctorArgs: null, constSelf: this.constSelf };
       while (this.eatOp('[')) {
         d.dims.push(this.isOp(']') ? null : this.parseCond());
         this.expectOp(']', 'to close the array size');
@@ -1130,29 +1259,159 @@ class Scope {
   names(out = []) { for (let s = this; s; s = s.parent) out.push(...s.vars.keys()); return out; }
 }
 
+// How a declaration of a variable or a parameter is written: "int count", "char name[]".
+function declText(type, name) {
+  if (isArr(type)) return name ? `${typeLabel(type.arr)} ${name}[]` : `${typeLabel(type.arr)}*`;
+  return name ? `${typeLabel(type)} ${name}` : typeLabel(type);
+}
+
+// The prototype of a function, as a header would hold it.
+const protoText = (f) => `${declText(f.ret)} ${f.name}(${f.params.map((p) => declText(p.type, p.name)).join(', ')})`;
+
+// Two types that mean the same in a declaration. Text is a String here whether it was
+// written as char* or as char[], and a type the compiler could not pin down fits anything.
+function sameType(a, b) {
+  const norm = (t) => { const l = typeLabel(t); return l === 'char[]' ? 'String' : l; };
+  return a === 'unknown' || b === 'unknown' || norm(a) === norm(b);
+}
+
+// What two declarations of one function disagree in, or null.
+function protoDiff(a, b) {
+  if (a.params.length !== b.params.length) return 'parameters';
+  if (!sameType(a.ret, b.ret)) return 'type';
+  return a.params.every((p, i) => sameType(p.type, b.params[i].type)) ? null : 'parameters';
+}
+
+// Joins the translation units of a sketch. Every unit generates its own code; the linker
+// knows which unit defines each function and variable that the others can reach, and in
+// the end checks that everything a unit only declared is defined somewhere.
+class Linker {
+  constructor(files, units) {
+    this.files = files;
+    this.units = units;
+    this.multi = units.length > 1;
+    this.funcs = new Map();       // name -> { unit, sig }: the functions other units can call
+    this.vars = new Map();        // name -> { unit, tok, d, type }: the variables other units can reach
+    this.needs = [];              // { gen, sig, tok }: a function used where it is only declared
+    this.externs = [];            // { gen, name, v }: a variable declared with extern
+    this.uid = 0;
+    this.warnings = [];
+    this.usedClasses = new Set();
+    this.stmtLines = new Set();   // places that hold a statement: where a breakpoint can sit
+  }
+
+  fileOf(tok) { return (this.files[locate(tok.line).file] || this.files[0]).name; }
+  // "line 4", or "line 4 of motor.h" when the sketch has more than one file
+  where(tok) { return `line ${locate(tok.line).line}${this.files.length > 1 ? ' of ' + this.fileOf(tok) : ''}`; }
+  fail(msg, tok) { throw new CompileError(msg, tok ? tok.line : 1, tok ? tok.col : 1); }
+
+  // Says that two units both define the same thing. what: 'function' or 'variable'.
+  twice(what, name, a, b, fix) {
+    const fa = this.fileOf(a.tok), fb = this.fileOf(b.tok);
+    const subject = what === 'function' ? `The function ${name}()` : `"${name}"`;
+    if (fa === fb) {
+      // one header, read by both units
+      this.fail(`${subject} is defined in ${fa}, and both ${a.unit.file} and ${b.unit.file} include that file, so the sketch would hold it twice. ${fix}`, b.tok);
+    }
+    this.fail(`${subject} is defined twice: on ${this.where(a.tok)} and here in ${fb}. ${what === 'function' ? 'Keep one of the two.' : `Keep one of the two; the other file reaches it with an extern declaration.`}`, b.tok);
+  }
+
+  // Every sketch has setup() and loop(), in the sketch itself or in one of its files.
+  entry() {
+    const at = { line: 1, col: 1 };
+    if (!this.funcs.has('setup')) this.fail('Every sketch needs a setup() function:\n\nvoid setup() {\n  // runs once\n}', at);
+    if (!this.funcs.has('loop')) this.fail('Every sketch needs a loop() function:\n\nvoid loop() {\n  // runs again and again\n}', at);
+  }
+
+  // After all units are generated: what was only declared has to exist somewhere.
+  resolve() {
+    for (const n of this.needs) {
+      const def = this.funcs.get(n.sig.name);
+      const name = n.sig.name, here = n.gen.unit.file;
+      if (!def) {
+        if (!this.multi) this.fail(`The function ${name}() is declared but never defined`, n.sig.tok);
+        this.fail(`${name}() is declared on ${this.where(n.sig.tok)}, but no file of the sketch defines it. Write its body in the sketch or in a .cpp file.`, n.tok);
+      }
+      if (protoDiff(n.sig, def.sig)) {
+        this.fail(`${name}() is declared as "${protoText(n.sig)}" on ${this.where(n.sig.tok)}, but ${def.unit.file} defines it as "${protoText(def.sig)}". Both have to say the same, or ${here} will not find it.`, n.tok);
+      }
+      if (n.sig.c !== def.sig.c) {
+        const cFile = def.sig.c ? def.unit.file : here;
+        this.fail(`${name}() is defined in ${def.unit.file}, but ${here} looks for it under another name: ${cFile} is compiled as C, and C++ files name their functions differently. `
+          + `Wrap the declaration that the C++ files read: extern "C" { ${protoText(def.sig)}; }  In a header that both read, put #ifdef __cplusplus around the two lines with extern "C" { and }.`, n.tok);
+      }
+    }
+    for (const { name, v } of this.externs) {
+      const def = this.vars.get(name);
+      if (!def) {
+        if (v.used) this.fail(`"${name}" is declared with extern on ${this.where(v.tok)}, but no file of the sketch defines it. Add the definition to the sketch or to one .cpp file: ${declText(v.type, name)};`, v.used);
+      } else if (def.type && !sameType(def.type, v.type)) {
+        this.fail(`"${name}" is declared here as "${declText(v.type, name)}", but ${def.unit.file} defines it as "${declText(def.type, name)}"`, v.tok);
+      }
+    }
+    // a prototype nobody defines and nobody calls is no error, but probably unfinished
+    for (const u of this.units) {
+      for (const f of u.gen.funcs.values()) {
+        if (!f.defined && !f.needed && !this.funcs.has(f.name)) u.gen.warn(`${f.name}() is declared, but no file defines it yet`, f.tok);
+      }
+    }
+  }
+}
+
 class Gen {
-  constructor(ast, includes, board) {
+  // unit: the translation unit this code is for, { index, file, base, strict, isC, includes }
+  constructor(ast, unit, link, board) {
     this.ast = ast;
-    this.includes = includes;
+    this.unit = unit;
+    this.link = link;
+    this.includes = unit.includes;
     this.board = board;         // the board the sketch is for: it decides what SDA, A0 and LED_BUILTIN mean
-    this.funcs = new Map();     // name -> { ret, params }
+    this.funcs = new Map();     // name -> { name, ret, params, defined, internal, js, first, tok, c }
     this.globals = new Scope(null);
     this.scope = this.globals;
+    this.body = [];             // the unit's global variables, enums and structs
+    this.funcCode = [];
     this.statics = [];          // hoisted static locals
-    this.uid = 0;
+    this.declIdx = Infinity;    // which declaration at the top level is being generated
     this.curFunc = null;
     this.loopDepth = 0;
     this.switchDepth = 0;
-    this.warnings = [];
-    this.usedClasses = new Set();
-    this.stmtLines = new Set();   // lines that hold a statement: where a breakpoint can sit
+    this.warnings = link.warnings;
+    this.usedClasses = link.usedClasses;
+    this.stmtLines = link.stmtLines;
     this.staticVars = [];         // static locals, for the debugger's variable list
     this.rtcVars = [];            // variables marked RTC_DATA_ATTR
     this.structs = new Map();     // name -> { name, js, fields: Map(field -> type) }
   }
 
-  fail(msg, tok) { throw new CompileError(msg, tok ? tok.line : 1, tok ? tok.col : 1); }
-  warn(msg, tok) { this.warnings.push({ message: msg, line: tok ? tok.line : 1 }); }
+  fail(msg, tok) { throw new CompileError(msg, tok ? tok.line : this.unit.base + 1, tok ? tok.col : 1); }
+  warn(msg, tok) { this.warnings.push({ message: msg, line: tok ? tok.line : this.unit.base + 1 }); }
+
+  // The JavaScript name of something global. What only its own file can see (static, const,
+  // the values of an enum) carries the number of the unit, so two files can each have one.
+  gname(name, internal) { return internal && this.link.multi ? `$${name}$${this.unit.index}` : '$' + name; }
+
+  // The function a name stands for at the place where it is used. A .cpp file knows a
+  // function from its first declaration on; among the .ino files the order does not matter,
+  // because the Arduino IDE writes their prototypes itself.
+  fn(name) {
+    const f = this.funcs.get(name);
+    return f && (!this.unit.strict || f.first <= this.declIdx) ? f : null;
+  }
+
+  // A function is called or handed on: one that this unit only declares must come from another.
+  useFn(f, tok) {
+    if (!f.defined && !f.needed) { f.needed = true; this.link.needs.push({ gen: this, sig: f, tok }); }
+    return f.js;
+  }
+
+  // A .cpp file gets the Arduino functions only through an #include; the .ino file has it built in.
+  needsArduino(name, tok) {
+    const u = this.unit;
+    if (!u.strict || u.arduino || u.toldArduino) return;
+    u.toldArduino = true;
+    this.warn(`${u.file} uses ${name} without #include <Arduino.h>. The Arduino IDE adds that line to the .ino file only; every other file has to write it out.`, tok);
+  }
 
   // The code in front of every statement: it records the line and lets the debugger
   // stop there. The list of local variables is only built when it really stops, and
@@ -1174,68 +1433,102 @@ class Gen {
   }
 
   // The global variables and static locals, for the debugger: [name, read, type].
-  varTable() {
+  // Those of a .cpp file carry its name, since two files can each have a "count".
+  varRows() {
     const rows = [];
+    const file = this.unit.index ? this.unit.file : '';
     for (const [name, v] of this.globals.vars) {
-      if (!v.js || v.isConst || v.isArrayConst || isCls(v.type)) continue;
-      rows.push(`[${JSON.stringify(name)},()=>${v.js},${JSON.stringify(typeLabel(v.type))}]`);
+      if (!v.js || v.ext || v.isConst || v.isArrayConst || isCls(v.type)) continue;
+      rows.push(`[${JSON.stringify(file ? `${name} (${file})` : name)},()=>${v.js},${JSON.stringify(typeLabel(v.type))}]`);
     }
     for (const v of this.staticVars) {
-      rows.push(`[${JSON.stringify(`${v.name} (static in ${v.fn})`)},()=>${v.js},${JSON.stringify(typeLabel(v.type))}]`);
+      rows.push(`[${JSON.stringify(`${v.name} (static in ${v.fn}${file ? ', ' + file : ''})`)},()=>${v.js},${JSON.stringify(typeLabel(v.type))}]`);
     }
-    return `rt.vars=()=>[${rows.join(',')}];`;
+    return rows;
   }
 
   // ---- program
 
-  run() {
-    // Pass 1: function signatures, so call order in the file does not matter.
-    for (const d of this.ast.decls) {
-      if (d.kind === 'Func' || d.kind === 'Proto') {
-        const prev = this.funcs.get(d.name);
-        if (prev && prev.defined && d.kind === 'Func') this.fail(`The function ${d.name}() is defined twice`, d.tok);
-        if (d.name in FUNCS && d.kind === 'Func') this.warn(`Your function ${d.name}() replaces the built-in ${d.name}()`, d.tok);
-        this.funcs.set(d.name, { ret: d.ret, params: d.params, defined: d.kind === 'Func' || (prev && prev.defined) });
+  // Pass 1: what the unit declares and defines at its top level. Function signatures
+  // first, so the order of the functions in an .ino file does not matter; and the linker
+  // learns which functions and variables other units can reach.
+  collect() {
+    const link = this.link, unit = this.unit;
+    const externs = new Set();      // variables this unit has declared with extern so far
+    this.ast.decls.forEach((d, i) => {
+      if (d.kind === 'Func' || d.kind === 'Proto') this.collectFunc(d, i);
+      const vars = d.kind === 'VarDecl' ? d : d.kind === 'Struct' ? d.vars : null;
+      if (!vars) return;
+      for (const v of vars.decls) {
+        const sp = vars.spec;
+        if (sp.isExtern && !v.init && !v.ctorArgs) { v.link = 'decl'; externs.add(v.name); continue; }
+        // static and const variables belong to their file, unless extern says otherwise
+        const internal = sp.isStatic || (v.constSelf && !sp.isExtern && !externs.has(v.name));
+        v.link = internal ? 'int' : 'ext';
+        if (internal) continue;
+        const other = link.vars.get(v.name);
+        if (other && other.unit !== unit) {
+          const text = declText(v.dims.length ? { arr: v.type } : v.type, v.name);
+          link.twice('variable', v.name, other, { unit, tok: v.tok },
+            `A header should only announce it: write "extern ${text};" there, and put "${text};" with its value into one .cpp file.`
+            + (sp.isConst && !v.constSelf ? ` For a text that never changes, "const char* const ${v.name}" in the header works too.` : ''));
+        }
+        if (!other) link.vars.set(v.name, { unit, tok: v.tok, d: v, type: null });
       }
+    });
+    for (const f of this.funcs.values()) {
+      if (!f.defined && f.internal) this.fail(`${f.name}() is declared static, so only ${unit.file} can define it, and it does not`, f.tok);
+      if (!f.defined || f.internal) continue;
+      const other = link.funcs.get(f.name);
+      if (other) link.twice('function', f.name, { unit: other.unit, tok: other.sig.tok }, { unit, tok: f.tok }, `A header should only hold the prototype "${protoText(f)};". Move the body into a .cpp file, or write "inline" in front of it.`);
+      link.funcs.set(f.name, { unit, sig: f });
     }
-    for (const [name, f] of this.funcs) {
-      if (!f.defined) {
-        // prototype without a body
-        const proto = this.ast.decls.find((d) => d.kind === 'Proto' && d.name === name);
-        this.fail(`The function ${name}() is declared but never defined`, proto && { line: proto.line, col: 1 });
-      }
-    }
-    if (!this.funcs.has('setup')) this.fail('Every sketch needs a setup() function:\n\nvoid setup() {\n  // runs once\n}', { line: 1, col: 1 });
-    if (!this.funcs.has('loop')) this.fail('Every sketch needs a loop() function:\n\nvoid loop() {\n  // runs again and again\n}', { line: 1, col: 1 });
+  }
 
-    const body = [];
-    const funcCode = [];
-    for (const d of this.ast.decls) {
-      if (d.kind === 'Func') funcCode.push(this.genFunc(d));
-      else if (d.kind === 'VarDecl') body.push(this.genVarDecl(d, true));
-      else if (d.kind === 'Enum') body.push(this.genEnum(d));
-      else if (d.kind === 'Struct') body.push(this.genStruct(d, true));
+  collectFunc(d, i) {
+    const prev = this.funcs.get(d.name);
+    const isDef = d.kind === 'Func';
+    if (prev && prev.defined && isDef) this.fail(`The function ${d.name}() is defined twice`, d.tok);
+    if (d.name in FUNCS && isDef) this.warn(`Your function ${d.name}() replaces the built-in ${d.name}()`, d.tok);
+    const f = {
+      name: d.name, ret: d.ret,
+      // a default value can stand in the prototype alone, as it usually does in a header
+      params: d.params.map((p, k) => ({ type: p.type, name: p.name || (prev && prev.params[k] ? prev.params[k].name : null), def: p.def || (prev && prev.params[k] ? prev.params[k].def : null), tok: p.tok })),
+      defined: isDef || !!(prev && prev.defined),
+      internal: prev ? prev.internal : !!(d.isStatic || d.isInline),
+      first: prev ? prev.first : i,
+      tok: isDef || !prev ? d.tok : prev.tok,               // where it is defined, or else first declared
+      c: prev ? prev.c : !!(d.cLink || this.unit.isC),
+    };
+    if (prev) {
+      const diff = protoDiff(prev, f);
+      if (diff) {
+        this.fail(`${d.name}() is declared as "${protoText(prev)}" on ${this.link.where(prev.tok)}, and as "${protoText(f)}" here. `
+          + (diff === 'type' ? 'Both have to return the same type.' : 'Two functions with one name and different parameters are not supported in this simulator: give them different names.'), d.tok);
+      }
     }
-    const out = [
-      '"use strict";',
-      'return function*(rt){',
-      'const F=rt.f,O=rt.o,K=rt.cls;',
-      ...body,
-      ...this.statics,
-      ...funcCode,
-      this.varTable(),
-      `rt.rtcSave=()=>({${this.rtcVars.map((v) => `${JSON.stringify(v)}:${v}`).join(',')}});`,
-      'return {setup:$setup,loop:$loop};',
-      '};',
-    ];
-    return out.join('\n');
+    f.js = this.gname(d.name, f.internal);
+    this.funcs.set(d.name, f);
+  }
+
+  // Pass 2: the code. Declarations come in the order they were written, so a variable is
+  // known from its line on, as in C.
+  emit() {
+    this.ast.decls.forEach((d, i) => {
+      this.declIdx = i;
+      if (d.kind === 'Func') this.funcCode.push(this.genFunc(d));
+      else if (d.kind === 'VarDecl') this.body.push(this.genVarDecl(d, true));
+      else if (d.kind === 'Enum') this.body.push(this.genEnum(d));
+      else if (d.kind === 'Struct') this.body.push(this.genStruct(d, true));
+    });
+    this.declIdx = Infinity;
   }
 
   // A struct becomes a function that makes one: rt.structType() works out where each field
   // lies in memory, so that sizeof and the bytes that go over a radio are those of the chip.
   genStruct(d, isGlobal) {
     if (this.structs.has(d.name)) this.fail(`The struct "${d.name}" is defined twice`, d.tok);
-    const js = '$S_' + d.name;
+    const js = '$S_' + d.name + (this.link.multi ? '$' + this.unit.index : '');
     const fields = new Map();
     const rows = d.fields.map((f) => {
       const base = f.type;
@@ -1295,7 +1588,7 @@ class Gen {
     const lines = [];
     let prev = null;
     for (const it of d.items) {
-      const js = '$' + it.name;
+      const js = this.scope === this.globals ? this.gname(it.name, true) : '$' + it.name;
       if (this.scope.vars.has(it.name)) this.fail(`"${it.name}" is already declared`, it.tok);
       let code;
       if (it.value) code = this.expr(it.value).code;
@@ -1314,7 +1607,7 @@ class Gen {
     const params = [];
     const prelude = [];
     for (const p of d.params) {
-      if (!p.name) { params.push('$_' + (this.uid++)); continue; }
+      if (!p.name) { params.push('$_' + (this.link.uid++)); continue; }
       if (scope.vars.has(p.name)) this.fail(`Two parameters are both called "${p.name}"`, p.tok);
       const js = '$' + p.name;
       scope.vars.set(p.name, { type: p.type, js, isConst: false });
@@ -1329,15 +1622,29 @@ class Gen {
     const body = d.body.body.map((s) => this.stmt(s)).join('\n');
     this.scope = saved;
     this.curFunc = null;
-    void fn;
-    return `function* $${d.name}(${params.join(',')}){if(rt.tick())yield;\n${prelude.join('')}${body}\n}`;
+    return `function* ${fn.js}(${params.join(',')}){if(rt.tick())yield;\n${prelude.join('')}${body}\n}`;
   }
 
   // ---- declarations
 
   declare(name, info, tok) {
-    if (this.scope.vars.has(name)) this.fail(`"${name}" is already declared in this block`, tok);
+    const old = this.scope.vars.get(name);
+    // the definition of what a header announced with extern takes the place of the announcement
+    if (old && !(old.ext && this.scope === this.globals)) this.fail(`"${name}" is already declared in this block`, tok);
+    if (old && !sameType(old.type, info.type)) {
+      this.fail(`"${name}" is declared as "extern ${declText(old.type, name)}" on ${this.link.where(old.tok)}, but defined here as "${declText(info.type, name)}"`, tok);
+    }
     this.scope.vars.set(name, info);
+  }
+
+  // extern int count;  The variable lives in another file, or further down in this one.
+  declareExtern(d, node) {
+    let type = d.type;
+    for (let i = d.dims.length - 1; i >= 0; i--) type = { arr: type };
+    if (this.scope.vars.has(d.name)) return;         // said before, or defined above
+    const v = { type, js: '$' + d.name, isConst: node.spec.isConst && !isArr(type) && !isCls(type), isArrayConst: node.spec.isConst, ext: true, tok: d.tok, used: null };
+    this.scope.vars.set(d.name, v);
+    this.link.externs.push({ gen: this, name: d.name, v });
   }
 
   defaultValue(type, tok) {
@@ -1362,16 +1669,19 @@ class Gen {
       const tok = d.tok;
       const base = d.type;
       if (base === 'void') this.fail(`A variable cannot have the type void`, tok);
+      if (node.spec.isExtern && !d.init && !d.ctorArgs) { this.declareExtern(d, node); continue; }
       const isStatic = node.spec.isStatic && !isGlobal;
-      let js = '$' + d.name;
-      if (isStatic) js = `$$${this.uid++}_${d.name}`;
+      let js = isGlobal ? this.gname(d.name, d.link === 'int') : '$' + d.name;
+      if (isStatic) js = `$$${this.link.uid++}_${d.name}`;
       let type = base, init;
 
-      if (d.dims.length) {
+      if (d.dims.length || (isArr(base) && base.fixed)) {
         // array
         for (let i = d.dims.length - 1; i >= 0; i--) type = { arr: type };
         const dims = d.dims.map((e) => (e ? this.expr(e).code : 'null'));
-        const elem = base;
+        // a type that is an array already, such as DeviceAddress: its size is one more dimension
+        const elem = isArr(base) && base.fixed ? base.arr : base;
+        if (elem !== base) dims.push(String(base.fixed));
         if (isCls(elem)) {
           if (d.dims.length !== 1 || !d.dims[0]) this.fail('An array of objects needs one fixed size, for example Servo servos[4];', tok);
           this.usedClasses.add(elem.cls);
@@ -1387,7 +1697,7 @@ class Gen {
           let initCode = 'null';
           if (d.init) {
             if (d.init.kind === 'Str' && (elem === 'char' || elem === 'u8' || elem === 'i8')) initCode = JSON.stringify(d.init.v);
-            else if (d.init.kind === 'InitList') initCode = this.initList(d.init, elem, d.dims.length);
+            else if (d.init.kind === 'InitList') initCode = this.initList(d.init, elem, dims.length);
             else this.fail(`An array is initialised with a list in braces, for example int ${d.name}[] = {1, 2, 3};`, d.init.tok || tok);
           } else if (dims.includes('null')) {
             this.fail(`The array "${d.name}" needs a size, for example ${typeLabel(elem)} ${d.name}[10];`, tok);
@@ -1441,9 +1751,11 @@ class Gen {
       } else {
         this.declare(d.name, info, tok);
         out.push(`let ${js}=${init};`);
+        const shared = isGlobal && d.link === 'ext' ? this.link.vars.get(d.name) : null;
+        if (shared && shared.d === d) shared.type = type;
       }
     }
-    return (isGlobal ? `rt.L=${node.line};` : '') + out.join('');
+    return (isGlobal && out.length ? `rt.L=${node.line};` : '') + out.join('');
   }
 
   elemKind(t) {
@@ -1576,7 +1888,7 @@ class Gen {
     if (node.kind === 'Update') return this.update(node, true).code;
     if (node.kind === 'Comma') return node.exprs.map((e) => this.exprStmt(e)).join(',');
     if (node.kind === 'Binary' && (node.op === '==' )) this.warn('This line compares with "==" but does nothing with the result. Did you mean "=" ?', node.tok);
-    if (node.kind === 'Id' && this.funcs.has(node.name)) this.warn(`To call ${node.name} you need parentheses: ${node.name}();`, node.tok);
+    if (node.kind === 'Id' && this.fn(node.name) && !this.scope.lookup(node.name)) this.warn(`To call ${node.name} you need parentheses: ${node.name}();`, node.tok);
     return this.expr(node, true).code;
   }
 
@@ -1650,6 +1962,20 @@ class Gen {
   }
 
   unknownName(name, tok, what) {
+    // known, but not here: declared further down in a .cpp file, or living in another file
+    const late = this.funcs.get(name), far = this.link.funcs.get(name), shared = this.link.vars.get(name);
+    if (late) {
+      this.fail(`${name}() is used here before ${this.unit.file} declares it. Only the .ino file can call a function that is written further down. `
+        + `Move ${name}() above this line, or put its prototype there: ${protoText(late)};`, tok);
+    }
+    if (far) {
+      this.fail(`${name}() is defined in ${far.unit.file}, and ${this.unit.file} has not been told about it. `
+        + `Declare it above this line: ${protoText(far.sig)};  or #include the header that does.`, tok);
+    }
+    if (shared && shared.unit !== this.unit) {
+      const text = declText(shared.d.dims.length ? { arr: shared.d.type } : shared.d.type, name);
+      this.fail(`"${name}" is a variable of ${shared.unit.file}. To use it in ${this.unit.file}, declare it above this line: extern ${text};  or #include the header that does.`, tok);
+    }
     const pool = [...this.scope.names(), ...this.funcs.keys(), ...Object.keys(FUNCS), ...Object.keys(CONSTS), ...Object.keys(this.board.consts), ...Object.keys(OBJECTS)];
     // short names get no fuzzy guesses: "x" is not a typo of "F"
     let best = null, bestD = name.length <= 2 ? 0 : name.length <= 4 ? 2 : 3;
@@ -1676,7 +2002,7 @@ class Gen {
       case 'Paren': { const e = this.expr(node.expr); return { ...e, code: `(${e.code})`, isLiteral: false }; }
       case 'Lambda': {
         const saved = { fn: this.curFunc, scope: this.scope, loop: this.loopDepth, sw: this.switchDepth };
-        this.curFunc = { name: 'function at line ' + node.tok.line, ret: 'void' };
+        this.curFunc = { name: 'function at line ' + locate(node.tok.line).line, ret: 'void' };
         this.scope = new Scope(this.scope);
         this.loopDepth = 0;
         this.switchDepth = 0;
@@ -1716,10 +2042,24 @@ class Gen {
       case 'Index': return this.index(node);
       case 'Member': {
         // bare member without a call
-        if (node.obj.kind === 'Id' && this.isClassRef(node.obj.name)) {
+        // a constant of a library class: AccelStepper::HALF4WIRE
+        if (node.obj.kind === 'Id' && !this.scope.lookup(node.obj.name) && CLASSES[node.obj.name] && CLASSES[node.obj.name].consts) {
+          const consts = CLASSES[node.obj.name].consts;
+          if (!(node.name in consts)) this.fail(`${node.obj.name} has no constant called "${node.name}". It has: ${Object.keys(consts).join(', ')}.`, node.tok);
+          this.usedClasses.add(node.obj.name);
+          return { code: String(consts[node.name]), type: 'i32', isLiteral: true, value: consts[node.name] };
+        }
+        // what a library object keeps for the sketch to read: rfid.uid, IrReceiver.decodedIRData
+        const fieldsOf = (cls) => (CLASSES[cls] && CLASSES[cls].fields) || null;
+        if (node.obj.kind === 'Id' && this.isClassRef(node.obj.name) && !(fieldsOf(OBJECTS[node.obj.name]) && node.name in fieldsOf(OBJECTS[node.obj.name]))) {
           this.fail(`"${node.obj.name}.${node.name}" must be called with parentheses: ${node.obj.name}.${node.name}()`, node.tok);
         }
         const o = this.expr(node.obj);
+        if (isCls(o.type) && fieldsOf(o.type.cls)) {
+          const fields = fieldsOf(o.type.cls);
+          if (node.name in fields) return { code: `${o.code}.${node.name}`, type: fields[node.name] };
+          if (!(node.name in (CLASSES[o.type.cls].methods || {}))) this.fail(`${o.type.cls} has nothing called "${node.name}". What it keeps for a sketch to read is: ${Object.keys(fields).join(', ')}.`, node.tok);
+        }
         if (isCls(o.type) || o.type === 'String') this.fail(`"${node.name}" is a function. Call it with parentheses: .${node.name}()`, node.tok);
         return { code: `${o.code}.${node.name}`, type: this.fieldType(o.type, node) };
       }
@@ -1744,8 +2084,13 @@ class Gen {
   ident(node) {
     const name = node.name;
     const v = this.scope.lookup(name);
-    if (v) return { code: v.js, type: v.type, lvalue: v };
-    if (this.funcs.has(name)) return { code: '$' + name, type: 'fn' };
+    if (v) {
+      if (v.ext && !v.used) v.used = node.tok;
+      return { code: v.js, type: v.type, lvalue: v };
+    }
+    const own = this.fn(name);
+    if (own) return { code: this.useFn(own, node.tok), type: 'fn' };
+    if (PIN_CONSTS.has(name) || name in OBJECTS || name in CONSTS) this.needsArduino(name, node.tok);
     if (PIN_CONSTS.has(name)) {
       // a pin name: its number comes from the board the sketch is for
       const board = this.board;
@@ -1764,6 +2109,14 @@ class Gen {
     if (/^B[01]{1,8}$/.test(name)) {                 // Arduino binary constants: B00101
       const value = parseInt(name.slice(1), 2);
       return { code: String(value), type: 'i32', isLiteral: true, value };
+    }
+    if (name === '__DATE__' || name === '__TIME__') {
+      // the moment of compiling, as a compiler writes it: "Dec 24 2026" and "18:30:05"
+      const d = new Date(), two = (n) => String(n).padStart(2, '0');
+      const text = name === '__DATE__'
+        ? `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getMonth()]} ${String(d.getDate()).padStart(2, ' ')} ${d.getFullYear()}`
+        : `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+      return { code: JSON.stringify(text), type: 'String', isLiteral: true };
     }
     return this.unknownName(name, node.tok);
   }
@@ -1800,9 +2153,10 @@ class Gen {
       const v = this.scope.lookup(n.name);
       if (!v) {
         if (n.name in CONSTS || PIN_CONSTS.has(n.name) || n.name in FLOAT_CONSTS) this.fail(`${n.name} is a built-in constant and cannot be changed`, n.tok);
-        if (this.funcs.has(n.name) || n.name in FUNCS) this.fail(`${n.name} is a function and cannot be assigned to`, n.tok);
+        if (this.fn(n.name) || n.name in FUNCS) this.fail(`${n.name} is a function and cannot be assigned to`, n.tok);
         this.unknownName(n.name, n.tok);
       }
+      if (v.ext && !v.used) v.used = n.tok;
       if (v.isConst) this.fail(`"${n.name}" is declared const, so it cannot be changed. Remove const from its declaration if it needs to vary.`, n.tok);
       return { code: v.js, type: v.type, simple: true };
     }
@@ -1971,7 +2325,9 @@ class Gen {
     const v = n.kind === 'Id' ? this.scope.lookup(n.name) : null;
     if ((v && !v.isConst) || (n.kind === 'Index' && isArr(this.expr(n.obj).type)) || (n.kind === 'Member' && this.structOf(this.expr(n.obj).type))) {
       const t = this.target(n);
-      return `{get v(){return ${t.code}},set v(_){${t.code}=${this.coerce({ code: '_', type: 'unknown' }, t.type, n.tok)}},k:${kind}}`;
+      // &buffer[6]: a library that fills several bytes from there on needs the array as well
+      const at = n.kind === 'Index' ? `,get a(){return ${this.expr(n.obj).code}},get i(){return ${this.expr(n.index).code}}` : '';
+      return `{get v(){return ${t.code}},set v(_){${t.code}=${this.coerce({ code: '_', type: 'unknown' }, t.type, n.tok)}},k:${kind}${at}}`;
     }
     return `{v:${x.code},k:${kind}}`;
   }
@@ -2003,16 +2359,24 @@ class Gen {
     const v = this.scope.lookup(name);
     if (v) this.fail(`"${name}" is a variable, not a function, so it cannot be called with ( )`, tok);
 
-    if (this.funcs.has(name)) {
-      const fn = this.funcs.get(name);
+    const fn = this.fn(name);
+    if (fn) {
       const required = fn.params.filter((p) => !p.def).length;
       if (node.args.length < required || node.args.length > fn.params.length) {
         const want = fn.params.map((p) => `${typeLabel(p.type)}${p.name ? ' ' + p.name : ''}`).join(', ');
         this.fail(`${name}() takes ${fn.params.length === required ? required : required + ' to ' + fn.params.length} argument${fn.params.length === 1 ? '' : 's'} (${want || 'none'}), but this call passes ${node.args.length}`, tok);
       }
       const a = node.args.map((n, i) => this.coerce(this.expr(n), fn.params[i].type, n.tok || tok));
+      // the default values are filled in where the call is: the function itself may be in
+      // another file, which never saw the prototype that holds them
+      if (a.length < fn.params.length) {
+        const saved = this.scope;
+        this.scope = this.globals;
+        for (const p of fn.params.slice(a.length)) a.push(this.coerce(this.expr(p.def), p.type, tok));
+        this.scope = saved;
+      }
       // rt.d is the call depth, which is how the debugger steps over a call
-      return { code: `(rt.d++,rt.r=(yield* $${name}(${a.join(',')})),rt.d--,rt.r)`, type: fn.ret };
+      return { code: `(rt.d++,rt.r=(yield* ${this.useFn(fn, tok)}(${a.join(',')})),rt.d--,rt.r)`, type: fn.ret };
     }
 
     if (name === 'IPAddress') {
@@ -2035,6 +2399,7 @@ class Gen {
 
     if (name in FUNCS) {
       const spec = FUNCS[name];
+      if (spec.group !== 'Math' && spec.group !== 'Text') this.needsArduino(name + '()', tok);
       const a = args();
       for (const x of a) if (x.type === 'void') this.fail(`An argument of ${name}() is a function that returns nothing (void)`, tok);
       let type = spec.ret;
@@ -2140,6 +2505,9 @@ function pinNameHelp(name, board) {
 const KNOWN_HEADERS = new Set([
   'Arduino.h', 'Wire.h', 'SPI.h', 'WiFi.h', 'ESP32Servo.h', 'Servo.h', 'DHT.h', 'DHT_U.h', 'Adafruit_Sensor.h',
   'Adafruit_NeoPixel.h', 'LiquidCrystal_I2C.h', 'Adafruit_GFX.h', 'Adafruit_SSD1306.h', 'pitches.h',
+  'Adafruit_ILI9341.h', 'XPT2046_Touchscreen.h', 'Adafruit_MPU6050.h', 'Adafruit_BME280.h', 'RTClib.h',
+  'Keypad.h', 'Key.h', 'TM1637Display.h', 'Stepper.h', 'AccelStepper.h', 'OneWire.h', 'DallasTemperature.h', 'SD.h', 'FS.h',
+  'LedControl.h', 'IRremote.h', 'IRremote.hpp', 'MFRC522.h',
   'Preferences.h', 'Ticker.h', 'WebServer.h', 'esp_sleep.h', 'driver/rtc_io.h', 'RF24.h', 'nRF24L01.h', 'printf.h',
   'WiFiUdp.h', 'WiFiUDP.h', 'WiFiClient.h', 'WiFiServer.h', 'WiFiAP.h', 'HTTPClient.h', 'NetworkClient.h', 'NetworkServer.h', 'NetworkUdp.h',
   'esp_now.h', 'esp_wifi.h', 'esp_mac.h',
@@ -2147,20 +2515,94 @@ const KNOWN_HEADERS = new Set([
 ]);
 
 // Compiles a sketch for one board (an entry of PG.board.BOARDS; the DevKit V1 when left out).
-// Returns { js, warnings, includes, usedClasses }. Throws CompileError.
+// source: the text of the sketch, or its files as [{ name, code }] with the sketch itself
+// first. Returns { js, warnings, includes, usedClasses, lines, files }; a warning is
+// { message, line, file, pos } and `lines` holds the places where a breakpoint can sit.
+// Throws CompileError, with the line and the name of the file the error is in.
 function compile(source, board) {
-  const { tokens, includes } = tokenize(source);
-  const parser = new Parser(tokens);
-  const ast = parser.parseProgram();
-  const gen = new Gen(ast, includes, board || PG.board.BOARDS[PG.board.DEFAULT]);
-  const js = gen.run();
-  for (const inc of includes) {
-    if (!KNOWN_HEADERS.has(inc.name)) {
-      gen.warnings.push({ line: inc.line, message: `The library <${inc.name}> is not part of this simulator, so its functions will not be found. See the Reference tab for what is built in.` });
-    }
+  const files = typeof source === 'string' ? [{ name: MAIN_FILE, code: source }]
+    : source.map((f) => ({ name: String(f.name), code: String(f.code) }));
+  if (!files.length) files.push({ name: MAIN_FILE, code: '' });
+  const named = (pos) => { const at = locate(pos); return { pos, line: at.line || 1, file: (files[at.file] || files[0]).name }; };
+  try {
+    const res = build(files, board || PG.board.BOARDS[PG.board.DEFAULT]);
+    const seen = new Set();
+    res.warnings = res.warnings.map((w) => ({ message: w.message, ...named(w.line) }))
+      .filter((w) => !seen.has(w.pos + w.message) && seen.add(w.pos + w.message));
+    return res;
+  } catch (e) {
+    if (e instanceof CompileError && e.file === undefined) Object.assign(e, named(e.line));
+    throw e;
   }
-  return { js, warnings: gen.warnings, includes: includes.map((i) => i.name), usedClasses: [...gen.usedClasses], lines: [...gen.stmtLines].sort((a, b) => a - b) };
 }
 
-PG.compiler = { CompileError, tokenize, compile };
+function build(files, board) {
+  // The units: the sketch with all its .ino files (the Arduino IDE joins them in
+  // alphabetical order behind the first), then every .cpp and .c file as one of its own.
+  const byName = (a, b) => (files[a].name < files[b].name ? -1 : 1);
+  const all = files.map((f, i) => i);
+  const inos = [0, ...all.filter((i) => i > 0 && fileKind(files[i].name) === 'ino').sort(byName)];
+  const sources = all.filter((i) => i > 0 && fileKind(files[i].name) === 'source').sort(byName);
+  const units = [{ index: 0, file: files[0].name, roots: inos, base: 0, strict: false, isC: false },
+    ...sources.map((i, n) => ({ index: n + 1, file: files[i].name, roots: [i], base: i * FILE_STEP, strict: true, isC: /\.c$/i.test(files[i].name) }))];
+  const link = new Linker(files, units);
+  const read = new Set();           // the files that ended up in a unit
+
+  for (const u of units) {
+    // a header that is read twice by one unit and has no guard defines everything twice
+    const again = (e) => {
+      if (!(e instanceof CompileError) || !u.counts || !/ is defined twice| is already declared| is already the name of a type/.test(e.message)) return e;
+      const fi = locate(e.line).file;
+      if ((u.counts.get(fi) || 0) > 1) e.message += ` ${files[fi].name} is included more than once by ${u.file} and has nothing that stops the second reading: put #pragma once on its first line.`;
+      return e;
+    };
+    u.run = (fn) => { try { return fn(); } catch (e) { throw again(e); } };
+    const { tokens, includes, used, counts } = tokenize(files, u.roots, u.isC);
+    u.includes = includes;
+    u.counts = counts;
+    for (const fi of used) read.add(fi);
+    // any header of the core or of a library brings Arduino.h with it
+    u.arduino = includes.some((inc) => KNOWN_HEADERS.has(inc.name) && !C_HEADERS.has(inc.name));
+    u.gen = new Gen(u.run(() => new Parser(tokens).parseProgram()), u, link, board);
+  }
+  for (const u of units) u.run(() => u.gen.collect());
+  link.entry();
+  for (const u of units) u.run(() => u.gen.emit());
+  link.resolve();
+
+  const warnings = link.warnings;
+  const includes = [];
+  for (const u of units) {
+    for (const inc of u.includes) {
+      if (!includes.includes(inc.name)) includes.push(inc.name);
+      if (!KNOWN_HEADERS.has(inc.name)) {
+        warnings.push({ line: inc.line, message: `The library <${inc.name}> is not part of this simulator, so its functions will not be found. See the Reference tab for what is built in.` });
+      }
+    }
+  }
+  files.forEach((f, i) => {
+    if (i && fileKind(f.name) === 'header' && !read.has(i)) {
+      warnings.push({ line: i * FILE_STEP + 1, message: `${f.name} is not part of the program yet: no file includes it. Write #include "${f.name}" where its contents are needed.` });
+    }
+  });
+
+  // One program. The variables of the .cpp files are set up before those of the sketch,
+  // which is the order a sketch that builds on its helper files expects.
+  const order = [...units.slice(1), units[0]].map((u) => u.gen);
+  const rtc = order.flatMap((g) => g.rtcVars);
+  const js = [
+    '"use strict";',
+    'return function*(rt){',
+    'const F=rt.f,O=rt.o,K=rt.cls;',
+    ...order.flatMap((g) => [...g.body, ...g.statics]),
+    ...order.flatMap((g) => g.funcCode),
+    `rt.vars=()=>[${[units[0].gen, ...order.slice(0, -1)].flatMap((g) => g.varRows()).join(',')}];`,
+    `rt.rtcSave=()=>({${rtc.map((v) => `${JSON.stringify(v)}:${v}`).join(',')}});`,
+    `return {setup:${link.funcs.get('setup').sig.js},loop:${link.funcs.get('loop').sig.js}};`,
+    '};',
+  ].join('\n');
+  return { js, warnings, includes, usedClasses: [...link.usedClasses], lines: [...link.stmtLines].sort((a, b) => a - b), files: files.map((f) => f.name) };
+}
+
+PG.compiler = { CompileError, tokenize, compile, locate, fileKind, isLibraryHeader: (name) => KNOWN_HEADERS.has(name), FILE_STEP, MAIN_FILE };
 })(globalThis.PG = globalThis.PG || {});

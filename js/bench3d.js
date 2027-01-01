@@ -19,11 +19,31 @@ const FOV = 30;
 const UP = new THREE.Vector3(0, 1, 0);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
+const BEAD_GAP = 30;              // how far apart the beads of a current run
+const BEAD_LIFT = 3;              // how far above a surface the middle of a bead runs: it rests on it
+// The speed of the beads grows with the logarithm of the current, so µA and A both read well.
+const beadSpeed = (amps) => Math.min(170, 14 + 58 * Math.log10(1 + Math.abs(amps) / 0.0005));
+
 const WIRE_HEX = { red: '#e23b30', black: '#2b2e33', yellow: '#f2c21a', green: '#2fa84f', blue: '#2f72e3', orange: '#f0861a', purple: '#9b59d6', white: '#eef1f4' };
 
 function cssVar(name, fallback) {
   const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   return v || fallback;
+}
+
+// The way a current takes over a part from one of its pins to another, when the model does
+// not say: up at the first pin, over whatever of the part stands between the two, down again.
+function overTop(m, a, b) {
+  const t = m.top, out = [[a.x, a.y, a.z]];
+  const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / 2));
+  for (let n = 0; n <= steps; n++) {
+    const x = a.x + ((b.x - a.x) * n) / steps, z = a.z + ((b.z - a.z) * n) / steps;
+    const i = Math.floor((x - t.x0) / t.cell), j = Math.floor((z - t.z0) / t.cell);
+    const h = i >= 0 && j >= 0 && i < t.cols && j < t.rows ? t.data[j * t.cols + i] : 0;
+    out.push([x, Math.max(a.y, b.y, h) + BEAD_LIFT, z]);
+  }
+  out.push([b.x, b.y, b.z]);
+  return out;
 }
 
 // Where the middle of a part's model sits relative to its origin, so new parts land under the pointer.
@@ -114,10 +134,20 @@ class Bench3D {
     // moving beads that show current
     this.flow = new THREE.InstancedMesh(new THREE.SphereGeometry(3.1, 12, 8), new THREE.MeshBasicMaterial({ color: '#fffbe6' }), 1200);
     this.flowOff = new Map();
+    this.paths = new Map();          // the currents that are not in a wire: key -> path on the bench
+    this.pathsOf = null;             // the answer of sim.flows() they were made from
+    this.layoutRev = 0;              // counts up whenever a part is built, moved or taken away
     this.flow.frustumCulled = false;
     this.flow.count = 0;
     this.flow.raycast = () => {};
-    this.scene.add(this.flow);
+    // a dark rim around every bead, the far side of a slightly larger ball: a pale bead
+    // would be lost on the breadboard without it
+    this.flowRim = new THREE.InstancedMesh(new THREE.SphereGeometry(3.85, 12, 8), new THREE.MeshBasicMaterial({ color: '#1d2126', side: THREE.BackSide }), 1200);
+    this.flowRim.instanceMatrix = this.flow.instanceMatrix;
+    this.flowRim.frustumCulled = false;
+    this.flowRim.count = 0;
+    this.flowRim.raycast = () => {};
+    this.scene.add(this.flow, this.flowRim);
 
     this.housingGeo = { 14: new THREE.BoxGeometry(7, 14, 7), 20: new THREE.BoxGeometry(7, 20, 7) };
     this.hotMat = new THREE.MeshStandardMaterial({ color: '#ff3b30', emissive: '#ff2a1f', emissiveIntensity: 1.6, roughness: 0.4 });
@@ -256,7 +286,11 @@ class Bench3D {
     this.visible = on;
     this.canvas.style.display = on ? 'block' : 'none';
     this.labelLayer.style.display = on ? 'block' : 'none';
-    if (on) { this.resize(); this.invalidate(4); }
+    if (on) { this.resize(); this.invalidate(4); return; }
+    // a hidden view keeps no beads
+    this.paths.clear();
+    this.pathsOf = null;
+    this.flow.count = this.flowRim.count = 0;
   }
 
   resize() {
@@ -465,6 +499,7 @@ class Bench3D {
         rec.centre = m.box.getCenter(new THREE.Vector3());
         this.partsRoot.add(m.group);
         this.partRecs.set(p.id, rec);
+        this.layoutRev++;
         this.invalidate(3);
       }
       rec.part = p;
@@ -480,6 +515,7 @@ class Bench3D {
       this.partsRoot.remove(rec.m.group);
       rec.m.dispose();
       this.partRecs.delete(id);
+      this.layoutRev++;
       this.invalidate(3);
     }
 
@@ -505,6 +541,7 @@ class Bench3D {
       if (!g.position.equals(pos) || !g.quaternion.equals(quat)) {
         g.position.copy(pos); g.quaternion.copy(quat);
         g.updateMatrix();
+        this.layoutRev++;
         this.invalidate();
       }
     }
@@ -837,29 +874,94 @@ class Bench3D {
   updateFlow(dtMs) {
     const wb = this.wb, sim = wb.sim;
     const live = sim.state !== 'stopped';
-    const GAP = 30;
+    const secs = sim.state === 'running' ? dtMs / 1000 : 0;
     let n = 0;
     if (wb.showFlow && live) {
       const m = this._m4 || (this._m4 = new THREE.Matrix4());
-      const v = new THREE.Vector3();
+      const v = this._v3 || (this._v3 = new THREE.Vector3());
       for (const rec of this.wireRecs.values()) {
         const cur = sim.wireCurrent.get(rec.id);
         if (!cur || Math.abs(cur.avg) <= 2e-5 || rec.len < 10) continue;
         let s = this.flowOff.get(rec.id) || 0;
-        if (sim.state === 'running') {
-          // bead speed grows with the logarithm of the current so µA and A both read well
-          const speed = Math.min(170, 14 + 58 * Math.log10(1 + Math.abs(cur.avg) / 0.0005));
-          s = (((s + Math.sign(cur.avg) * speed * (dtMs / 1000)) % GAP) + GAP) % GAP;
+        if (secs) {
+          s = (((s + Math.sign(cur.avg) * beadSpeed(cur.avg) * secs) % BEAD_GAP) + BEAD_GAP) % BEAD_GAP;
           this.flowOff.set(rec.id, s);
         }
-        for (; s < rec.len && n < 1200; s += GAP) {
+        for (; s < rec.len && n < 1200; s += BEAD_GAP) {
           rec.curve.getPointAt(s / rec.len, v);
           this.flow.setMatrixAt(n++, m.makeTranslation(v.x, v.y, v.z));
         }
       }
+      // the same beads where the current goes on: through the parts and along the strips
+      this.syncPaths(sim.flows());
+      for (const rec of this.paths.values()) {
+        const amps = rec.item.avg, { pts, at, gap } = rec;
+        if (Math.abs(amps) <= 2e-5 || rec.len < 6) continue;
+        let s = (((rec.off + Math.sign(amps) * beadSpeed(amps) * secs) % gap) + gap) % gap;
+        rec.off = s;
+        for (let i = 1; s < rec.len && n < 1200; s += gap) {
+          while (at[i] < s) i++;
+          const t = (s - at[i - 1]) / (at[i] - at[i - 1] || 1), j = i * 3;
+          this.flow.setMatrixAt(n++, m.makeTranslation(pts[j - 3] + (pts[j] - pts[j - 3]) * t, pts[j - 2] + (pts[j + 1] - pts[j - 2]) * t, pts[j - 1] + (pts[j + 2] - pts[j - 1]) * t));
+        }
+      }
+    } else if (this.paths.size) {
+      this.paths.clear();
+      this.pathsOf = null;
     }
-    this.flow.count = n;
+    this.flow.count = this.flowRim.count = n;
     this.flow.instanceMatrix.needsUpdate = true;
+  }
+
+  // One path for every current that is not in a wire: through a part with two legs, and
+  // along a breadboard strip between the holes in use. The list is gone through again for
+  // a new solution of the circuit; a path is laid out again when a part has moved.
+  syncPaths(flows) {
+    const paths = this.paths;
+    if (flows !== this.pathsOf) {
+      this.pathsOf = flows;
+      for (const rec of paths.values()) rec.item = null;
+      for (const it of flows.parts) this.pathRec(it.id, it.id, it);
+      for (const it of flows.strips) this.pathRec(`${it.bb}:${it.a}>${it.b}`, it.bb, it);
+      for (const [key, rec] of paths) if (!rec.item) paths.delete(key);
+    }
+    for (const rec of paths.values()) if (rec.rev !== this.layoutRev) this.layPath(rec);
+  }
+
+  pathRec(key, owner, item) {
+    let rec = this.paths.get(key);
+    if (!rec) {
+      rec = { owner, item, pts: null, at: null, len: 0, gap: BEAD_GAP, off: 0, rev: -1 };
+      this.paths.set(key, rec);
+    }
+    rec.item = item;
+  }
+
+  // Works out where a path is on the bench: rec.pts are its points, rec.at how far along
+  // the path each of them is. The beads are spread so that a whole number of them fits: as
+  // one leaves at the end, the next comes in at the start.
+  layPath(rec) {
+    const part = this.partRecs.get(rec.owner), it = rec.item;
+    rec.rev = this.layoutRev;
+    rec.len = 0;
+    if (!part) return;
+    const m = part.m, a = m.pinLocal(it.bb ? it.a : it.from), b = m.pinLocal(it.bb ? it.b : it.to);
+    if (!a || !b) return;
+    // a strip is under the surface of its board: its beads run on top of it
+    const local = it.bb ? [[a.x, a.y + BEAD_LIFT, a.z], [b.x, b.y + BEAD_LIFT, b.z]] : m.flow || overTop(m, a, b);
+    const count = local.length;
+    if (!rec.pts || rec.pts.length !== count * 3) { rec.pts = new Float32Array(count * 3); rec.at = new Float32Array(count); }
+    const { pts, at } = rec, v = this._v3 || (this._v3 = new THREE.Vector3());
+    let len = 0;
+    for (let i = 0; i < count; i++) {
+      v.set(local[i][0], local[i][1], local[i][2]).applyMatrix4(m.group.matrix);
+      const j = i * 3;
+      if (i) len += Math.hypot(v.x - pts[j - 3], v.y - pts[j - 2], v.z - pts[j - 1]);
+      pts[j] = v.x; pts[j + 1] = v.y; pts[j + 2] = v.z;
+      at[i] = len;
+    }
+    rec.len = at[count - 1];
+    rec.gap = rec.len / Math.max(1, Math.round(rec.len / BEAD_GAP));
   }
 
   labelText(p) {
@@ -869,6 +971,11 @@ class Bench3D {
     else if (DEFS[p.type].cap) val = formatFarads(Number(p.props.nf) || DEFS[p.type].cap.def);
     else if (p.type === 'dht22') val = `${Number(p.props.temperature).toFixed(1)} °C · ${Math.round(p.props.humidity)} %`;
     else if (p.type === 'hcsr04') val = `${Math.round(p.props.distance)} cm`;
+    else if (p.type === 'bme280') val = `${Number(p.props.temperature).toFixed(1)} °C · ${Math.round(p.props.humidity)} % · ${Math.round(p.props.pressure)} hPa`;
+    else if (p.type === 'mpu6050') val = `roll ${Math.round(p.props.roll)}° · pitch ${Math.round(p.props.pitch)}° · turn ${Math.round(p.props.yaw)}°`;
+    else if (p.type === 'ds3231') { const s = this.wb.sim.simOf(p); if (s.dev && s.sec !== undefined) val = PG.sensors.clockText(s.sec * 1000); }
+    else if (p.type === 'ds18b20') val = `${Number(p.props.temperature).toFixed(1)} °C`;
+    else if (p.type === 'stepper') val = `${Math.round(this.wb.sim.simOf(p).angle || 0) % 360}°`;
     else if (p.type === 'servo') { const s = this.wb.sim.simOf(p); val = `${Math.round(s.angle === undefined ? 90 : s.angle)}°`; }
     else if (p.type === 'battery') val = `${p.props.volts} V`;
     else if (p.type === 'motor') { const rpm = Math.abs(this.wb.sim.simOf(p).rpm || 0); if (rpm >= 5) val = `${Math.round(rpm / 10) * 10} rpm`; }
@@ -939,7 +1046,7 @@ class Bench3D {
       if (rec.m.update) rec.m.update(rec.part, s, now);
       if (rec.m.animated && rec.m.animated(s, rec.part)) this.animating = true;
     }
-    if (sim.state !== this.lastState) { this.lastState = sim.state; this.invalidate(4); }
+    if (sim.state !== this.lastState || wb.showFlow !== this.lastFlow) { this.lastState = sim.state; this.lastFlow = wb.showFlow; this.invalidate(4); }
     if (this.needs > 0 || this.animating || sim.state === 'running') {
       this.fitShadow();
       this.syncOverlay();

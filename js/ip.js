@@ -613,9 +613,11 @@ class Stack {
 /* DHCP                                                               */
 /* ------------------------------------------------------------------ */
 
-// Hands out addresses on one interface. o: { first, count, lease (seconds), gw, dns, shout }
+// Hands out addresses on one interface. o: { first, count, lease (seconds), gw, dns, shout, lag }
 // shout: answer to everybody, as the server inside the ESP32 does; a router answers the
-// one client. Also a name server for the names the clients gave, when o.names is set.
+// one client. lag: [least, most] microseconds the server takes to find an address and
+// offer it; it confirms one in a third of that. Also a name server for the names the
+// clients gave, when o.names is set.
 class DhcpServer {
   constructor(stack, iface, o) {
     this.stack = stack; this.iface = iface; this.o = o;
@@ -638,7 +640,15 @@ class DhcpServer {
     return null;
   }
 
+  // A message from a client: the answer goes out when the server has worked it out.
   request(m) {
+    const air = this.stack.air, lag = this.o.lag || [2000, 12000];
+    if (m.dhcp === 'release') { this.leases.delete(m.mac); return; }
+    const us = (lag[0] + air.rand() * (lag[1] - lag[0])) / (m.dhcp === 'discover' ? 1 : 3);
+    air.after(us, () => { if (this.iface.server === this) this.answer(m); });
+  }
+
+  answer(m) {
     const iface = this.iface, air = this.stack.air;
     const reply = (type, ip) => {
       const app = { dhcp: type, xid: m.xid, mac: m.mac, ip, server: iface.ip, mask: iface.mask, gw: this.o.gw || iface.ip, dns: this.o.dns || ANY, lease: this.o.lease };
@@ -656,7 +666,7 @@ class DhcpServer {
       this.leases.set(m.mac, { ip, until: air.t + this.o.lease * 1e6, name: m.name || '' });
       reply('ack', ip);
       if (this.onLease) this.onLease(m.mac, ip, fresh);
-    } else if (m.dhcp === 'release') this.leases.delete(m.mac);
+    }
   }
 
   name(q, from, port) {
@@ -667,6 +677,9 @@ class DhcpServer {
   }
 }
 
+const DHCP_TICK_US = 500000;  // the client counts its waiting times in ticks of a timer that runs all the time
+const DHCP_START_US = [5000, 50000];  // from the link coming up to the first message
+
 // Asks for an address on one interface. onBound({ ip, mask, gw, dns }), onLost()
 class DhcpClient {
   constructor(stack, iface, onBound, onLost) {
@@ -674,15 +687,24 @@ class DhcpClient {
     this.state = 'off';         // off | select | request | check | bound | renew
     this.timer = null; this.lease = null; this.offer = null;
     this.xid = 0; this.tries = 0; this.taken = false;
+    this.phase = stack.air.rand() * DHCP_TICK_US;    // where in time the ticks of this client fall
+  }
+
+  // The next tick of the timer after now.
+  tick() {
+    const t = this.stack.air.t;
+    return this.phase + (Math.floor((t - this.phase) / DHCP_TICK_US) + 1) * DHCP_TICK_US;
   }
 
   start() {
     this.stop();
     this.iface.dhcp = this;
     this.stack.udpOpen(68, (data, from, fp, to, i, app) => { if (i === this.iface && app && app.dhcp && app.mac === this.iface.link.mac && app.xid === this.xid) this.reply(app); });
-    this.xid = Math.floor(this.stack.air.rand() * 0xffffffff);
+    const air = this.stack.air;
+    this.xid = Math.floor(air.rand() * 0xffffffff);
     this.tries = 0;
-    this.discover();
+    this.state = 'select';
+    this.timer = air.after(DHCP_START_US[0] + air.rand() * (DHCP_START_US[1] - DHCP_START_US[0]), () => this.discover());
   }
 
   stop() {
@@ -723,13 +745,18 @@ class DhcpClient {
     } else if (m.dhcp === 'ack' && this.state === 'request') {
       air.cancel(this.timer);
       this.lease = m;
-      // before the address is used: does anybody else answer to it?
+      // Before the address is used: does anybody else answer to it? The client asks now
+      // and again at the next tick of its timer, and takes the address at the tick after
+      // that: half a second to a whole one, depending on where the ticks fall.
       this.state = 'check';
       this.taken = false;
-      this.iface.link.l2send(BROADCAST, 'arp', { op: 1, sha: this.iface.link.mac, spa: ANY, tha: '00:00:00:00:00:00', tpa: m.ip, len: 28 });
-      this.timer = air.after(500000, () => {
-        if (this.taken) { this.say('decline', { want: m.ip, server: m.server }); this.tries = 0; this.timer = air.after(10e6, () => this.discover()); return; }
-        this.bind();
+      const probe = () => this.iface.link.l2send(BROADCAST, 'arp', { op: 1, sha: this.iface.link.mac, spa: ANY, tha: '00:00:00:00:00:00', tpa: m.ip, len: 28 });
+      const decline = () => { this.say('decline', { want: m.ip, server: m.server }); this.tries = 0; this.timer = air.after(10e6, () => this.discover()); };
+      probe();
+      this.timer = air.at(this.tick(), () => {
+        if (this.taken) { decline(); return; }
+        probe();
+        this.timer = air.after(DHCP_TICK_US, () => { if (this.taken) decline(); else this.bind(); });
       });
     } else if (m.dhcp === 'ack' && this.state === 'renew') {
       air.cancel(this.timer);

@@ -14,7 +14,7 @@ flash it, or an idea you have no parts for. Nothing can break.
 Download or clone the folder and open `index.html`. That's all. There is nothing to install,
 no server to start, and it works without an internet connection.
 
-Keep `index.html` together with the `css`, `js` and `fonts` folders. If a file goes missing,
+Keep `index.html` together with the `css` and `js` folders. If a file goes missing,
 the page says which one.
 
 So far it has only been tried in Chrome and Chromium. The 3D view needs WebGL 2. Without it
@@ -23,24 +23,36 @@ the bench falls back to a flat drawing, and the 3D button tells you what is wron
 ## What you can do
 
 The page opens with an LED on a breadboard, wired up and blinking. Change it, or start from
-one of the 42 examples in the Examples tab, from blinking the on-board LED up to a web page
+one of the 62 examples in the Examples tab, from blinking the on-board LED up to a web page
 served by the board and two boards that talk over a wire, over WiFi or with ESP-NOW. Clicking
-an example puts its parts and wiring on the bench and its sketch in the editor. "New empty bench" at the top of that tab leaves only the board.
+an example puts its parts and wiring on the bench and its sketch in the editor. The examples
+are sorted into nine groups that fold open one at a time, and the field above them finds
+an example by a word of its title or by a part it uses. "New empty bench" at the top of that tab leaves only the board.
 
 Parts on the shelf:
 
 - breadboard, LED, RGB LED, resistor, ceramic and electrolytic capacitor
-- push button, slide switch, potentiometer, touch pad, joystick module
+- push button, slide switch, potentiometer, rotary encoder, touch pad, joystick module,
+  4×4 membrane keypad, IR receiver with a remote control to press, IR LED to send with
 - photoresistor, DHT22, HC-SR04 ultrasonic sensor, PIR motion sensor
-- piezo buzzer, SG90 servo, NeoPixel ring, DC motor
+- MPU6050 gyro and accelerometer, BME280 weather sensor, DS3231 real-time clock with coin cell
+- DS18B20 thermometer on a 1-Wire bus, RC522 RFID reader with a card and a key fob
+- piezo buzzer, SG90 servo, NeoPixel ring, DC motor, 28BYJ-48 stepper motor with ULN2003 driver board
 - 16×2 LCD and 128×64 OLED, both on I2C
-- NPN and PNP transistor, logic-level MOSFET, diode, relay module, battery pack
+- 7-segment digit (common cathode or anode), 4-digit 7-segment display with a TM1637,
+  8×8 LED matrix with a MAX7219
+- 2.8" colour TFT (ILI9341, 240×320) with a touch panel (XPT2046) on SPI
+- microSD card module on SPI
+- NPN and PNP transistor, logic-level MOSFET, diode, relay module, battery pack,
+  74HC595 shift register, L298N motor driver
 - nRF24L01+ radio module, WiFi router
 
 Wires are dragged from pin to pin. You can add up to three bends, move the ends to another pin
 and change the colour. A part whose pins sit on breadboard holes is plugged in, as on a real board.
 
-While a sketch runs, moving dots show where current flows. Select a part and the Inspect tab
+While a sketch runs, moving dots show where the current goes: along the wires, along the
+breadboard strips between the holes in use, and through every part with two legs, so a loop
+can be followed from the pin to GND. Select a part and the Inspect tab
 shows its live voltages and currents; the Pins tab lists every GPIO with its mode and
 voltage. The Problems tab lists wiring mistakes:
 an LED without a resistor, an LED the wrong way round, a short circuit, 5 V on a GPIO, an
@@ -52,21 +64,80 @@ potentiometers, diodes and transistors warm up with the power they turn into hea
 overloaded one first glows, then burns out after a few seconds. A capacitor charges and
 discharges through the resistance around it, in the simulated time of the sketch: 10 kΩ and
 100 µF take one second to get 63 % of the way. An electrolytic one that is in backwards
-bursts. A transistor is off, partly on
+bursts after some seconds. A transistor is off, partly on
 or fully on, depending on what drives it. The motor needs a moment to get up to speed, follows
-the duty cycle of a PWM signal and stalls when it gets too little current. Two boards with an
+the duty cycle of a PWM signal and stalls when it gets too little current. With a diode across
+it, or behind an L298N, its winding keeps the current going in the pauses of the PWM signal,
+so it draws what the average voltage makes it draw. Two boards with an
 nRF24L01+ each send each other packets, as long as address, channel and data rate agree and
 the modules are near enough for their transmit power. A servo draws more current while it turns, and a NeoPixel
 ring draws what its colours ask for, so a large ring at full white overloads the USB supply.
+The servo and the buzzer also follow a signal that a sketch makes by hand with
+`digitalWrite()` and `delayMicroseconds()`, and a servo on 3.3 V turns, but slowly.
+
+Contacts are mechanical. A push button, the slide switch and the buttons under the knob of
+the rotary encoder and under the joystick chatter for a millisecond or two when they change
+over, so a sketch that counts edges counts too many unless it debounces. The push button has
+a switch for this, "Contacts bounce". A relay takes about 8 ms to pull its contact over and
+4 ms to let it fall back, and the encoder steps through its two contacts as fast as a hand
+turns the knob, both on the clock of the sketch.
+
+The supply of a board has limits: USB gives about 1 A at VIN, and the regulator 600 mA at
+3V3. Ask for more and the voltage gives way. Below 2.6 V the chip resets with "Brownout
+detector was triggered" and starts again when the voltage is back. From a reset to the
+first line of `setup()` a board takes 0.3 seconds, and a strapping pin at the wrong level in
+that moment keeps it from starting: the BOOT pin held LOW puts the chip into download mode,
+and GPIO12 held HIGH gives the classic ESP32 the wrong flash voltage, as GPIO45 does on the S3. A GPIO does not
+stand 5 V. Its protection diodes hold the pin near 3.9 V; through a resistor that does no
+harm, and more than 20 mA through them damages the pin for good.
+
+The analog-to-digital converter is the one of the chip, not an ideal one. Its readings
+jitter by a few steps. The classic ESP32 sees nothing below about 0.14 V and is at 4095 from
+about 3.15 V on. `analogSetAttenuation()` and `analogSetPinAttenuation()` set the range,
+`analogReadMilliVolts()` gives the corrected voltage, and the pins of ADC2 return 0 while
+WiFi is on. What the pin is wired to should have no more than about 10 kΩ: behind a divider
+of two 1 MΩ resistors the readings scatter and come out a few percent low, unless a
+capacitor sits at the pin. The DHT22, the DS18B20 and the HC-SR04 do not give the same
+figure twice either.
+
+Code takes time: a quarter of a microsecond for a pass through a loop or a call, 40 µs for
+an `analogRead()`, more for a square root or a sine, and drawing on a display costs by the
+pixel. `Serial.print()` returns at once while the 128 characters of the transmit buffer have
+room and waits for the wire beyond that; `Serial.flush()` waits until everything is sent.
+Another board on the wire has the characters when they have left the port, not before.
 
 There is a serial monitor (it takes input too), a speed control from 0.1× to 5×, undo and
-redo, and a light and a dark theme.
+redo, and a light and a dark theme. The serial monitor has a baud rate of its own, next to
+Clear. When it is not the number the sketch gives to `Serial.begin()`, rubbish arrives, as
+on a real one, and the Problems tab names the two numbers.
+
+The Sound button lets you hear the bench: the piezo buzzer, the click of a relay, the hum of
+a DC motor, the whirr of a servo and the ticking of a stepper motor. Notes start and end at
+their simulated times, not at the next frame of the picture, so a melody keeps its rhythm.
 
 The editor completes what you type: the functions and constants of the Arduino core, the
 functions of an object after a dot (`Serial.`, `dht.`, `WiFi.`), the pin names of the board
 the sketch is for, `#include`, `#define` and the other lines that start with `#`, the headers
 after `#include <`, and the variables, functions and struct fields of the sketch itself.
 `Enter` or `Tab` takes the selected entry and `Esc` closes the list.
+
+Brackets and quotes come in pairs. Typing `(`, `[`, `{`, `"` or `'` adds its partner behind
+the caret, typing the partner steps over it, and `Backspace` between an empty pair removes
+both. With text selected, a bracket or a quote goes around it. The bracket next to the caret
+is marked together with the one it belongs to, and the line the caret is in has a light tint.
+
+| Key                                  | In the editor                               |
+| ------------------------------------ | ------------------------------------------- |
+| `Tab`, `Shift+Tab`                   | indent, outdent the selected lines          |
+| `Alt+↑`, `Alt+↓`                     | move the line or the selected lines         |
+| `Shift+Alt+↑`, `Shift+Alt+↓`         | copy the line or the selected lines         |
+| `Home`                               | to the first letter of the line, then to its start |
+| `Ctrl+/`                             | comment the lines out, or back in           |
+| `Ctrl+Space`                         | list what fits here                         |
+| `F9`                                 | breakpoint on this line                     |
+
+A sketch can be several files, as in the Arduino IDE: more `.ino` tabs, headers and `.cpp`
+files. See *A sketch in several files*.
 
 ## The boards
 
@@ -143,10 +214,16 @@ antenna is.
   one of the two is on the bench: `WiFi.begin()` on a name nobody sends ends in
   `WL_NO_SSID_AVAIL`, and a wrong password in a failed handshake.
 - **Distance.** One centimetre on the bench is one metre for the radios (the Air view of the
-  Network tab has other scales). The signal falls with the distance, with a little fading on
-  top. Drag a board away from its access point while it runs: `WiFi.RSSI()` sinks, frames
+  Network tab has other scales). The signal falls with the distance, and it fades: between
+  two radios that nobody moves it still wanders by several dB within seconds, more the
+  farther apart they are. Drag a board away from its access point while it runs: `WiFi.RSSI()` sinks, frames
   need repeats and slower rates, and far enough out the beacons stop arriving and the board
   reports that it lost the connection. Drag it back and it joins again.
+- **Time.** Joining is not clockwork. A scan waits on every channel, each chip takes a
+  moment to work out its answers, and DHCP has timers of its own, so next to the router
+  `WiFi.begin()` needs between about 1.5 and 2 seconds and never the same time twice. Below
+  about -85 dBm messages of the handshake get lost and are repeated: joining can take many
+  seconds or fail, and the Problems tab says that the network is at the edge of its range.
 - **Frames.** Beacons, probe requests on every channel during a scan, authentication,
   association, the four messages of the WPA2 handshake, data frames, acknowledgements,
   repeats, keep-alives and the frames that end a connection. Each one takes its real time in
@@ -194,6 +271,63 @@ The tabs below the bench:
   radio, 802.11 header, ARP, IP, UDP, TCP, DHCP, DNS and the bytes of the payload. *Air*
   shows every radio, WiFi and nRF24L01+, the distance between them, how well they hear
   each other, and which ones of different kinds share a frequency.
+
+## A sketch in several files
+
+The row of names above the editor lists the files of the sketch that is open. It starts
+with `sketch.ino` alone. The small picture in front of a name says what the file is: a chip
+for an `.ino` file, an H for a header, C++ or C for a source file.
+
+| Do this                                   | To                                              |
+| ----------------------------------------- | ----------------------------------------------- |
+| click **+** and type a name               | add a file: `motor.h`, `motor.cpp`, `extra.ino` |
+| click a name                              | open that file in the editor                    |
+| double-click the name of the open file    | rename it (`F2` does the same)                  |
+| click the × next to it                    | remove it; Undo brings it back                  |
+| drop `.ino`, `.h`, `.hpp`, `.cpp` or `.c` files on the page | add them to the sketch        |
+
+A name without an ending becomes an `.ino` file, as in the Arduino IDE. A file that is dropped
+replaces the one of the same name, and a single `.ino` file with a `setup()` in it replaces
+the sketch itself. Every board has its own files; the sketch of a board can have up to 24.
+
+The files are compiled the way the Arduino IDE compiles a sketch folder:
+
+- **`.ino` files** are joined into one, `sketch.ino` first and the others in alphabetical
+  order. In them a function can be called above the place it is written at.
+- **Headers** (`.h`, `.hpp`) are read wherever `#include "name.h"` stands, once for every file
+  that includes them. `#pragma once` or an include guard keeps one file from reading a header
+  twice. A header nobody includes is not part of the program; a warning says so.
+- **`.cpp` and `.c` files** are compiled each on its own, with their own `#define`s and their
+  own types. Such a file knows only what it declares itself or includes: it needs
+  `#include <Arduino.h>` for the Arduino functions, and it can call a function only below
+  the line that declares it. A `.c` file is C, so the C++ files reach its functions through
+  `extern "C"`.
+
+Then the files are linked. A function has its body in one file and a prototype wherever else
+it is called. A global variable is defined in one file (`int count = 0;`) and announced to
+the others with `extern int count;`, usually in a header. `static` keeps a function or a
+variable to its file, and `const` values, `enum`s and `struct`s from a header belong to
+every file that includes it. Default values of parameters stand in the prototype.
+
+What goes wrong between files is reported with the files involved, in the words of the
+sketch rather than of a linker:
+
+- a function or variable that another file defines but this one was never told about, with
+  the line to write (`extern int count;`, or the prototype);
+- something that is defined twice, for example a variable in a header that two files
+  include, or a `const char*` text there (the pointer itself is not `const`);
+- a prototype or an `extern` that no file fulfils, or that differs from the definition;
+- a header that is read twice by one file and has no guard;
+- a `.cpp` file that uses Arduino functions without `#include <Arduino.h>` (a warning).
+
+Errors, warnings and the Problems tab name the file with the line, and a click opens it.
+The tab of a file with an error carries a red dot. Breakpoints can be set in every file,
+stepping follows a call from one file into another, and the Variables list shows the
+variables of a `.cpp` file with its name behind them. The editor offers the names that the
+other files declare, and the headers of the sketch after `#include "`.
+
+The example "A sketch in several files" has a header with pin numbers and a `.cpp` file with
+its header.
 
 ## The debugger
 
@@ -256,8 +390,16 @@ again with the new file.
   for each, and such a loop both takes time and lets everything else run. It is an estimate,
   not a cycle count, and the file gets larger (up to a quarter in the builds tried) and slower.
 - **Only what the SDK declares exists.** No registers, no FreeRTOS, no ESP-IDF drivers, no
-  file system. The linker refuses what is undefined. I2C and SPI carry no raw bytes: the
-  displays and the radio module are driven through their libraries, as in a sketch.
+  file system. The linker refuses what is undefined. SPI carries no raw bytes: the radio
+  module is driven through its library, as in a sketch. I2C carries bytes to the MPU6050,
+  the DS3231 and the BME280, which have their registers, and none to the two I2C displays.
+  The libraries of these three sensors and of the touch display are for sketches so far
+  and are not in the SDK: firmware reads the sensors with `Wire`, register by register,
+  and has no touch display. The same goes for Keypad, TM1637Display, Stepper, AccelStepper, OneWire,
+  DallasTemperature, SD, LedControl, IRremote and MFRC522: firmware can scan a keypad, light
+  a 7-segment digit, step a stepper motor, clock bits into a 74HC595 or a MAX7219, time the
+  pulses of an IR receiver, flash an IR LED with a 38 kHz PWM and switch an L298N through
+  the pins, but has no 4-digit display, no DS18B20, no SD card and no RFID reader.
   A NULL pointer does not crash, because address 0 is ordinary memory in WebAssembly.
 - **Between a sketch and a firmware.** WiFi, UDP, TCP, HTTP, ESP-NOW and the serial wires
   carry bytes, so a board with a sketch and a board with firmware talk to each other
@@ -317,7 +459,7 @@ the same way in the flat drawing.
 
 ## Saving
 
-The bench, the wiring and the sketches of all boards are saved in your browser after every change and come
+The bench, the wiring and the sketches of all boards, with all their files, are saved in your browser after every change and come
 back the next time you open the page. They are stored as a cookie where the browser allows
 it, and in local storage as well. Chrome keeps no cookies for a page opened from a folder,
 and a cookie is too small for a long sketch anyway, so local storage does most of the work.
@@ -325,13 +467,21 @@ Firmware files are kept in IndexedDB; the saved bench names them.
 
 ## Sharing
 
-Share gives you the bench with its wiring and sketches in three forms: a link, text to copy,
-and a file. Import takes any of the three, and opening a share link puts its bench on the
+Share gives you the bench with its wiring and sketches, all their files included, in three
+forms: a link, text to copy, and a file. Import takes any of the three, and opening a share link puts its bench on the
 bench straight away; Undo brings back the one you had. Nothing is uploaded. The link holds
 the whole bench, compressed, after the `#`, the part of an address a browser does not send
 to the server. That makes links long, and a link to a page opened from a folder only works
 on the same computer: there the file or the text is the way to pass a bench on.
 Firmware files are not part of any of the three: pass the `.wasm` file on next to the bench.
+
+## Downloading the sketches
+
+Download saves the sketch files of the boards as one `.zip` archive. Its dialog lists the
+boards with their files; untick a board and its files are left out. Every board gets a
+folder of its own, and the sketch itself is named after the folder, `ESP1/ESP1.ino`, which
+is how the Arduino IDE wants a sketch folder. The other files keep their names. The archive
+holds sketches only, not the bench or a firmware file: Share is for the bench.
 
 ## How it works, briefly
 
@@ -339,6 +489,15 @@ The sketch is not compiled for a real chip. `js/compiler.js` translates a subset
 C++ into JavaScript, and `js/runtime.js` supplies the Arduino functions (`pinMode`,
 `analogRead`, `millis` and so on) on top of a simulated clock, so `delay(1000)` really is one
 simulated second at any speed setting.
+
+A sketch of several files is compiled in units, as a C++ compiler does it: the `.ino` files
+together are one unit, every `.cpp` or `.c` file is another, and a header is part of each
+unit that includes it. Every unit is read with its own macros, types and declarations. A
+small linker then joins them into one JavaScript program: names that other files can reach
+are shared, and what belongs to one file (`static`, `const`, enum values) gets the number of
+its unit attached, so two files can use the same name. A place in the source is a single
+number, the position of the file times 100000 plus the line, which is what the debugger,
+the crash report and the Problems tab pass around.
 
 The radios come in layers. `js/radio.js` is the air and knows nothing of what is sent in
 it: where every antenna is, path loss, which transmissions are in the air on which frequency
@@ -354,7 +513,10 @@ The circuit side is a small DC solver in `js/circuit.js`. After every change it 
 voltage on each net and the current through each part. That is where LED brightness, ADC
 readings and the short-circuit warnings come from. A capacitor is a voltage source in such a
 solution, holding whatever it is charged to; between two solutions its charge moves on along
-the exponential curve the circuit around it gives.
+the exponential curve the circuit around it gives. With PWM on a pin the circuit is solved
+once for every stretch of the cycle, pins at the same frequency switching together, and a
+part gets each of these for its share of the time. The supply of a board is a source that
+gives what it is asked for up to its limit and lets the voltage fall beyond that.
 
 The rest:
 
@@ -362,9 +524,10 @@ The rest:
 index.html
 css/app.css
 js/parts.js        the parts: pins, electrical behaviour, state
+js/sensors.js      the chips behind the I2C sensors, register by register, and the DS18B20
 js/board.js        the boards: their pinouts and what each GPIO can do
 js/sim.js          ties sketches, runtimes, circuit and air together; one Chip per board
-js/radio.js        the air: positions, path loss, transmissions, carrier sense, interference
+js/radio.js        the air: positions, path loss, fading, transmissions, carrier sense, interference
 js/wifi.js         the WiFi radios and the 802.11 frames
 js/nrf24.js        the nRF24L01+ transceiver and its packets
 js/ip.js           ARP, DHCP, DNS, UDP and TCP
@@ -378,10 +541,10 @@ js/workbench.js    the bench: selecting, dragging, wiring
 js/art.js          the flat drawings
 js/bench3d.js      the 3D scene
 js/models3d.js     the 3D models of the parts
-js/examples.js     the 42 examples: their circuits and sketches
+js/examples.js     the 62 examples: their circuits and sketches
 js/storage.js      saving to cookie and local storage, share links
+js/zip.js          the .zip archive that Download saves
 js/vendor/         three.js
-fonts/             the typefaces, so nothing is fetched from the network
 sdk/               headers, sources and build files for firmware; not used by the page itself
 ```
 
@@ -408,12 +571,59 @@ This is a simulator, not an emulator.
 - In a sketch only the built-in subset of the language is understood:
   plain structs work (with `sizeof`, `memcpy` and `->`), but there are no classes of your
   own, no pointer arithmetic and no templates. The compiler says so in plain words when it
-  meets one of these. Firmware is compiled by a real compiler and has all of C++17 except
-  exceptions.
+  meets one of these. Several files do not change that: a header cannot hold a class, and a
+  sketch is a flat list of files without folders such as `src/`. Firmware is compiled by a
+  real compiler and has all of C++17 except exceptions.
 - Only the bundled libraries exist: Wire, SPI, RF24, WiFi, WiFiUdp, WiFiClient, WiFiServer,
   WebServer, HTTPClient, esp_now, Preferences, Ticker,
-  ESP32Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_GFX and Adafruit_SSD1306. Deep sleep
+  ESP32Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_GFX, Adafruit_SSD1306,
+  Adafruit_ILI9341, XPT2046_Touchscreen, Adafruit_MPU6050, Adafruit_BME280, RTClib
+  (`RTC_DS3231` and `DateTime`, without `TimeSpan`), Keypad, TM1637Display, Stepper,
+  AccelStepper, OneWire, DallasTemperature, SD, LedControl, IRremote (`IrReceiver` and
+  `IrSender`, and the older `IRrecv` with `decode_results` and `IRsend`) and MFRC522. Deep sleep
   works with the timer and with one wake-up pin (`ext0`).
+- The keypad and the 7-segment digit are plain circuits: the Keypad library really scans
+  the pins, and a sketch can do the same by hand. The stepper motor follows the four coil
+  pins, whoever switches them, and loses steps when they change too fast. The other new
+  parts are driven at the level of their libraries. The TM1637 display takes what
+  `TM1637Display` sends and nothing from pins toggled by hand. The 1-Wire bus carries
+  whole bytes, not timed bits: `OneWire` and `DallasTemperature` work, a bit-banged
+  protocol of your own does not, and neither does parasite power or the alarm search.
+  The SD card is a list of files, not SPI sectors: no FAT, no long-name rules, at most
+  16 MB. Its files are saved with the bench and travel with Share as long as they stay
+  below 256 KB together; a fuller card is empty after the page is reloaded. The Inspect
+  tab of the module shows the files, saves them to the computer and takes files from it.
+- The 74HC595 and the MAX7219 take their bits edge by edge from the pins, so `shiftOut()`,
+  `SPI.transfer()`, LedControl and pins toggled by hand all reach them, and chips in a row
+  pass the bits on. Of the MAX7219 the digit decoding for 7-segment displays is left out.
+- LEDs, RGB LEDs and 7-segment digits show the light of a whole frame, not of the moment
+  it is drawn: a sketch that switches them faster than that, to multiplex digits or to
+  charlieplex, gets each LED as bright as the share of time it was on. Every state that
+  stood for 0.1 ms or longer counts, up to 32 of them in one drawn frame; a sketch that
+  switches faster or more often than that gets the states in between lumped together.
+- Infrared is light that is on or off for the whole bench: every receiver sees every remote
+  and every IR LED, with no range, no direction and no daylight to disturb it. An IR LED
+  sends while its pin carries a PWM of 30 to 60 kHz (IRremote, `tone()`, `ledcWrite()`); a
+  carrier made by toggling the pin with `digitalWrite()` is not seen. The receiver puts the
+  pulses on its pin with their real times, and IRremote reads the code out of the times the
+  receiver measured, not by sampling the pin with a timer of its own. It knows NEC, Onkyo,
+  Samsung, LG, JVC, Panasonic (Kaseikyo), Sony, RC5 and RC6 in both directions and raw
+  times; the other protocols of the library and its universal pulse-distance decoder are
+  left out.
+- The RC522 is driven at the level of the MFRC522 library, not as SPI registers. Its tags
+  are MIFARE Classic 1K with four-byte numbers: keys A and B, the access bits of every
+  block, value blocks and the order of request, select, authenticate and halt are as on a
+  real tag, a sector with broken access bits is locked for good, and what a sketch writes
+  is saved with the bench. The encryption itself is not modelled, there is one tag on a
+  reader at a time, and there are no Ultralight or NTAG tags.
+- The L298N is two switches to the motor supply that lose about a volt each. With PWM on
+  its pins the outputs switch with the pin. The solver has no inductors. A motor is the one
+  exception, and only by its result: with a diode across it, or at an L298N, its current is
+  the smoothed one a winding would give, without the ripple on top. A motor that is switched
+  without a diode sees the full current in the on part of each cycle.
+- Checked in Chromium and in WebKit, the engine of Safari, in both views, and in Firefox in
+  the flat view, with a mouse, and with touch input as Chromium emulates it. Not checked:
+  the 3D view in Firefox, and a phone or tablet in the hand.
 - The WiFi stops at the edge of the bench. Nothing leaves the page: there is no internet
   behind the router, so no NTP, no MQTT broker and no HTTPS, and no Bluetooth, Zigbee or
   Thread. The radio is modelled per frame, not per symbol: whether a frame arrives follows
@@ -440,8 +650,10 @@ This is a simulator, not an emulator.
 - There are no hardware timers (`hw_timer_t`); use Ticker. The debugger does not stop inside
   an interrupt handler or a Ticker function.
 - The circuit solver works out one moment at a time. Capacitors charge and discharge between
-  those moments, but there are no inductors, a capacitor sees a PWM pin as its average voltage
-  (no ripple), and the supply has no dips for a capacitor to smooth. The
+  those moments, but there are no inductors, and a capacitor sees a PWM pin as its average voltage
+  (no ripple). The supply gives way under a load that lasts, but it has no short dips for a
+  capacitor to smooth, for example at the moment a motor starts. Contact bounce, converter
+  noise and fading are random, so two runs of one sketch are not alike to the microsecond. The
   signals on a data wire are not modelled bit by bit: a DHT22, a NeoPixel ring or an
   nRF24L01+ is simulated at the level of its library. A motor or relay coil that is switched
   off produces no voltage spike; the Problems tab reminds you of the diode a real one needs.
@@ -451,4 +663,3 @@ If a sketch works here, it is a good sign. It is not a guarantee for the real bo
 ## Credits
 
 - [three.js](https://threejs.org/) 0.170 for the 3D view (MIT licence)
-- IBM Plex Sans, IBM Plex Mono and Barlow Condensed (SIL Open Font License, texts in `fonts/`)

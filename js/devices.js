@@ -22,6 +22,12 @@ const AP_IP = '192.168.4.1';
 const MASK = '255.255.255.0';
 const NOW_MAX = 250;          // bytes in one ESP-NOW message
 const NOW_PEERS = 20;
+// How long a device takes to work out an answer, in microseconds: least and most. A
+// board is slower than a router or a computer; a router looks through its table and
+// checks the address before it offers it, the small server inside a board just answers.
+const QUICK_US = [300, 2500];
+const ROUTER_DHCP_US = [15000, 200000];
+const BOARD_DHCP_US = [2000, 12000];
 
 /* ------------------------------------------------------------------ */
 /* The WiFi chip of a board                                           */
@@ -135,8 +141,9 @@ class ChipNet {
     const had = this.staNet.up;
     if (had) { this.stack.clearAddr(this.staNet); this.notify('sta-lost-ip', {}); }
     this.reason = reason;
-    if (reason === REASON.HANDSHAKE_4WAY_TIMEOUT && ++this.keyFails >= 2) {
-      // the same refusal twice: the chip reports a wrong password and stops trying
+    if (reason !== REASON.HANDSHAKE_4WAY_TIMEOUT) this.keyFails = 0;
+    else if (++this.keyFails >= 2) {
+      // the same refusal twice in a row: the chip reports a wrong password and stops trying
       this.reason = REASON.AUTH_FAIL;
       this.sta.want = null;
       this.notify('sta-disconnected', { reason: REASON.AUTH_FAIL, ssid: this.sta.ssid, bssid: '', rssi: 0 });
@@ -174,7 +181,7 @@ class ChipNet {
     this.ap.start(o);
     if (!this.apNet.up) {
       this.stack.setAddr(this.apNet, this.apAddr);
-      this.apServer = new DhcpServer(this.stack, this.apNet, { first: PG.ip.ipStr(PG.ip.ipNum(this.apAddr.ip) + 1), count: 12, lease: 7200, shout: true });
+      this.apServer = new DhcpServer(this.stack, this.apNet, { first: PG.ip.ipStr(PG.ip.ipNum(this.apAddr.ip) + 1), count: 12, lease: 7200, shout: true, lag: BOARD_DHCP_US });
       this.apServer.onLease = (mac, ip) => this.notify('ap-sta-ip', { mac, ip });
     }
     if (fresh) this.notify('ap-start', {});
@@ -244,6 +251,7 @@ class Router {
       radio.tune(band === 5 ? 36 : 6);
       const ap = new ApIf(radio, macAdd(o.mac, n), `${o.label} (${band === 5 ? '5' : '2.4'} GHz)`);
       ap.max = 32;
+      ap.lag = QUICK_US;
       ap.bridge = (dst, src, proto, pkt, from) => this.bridge(dst, src, proto, pkt, from);
       this.radios[band] = radio;
       this.aps[band] = ap;
@@ -254,7 +262,7 @@ class Router {
     this.self = { mac: o.mac, l2send: (dst, proto, pkt, done) => { this.bridge(dst, o.mac, proto, pkt, this.self); if (done) done(true); return true; } };
     this.lan = this.stack.addIf(this.self, 'lan');
     this.stack.setAddr(this.lan, { ip: this.ip, mask: MASK });
-    this.server = new DhcpServer(this.stack, this.lan, { first: `192.168.${o.subnet}.100`, count: 100, lease: 86400, dns: this.ip, names: true });
+    this.server = new DhcpServer(this.stack, this.lan, { first: `192.168.${o.subnet}.100`, count: 100, lease: 86400, dns: this.ip, names: true, lag: ROUTER_DHCP_US });
     this.cfg = null;
   }
 
@@ -352,6 +360,7 @@ class Laptop {
     const radio = new Radio(this.air, { id: 'computer/' + n, label: 'This computer', pos: away, bands: [2, 5] });
     radio.setOn(true);
     const sta = new StaIf(radio, macAdd(this.mac, n), 'This computer');
+    sta.lag = QUICK_US;
     const iface = this.stack.addIf(sta, 'WiFi of ' + net.label);
     w = { net, radio, sta, iface, dhcp: null };
     w.dhcp = new DhcpClient(this.stack, iface, (cfg) => this.stack.setAddr(iface, cfg), () => this.stack.clearAddr(iface));

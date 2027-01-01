@@ -11,6 +11,7 @@
 
 const B = PG.board;
 const { VDD, VUSB, BOARDS } = B;
+const { Mpu6050, Ds3231, Bme280, Ds18b20, newClock, gravity, Y2K, irCode } = PG.sensors;
 
 const PITCH = 20;
 
@@ -67,6 +68,31 @@ const LED_COLORS = {
   blue:   { name: 'Blue',   vf: 2.8, rs: 14, lens: '#2a6fe0', glow: '#4d9bff', dark: '#12357a' },
   white:  { name: 'White',  vf: 2.8, rs: 14, lens: '#e9eef2', glow: '#ffffff', dark: '#8a9197' },
 };
+
+// The IR LED: clear with a blue tint, and it needs less voltage than a red one. The glow is
+// what a phone camera shows of it.
+// An LED does not switch on at its forward voltage: a third of a volt below it a little
+// current already flows and it glows faintly. glow is that stretch, as a second, weak
+// diode next to the real one.
+const LED_GLOW = { below: 0.3, r: 1500 };
+const ledDiodes = (c, a, k, vf, rs, ref) => [c.addD(a, k, vf, rs, ref), c.addD(a, k, vf - LED_GLOW.below, LED_GLOW.r, null)];
+// { avg, peak } through both of them
+const ledCurrent = (c, pair) => { const x = c.current(pair[0]), y = c.current(pair[1]); return { avg: x.avg + y.avg, peak: x.peak + y.peak }; };
+
+// The contact of a push button follows the finger: s.pressed is the finger, s.closed the
+// contact. With the bench stopped nothing is left to chatter on, and it rests where it belongs.
+function contact(s, ctx, bouncy) {
+  if (s.pressed !== s.was) {
+    s.was = s.pressed;
+    chatter(s, ctx, bouncy, s.pressed, (v) => { s.closed = v; });
+  } else if (!ctx.live && s.closed !== s.pressed) {
+    s.chat = (s.chat || 0) + 1;
+    s.closed = s.pressed;
+    ctx.touch();
+  }
+}
+
+const IR_LED = { name: 'Infrared', vf: 1.2, rs: 6, lens: '#c9d3ea', glow: '#b48cff', dark: '#7f8aa6' };
 
 const RESISTOR_VALUES = [10, 22, 47, 100, 150, 220, 330, 470, 680, 1000, 2000, 2200, 4700, 10000, 22000, 47000, 100000, 1000000];
 
@@ -190,14 +216,17 @@ function describeHole(pinId) {
 // therefore takes a while to do damage, and a gross one takes a moment.
 const AMBIENT = 25;
 const THERMAL = {
-  led:      { rise: 1200, tau: 2.5, hot: 75, max: 100 },   // 5 mm LED: fine at 20 mA, gone a little past 30 mA
-  rgbled:   { rise: 800, tau: 3,   hot: 75,  max: 100 },
+  led:      { rise: 1200, tau: 2.5, hot: 85, max: 150 },   // 5 mm LED: fine at 20 mA, hot from 25 mA, gone past 45 mA
+  irled:    { rise: 250, tau: 2.5, hot: 75, max: 100 },    // IR LED: fine at 100 mA, gone near 200 mA
+  rgbled:   { rise: 800, tau: 3,   hot: 85,  max: 150 },
   resistor: { rise: 320, tau: 6,   hot: 120, max: 250 },   // quarter-watt carbon film
   pot:      { rise: 300, tau: 5,   hot: 85,  max: 160 },
   diode:    { rise: 90,  tau: 4,   hot: 110, max: 175 },   // 1N4007: a good watt, about 1 A
   npn:      { rise: 200, tau: 3,   hot: 100, max: 150 },   // TO-92: 625 mW
   pnp:      { rise: 200, tau: 3,   hot: 100, max: 150 },
   nmos:     { rise: 62,  tau: 8,   hot: 110, max: 175 },   // TO-220 without a heat sink: about 2 W
+  sevenseg: { rise: 1200, tau: 2.5, hot: 85, max: 150 },   // for each of its eight LEDs
+  l298n:    { rise: 19,  tau: 25,  hot: 95,  max: 150 },   // with the heat sink the module comes with
 };
 
 const settlesAt = (th, watts) => AMBIENT + watts * th.rise;
@@ -225,6 +254,26 @@ function heatLevel(type, s) {
 }
 
 const formatTemp = (t) => `${Math.round(t)} °C`;
+
+// What a measurement is off by: mostly a little, now and then up to one and a half times amp.
+const noise = (amp) => (Math.random() + Math.random() + Math.random() - 1.5) * amp;
+
+// A mechanical contact does not change over once. It chatters for a millisecond or two
+// before it rests: more when it closes than when it opens. set(closed) is called for
+// every change, the first one now and the last one with the state it ends in.
+function chatter(s, ctx, bouncy, closed, set) {
+  const turn = s.chat = (s.chat || 0) + 1;       // a newer change of the contact overrides this one
+  const put = (v) => { if (s.chat === turn) { set(v); ctx.touch(); } };
+  put(closed);
+  if (!bouncy || !ctx.live) return;
+  let t = 0;
+  for (let n = closed ? 1 + Math.floor(Math.random() * 4) : Math.floor(Math.random() * 3); n > 0; n--) {
+    t += 40 + Math.random() * 500;
+    ctx.at(t, () => put(!closed));
+    t += 40 + Math.random() * (closed ? 700 : 250);
+    ctx.at(t, () => put(closed));
+  }
+}
 const formatWatts = (w) => (w < 1 ? `${Math.round(w * 1000)} mW` : `${w.toFixed(1)} W`);
 
 // The message for a part that is, or will get, hotter than it should. `cause` says what heats it.
@@ -234,6 +283,20 @@ function heatProblem(type, part, s, ctx, cause) {
   if (goal >= th.max) ctx.problem(`heat-${part.id}`, 'error', `${ctx.label(part)} is overheating: ${cause}. It is heading for ${goal > 999 ? 'far more than its limit' : formatTemp(goal)} and gives up at about ${th.max} °C, so it burns out within seconds.`, part.id);
   else if (goal >= th.hot) ctx.problem(`heat-${part.id}`, 'warn', `${ctx.label(part)} runs hot: ${cause}. It settles near ${formatTemp(goal)}, which it survives, but not happily.`, part.id);
 }
+
+// Light over a frame. A sketch can switch an LED faster than the bench is drawn: every state
+// the circuit is solved in counts for as long as it lasted (slice), and what is drawn is the
+// average (frame). q holds the sums; lum is what the LED gives in the circuit as it is now.
+function lightAdd(q, lum, dtUs) { q.lumSum = (q.lumSum || 0) + lum * dtUs; q.lumT = (q.lumT || 0) + dtUs; }
+function lightTake(q, lum) {
+  const v = q.lumT > 0 ? q.lumSum / q.lumT : lum;
+  q.lumSum = 0; q.lumT = 0;
+  return v;
+}
+
+// True when an LED gave light within the last half second. A display that is multiplexed
+// has its LEDs the wrong way round half of the time, and that is how it is meant to be.
+const shoneLately = (s, ctx) => s.litAt !== undefined && ctx.now - s.litAt < 500000;
 
 // Adds the supply load of a module and records whether it has enough voltage.
 function powerLoad(part, c, key, s, vcc, gnd, ohms) {
@@ -261,12 +324,108 @@ function linksAt(c, pinKey, self) {
   return count;
 }
 
+// The contacts of a rotary encoder through one click, clockwise: [CLK closed, DT closed].
+const ENCODER_PHASES = [[0, 0], [1, 0], [1, 1], [0, 1]];
+
+// The I2C sensors keep their chip (sensors.js) in s.dev. It is made when the part first
+// gets power, and it forgets its registers when the power goes.
+function chipPower(part, s) {
+  if (!s.powered) { if (s.dev && s.hadPower) s.dev.reset(); s.hadPower = false; return; }
+  if (!s.dev) s.dev = DEFS[part.type].makeChip(part, s);
+  s.hadPower = true;
+}
+// The reset of one board does not take the power from a sensor: its chip stays as it is.
+function carryChip(part, old, s, fresh) { if (!fresh && old.dev) { s.dev = old.dev; s.hadPower = old.hadPower; } }
+
+// Every GPIO, of any board, on the two bus lines of an I2C part.
+function busPins(c, key, s, ctx) {
+  s.sda = ctx.pinsOn(key('SDA'));
+  s.scl = ctx.pinsOn(key('SCL'));
+}
+
+// The 4 x 4 keypad: what is printed on its keys, row by row, where the middle of the first
+// key is on the part and how far it is to the next one, and what a closed contact measures.
+const KEYPAD = { keys: ['123A', '456B', '789C', '*0#D'], x0: 4, y0: -222, dx: 44, dy: 46, w: 36, h: 36, ohms: 100 };
+
+// The LEDs of a 7-segment digit, in the order every list about them has.
+const SEGMENTS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'DP'];
+
+// Their outlines for the drawings, upright, in a field 13 wide and 18 high with (0, 0) at
+// the top left: a bar is a list of corners, the point { cx, cy, r }.
+const SEG_SHAPE = (() => {
+  const t = 1, len = 3.7;      // half the thickness of a bar, half its length
+  const bar = (cx, cy, flat) => [[-len, 0], [-len + t, -t], [len - t, -t], [len, 0], [len - t, t], [-len + t, t]]
+    .map(([a, b]) => (flat ? [cx + a, cy + b] : [cx + b, cy + a]));
+  return {
+    A: bar(5, 1, true), B: bar(9, 5, false), C: bar(9, 13, false), D: bar(5, 17, true),
+    E: bar(1, 13, false), F: bar(1, 5, false), G: bar(5, 9, true), DP: { cx: 11.7, cy: 17, r: 1 },
+  };
+})();
+
+// 28BYJ-48: a small stepper motor behind a gearbox. 4096 half steps turn the shaft once,
+// the rotor follows at up to 1100 of them a second (about 16 turns a minute), and each of
+// the four coils is 50 ohms on its 5 V.
+const STEPPER = { perTurn: 4096, speed: 1100, coil: 50, minV: 4.5 };
+
+// Where the coils that are on pull the rotor to, in half steps from 0 to 8. The coils sit a
+// quarter of a cycle apart, so two neighbours pull to the place between them. null: no coil
+// is on, or the ones that are on pull against each other.
+function stepperField(mask) {
+  let x = 0, y = 0;
+  for (let i = 0; i < 4; i++) if (mask & (1 << i)) { x += [1, 0, -1, 0][i]; y += [0, 1, 0, -1][i]; }
+  if (!x && !y) return null;
+  return ((Math.atan2(y, x) / (Math.PI / 4)) + 8) % 8;
+}
+
+// Moves the rotor on to the time `now` (microseconds on the bench): it goes to where the
+// field pulls it, as fast as it can.
+function stepperRun(s, now) {
+  const dt = s.at === null ? 0 : Math.max(0, now - s.at);
+  if (s.at === null || now > s.at) s.at = now;
+  if (!dt) return;
+  for (let i = 0; i < 4; i++) if (s.powered && (s.seen >> i) & 1) s.acc[i] += dt;
+  s.accT += dt;
+  if (s.goal === null) return;
+  const d = s.goal - s.rotor, max = (STEPPER.speed * dt) / 1e6;
+  s.rotor = Math.abs(d) <= max ? s.goal : s.rotor + Math.sign(d) * max;
+}
+
+// The coils have changed. The rotor is pulled to the place of rest nearest to where it is.
+// `field` counts where the sketch means it to go, the short way round from the last place.
+// When the rotor has fallen more than half a cycle behind, the nearest place of rest is
+// no longer that one: steps are lost.
+function stepperPull(part, s, ctx) {
+  s.seen = s.mask;
+  const short = (x) => { const d = ((x % 8) + 8) % 8; return d > 4 ? d - 8 : d; };
+  const f = s.powered ? stepperField(s.mask) : null;
+  const d = f === null ? null : short(f - s.rotor);
+  if (d === null || Math.abs(d) > 3.999) {
+    // nothing pulls, or it pulls both ways at once: the gearbox holds the shaft where it is
+    s.goal = null;
+    if (d !== null) s.field = s.rotor + d;
+    else if (s.powered && s.mask && ++s.cancel === 8) {
+      ctx.sticky(`stepper-order-${part.id}`, 'warn', `${ctx.label(part)} only twitches: two coils that pull against each other are on at the same time (IN1 with IN3, or IN2 with IN4). The Stepper library wants the four pins in the order IN1, IN3, IN2, IN4: Stepper motor(2048, in1, in3, in2, in4).`, part.id);
+    }
+    return;
+  }
+  const goal = s.rotor + d;
+  s.field += short(f - s.field);
+  if (Math.abs(goal - s.field) > 0.01) {
+    s.field = goal;
+    if (++s.lost === 3) {
+      ctx.sticky(`stepper-fast-${part.id}`, 'warn', `${ctx.label(part)} loses steps: its coils change faster than the rotor can follow, so it stutters and no longer ends up where the sketch counts it to be. A 28BYJ-48 manages about 15 turns a minute. With the Stepper library use setSpeed(15) or less, with AccelStepper setMaxSpeed(1000) for half steps and 500 for full steps; in your own code leave 2 ms between two steps.`, part.id);
+    }
+  }
+  s.goal = goal;
+}
+
 /* ------------------------------------------------------------------ */
 /* Capacitors                                                         */
 /* ------------------------------------------------------------------ */
 
 // Both kinds: a charge that the solver sees as a voltage, and that moves on between two
 // solutions (capStep in circuit.js). `vc` is that voltage, the first pin positive.
+const CAP_STRESS = 30;      // volt-seconds of abuse a capacitor takes: some ten seconds the wrong way round on 5 V
 function capDef(kind) {
   const o = CAPS[kind];
   const [a, b] = o.polar ? ['P', 'N'] : ['1', '2'];
@@ -305,7 +464,7 @@ function capDef(kind) {
       // volts beyond what it takes, times seconds
       const wrong = (o.polar ? Math.max(0, -s.vc - 1) : 0) + Math.max(0, Math.abs(s.vc) - o.maxV);
       s.stress = Math.max(0, s.stress + (wrong > 0 ? wrong : -0.5) * (dtUs / 1e6));
-      if (s.stress < 4) return;
+      if (s.stress < CAP_STRESS) return;
       const why = Math.abs(s.vc) > o.maxV ? `${formatVolts(Math.abs(s.vc))} are more than the ${o.maxV} V it is rated for` : `it was charged the wrong way round, to ${formatVolts(-s.vc)}`;
       s.burst = true;
       s.vc = 0;
@@ -387,6 +546,14 @@ function bjtDef(kind) {
   };
 }
 
+// The supply of a board. r: what the source loses inside; limit: the most it gives, in
+// amperes; dropout: what the regulator needs between VIN and 3V3; brownout: below this the
+// chip resets itself.
+const RAILS = { vin: { r: 0.15, limit: 1.0 }, v33: { r: 0.05, limit: 0.6 }, dropout: 1.0, brownout: 2.6 };
+// The protection diodes of a GPIO. max: the current one takes for good; dose: ampere-seconds
+// beyond that until the pin is damaged.
+const CLAMP = { vf: 0.6, rs: 25, max: 0.02, dose: 0.01 };
+
 // The part for one board of board.js. Every board behaves the same way electrically; they
 // differ in their pins, in the GPIO behind the BOOT button and in the kind of LED.
 function boardDef(b) {
@@ -398,23 +565,41 @@ function boardDef(b) {
     box: b.box,
     pins: b.HEADER.map((p) => ({ id: p.id, x: p.side === 'L' ? 0 : W, y: p.index * PITCH, header: p })),
     links: b.links,
-    initSim: () => ({ boot: false, en: false, led: 0, rgb: [0, 0, 0], power: false }),
+    // v33: what the regulator makes of VIN; vdd: what is left of it at the 3V3 pin, which is
+    // what the chip runs on; brown: too little for the chip; dead: the GPIOs that are damaged
+    initSim: () => ({ boot: false, en: false, led: 0, rgb: [0, 0, 0], power: false, v33: VDD, vdd: VDD, brown: false, dead: {}, hurt: {}, clamp: {}, inject: {} }),
+    // a pin that is damaged stays damaged through a reset; only Compile brings a new board
+    carry(part, old, s, fresh) { if (!fresh && old.dead) s.dead = old.dead; },
     circuit(part, c, key, s, ctx) {
       // a board that was put on the bench while the others run has no sketch yet: it stays dark
       const rt = ctx.rt;
+      s.clamp = {};
       if (!rt) return;
+      if (ctx.chip) ctx.chip.dead = s.dead;
       const gnd = key(b.gnd), id = part.id;
-      c.addV(key('3V3'), gnd, VDD, 0.05, { kind: 'rail', part: id, name: '3V3', limit: 0.6 });
-      c.addV(key('VIN'), gnd, VUSB, 0.05, { kind: 'rail', part: id, name: b.vinLabel, limit: 1.0 });
-      c.addV(key('EN'), gnd, VDD, 10000, { kind: 'pull' });
+      // USB gives 5 V through a cable and the fuse of the board, and about an ampere at most.
+      // The regulator makes 3.3 V of it while VIN leaves it a volt of headroom, 0.6 A at most.
+      c.addSupply(key('VIN'), gnd, VUSB, RAILS.vin.r, RAILS.vin.limit, { kind: 'rail', part: id, name: b.vinLabel, pin: 'VIN', limit: RAILS.vin.limit });
+      c.addSupply(key('3V3'), gnd, s.v33, RAILS.v33.r, RAILS.v33.limit, { kind: 'rail', part: id, name: '3V3', pin: '3V3', limit: RAILS.v33.limit });
+      c.addV(key('EN'), gnd, s.vdd, 10000, { kind: 'pull' });
       if (s.en) c.addR(key('EN'), gnd, 1, null, true);
-      c.addV(key(boot), gnd, VDD, 10000, { kind: 'pull' });
+      c.addV(key(boot), gnd, s.vdd, 10000, { kind: 'pull' });
       if (s.boot) c.addR(key(boot), gnd, 1, null, true);
+      // a HIGH pin is as high as the supply of the chip
+      const high = s.vdd / VDD;
       for (const n of Object.keys(rt.pins)) {
         const gpio = Number(n);
         const d = rt.drive(gpio);
-        if (!d) continue;
-        c.addV(key(b.PIN_ID_BY_GPIO[gpio]), gnd, d.v, d.r, { kind: 'gpio', part: id, gpio }, d.pwm ? { duty: d.duty, freq: d.freq, gpio, part: id } : null);
+        if (!d || s.dead[gpio]) continue;
+        c.addV(key(b.PIN_ID_BY_GPIO[gpio]), gnd, d.v * high, d.r, { kind: 'gpio', part: id, gpio }, d.pwm ? { duty: d.duty, freq: d.freq, gpio, part: id } : null);
+      }
+      // Every pin has two protection diodes inside the chip, one up to its supply and one
+      // from GND: a voltage beyond either is held there, and the current of that goes
+      // through the diode. Only the pins with a wire on them need looking at.
+      const wired = ctx.wired(id);
+      for (const p of b.HEADER) {
+        if (p.kind !== 'gpio' || !wired.has(p.id) || s.dead[p.gpio]) continue;
+        s.clamp[p.gpio] = { id: p.id, up: c.addD(key(p.id), key('3V3'), CLAMP.vf, CLAMP.rs, null), down: c.addD(gnd, key(p.id), CLAMP.vf, CLAMP.rs, null) };
       }
     },
     after(part, c, key, s, ctx) {
@@ -425,30 +610,63 @@ function boardDef(b) {
         if (e.t !== 'V' || !e.ref || e.ref.part !== part.id) continue;
         const i = -c.current(e).peak;      // positive = current leaving the source
         if (e.ref.kind === 'rail') {
-          if (i > e.ref.limit * 2.5) {
-            ctx.problem(`short-${e.ref.name}-${part.id}`, 'error', `Short circuit: ${formatAmps(i)} is trying to flow out of ${e.ref.name}${mine}. Something connects ${e.ref.name} to GND with almost no resistance. Look for the red wires.`, part.id);
-          } else if (i > e.ref.limit) {
-            ctx.problem(`short-${e.ref.name}-${part.id}`, 'error', `Overload: the parts on ${e.ref.name}${mine} draw ${formatAmps(i)}, and the board can supply about ${formatAmps(e.ref.limit)} there. On a real board the voltage would sag and the chip would reset. Look for the red wires.`, part.id);
+          // at its limit the supply gives what it has, and the voltage is what the load leaves of it
+          const v = c.minVoltage(key(e.ref.pin));
+          if (i >= e.ref.limit * 0.999 && v < e.v - 0.3) {
+            if (v < 1) {
+              ctx.problem(`short-${e.ref.name}-${part.id}`, 'error', `Short circuit: something connects ${e.ref.name}${mine} to GND with almost no resistance. All of the ${formatAmps(e.ref.limit)} the board can give there flow into it, and the voltage has collapsed to ${v.toFixed(1)} V. Look for the red wires.`, part.id);
+            } else {
+              ctx.problem(`short-${e.ref.name}-${part.id}`, 'error', `Overload: the parts on ${e.ref.name}${mine} ask for more than the ${formatAmps(e.ref.limit)} the board can give there, so the voltage has fallen to ${v.toFixed(1)} V. Look for the red wires.`, part.id);
+            }
           }
           if (e.ref.name === '3V3') s.i3v3 = i; else s.ivin = i;
         } else if (e.ref.kind === 'gpio') {
           const a = Math.abs(i), n = e.ref.gpio;
-          if (a > 0.08) ctx.problem(`gpio-short-${n}-${part.id}`, 'error', `GPIO${n}${mine} is shorted: ${formatAmps(a)} through one pin. The pin is connected straight to ${i > 0 ? 'GND' : 'a supply rail or to a pin that drives the other way'} with no resistor in between.`, part.id);
+          // what is left at the pin of the level it drives: next to nothing means a short,
+          // more means a load that is too heavy for a pin, which is a different mistake
+          const lost = a * e.r, left = i > 0 ? Math.max(0, e.v - lost) : lost;
+          const short = i > 0 ? left < 0.3 : left > s.vdd - 0.3;
+          if (a > 0.08 && short) ctx.problem(`gpio-short-${n}-${part.id}`, 'error', `GPIO${n}${mine} is shorted: ${formatAmps(a)} through one pin. The pin is connected straight to ${i > 0 ? 'GND' : 'a supply rail or to a pin that drives the other way'} with no resistor in between.`, part.id);
+          else if (a > 0.08) ctx.problem(`gpio-short-${n}-${part.id}`, 'error', `GPIO${n}${mine} is overloaded: ${formatAmps(a)} through one pin, twice what it is rated for. What the pin ${i > 0 ? 'feeds' : 'pulls LOW'} has too little resistance for it, so it only gets ${i > 0 ? 'up' : 'down'} to ${left.toFixed(1)} V. Let the pin switch a transistor, or put a resistor in series.`, part.id);
           else if (a > 0.04) ctx.problem(`gpio-over-${n}-${part.id}`, 'warn', `GPIO${n}${mine} carries ${formatAmps(a)}. A pin is rated for 40 mA at most, and 20 mA or less is the sensible target. Add or increase a series resistor.`, part.id);
         }
       }
-      for (const p of b.HEADER) {
-        if (p.kind !== 'gpio') continue;
-        const v = c.peakVoltage(key(p.id));
-        if (v !== null && v > VDD + 0.35) {
-          ctx.sticky(`over-${p.gpio}-${part.id}`, 'warn', `GPIO${p.gpio}${mine} sees ${v.toFixed(1)} V. ${b.chip} pins are built for 3.3 V and are not 5 V tolerant; on real hardware this can damage the chip. Use a voltage divider (for example 1 kΩ in series and 2 kΩ to GND).`, part.id);
-        }
+      // what is pushed into a pin from outside, beyond its supply or below GND
+      s.inject = {};
+      for (const [n, d] of Object.entries(s.clamp)) {
+        const up = c.current(d.up).peak, down = c.current(d.down).peak;
+        const i = Math.max(up, down);
+        if (i < 1e-4) continue;
+        s.inject[n] = i;
+        const what = up >= down
+          ? `A voltage above the 3.3 V of the chip is on GPIO${n}${mine}: ${formatAmps(i)} flow through the protection diode of the pin into the supply, which holds the pin at ${c.peakVoltage(key(d.id)).toFixed(1)} V. ${b.chip} pins are not 5 V tolerant.`
+          : `GPIO${n}${mine} is pulled below GND: ${formatAmps(i)} flow through the protection diode of the pin.`;
+        if (i > CLAMP.max) ctx.problem(`inject-${n}-${part.id}`, 'error', `${what} That is more than the diode takes: the pin is being damaged.`, part.id);
+        else ctx.sticky(`over-${n}-${part.id}`, 'warn', `${what} The diode survives a little of that, but it is not there for it. ${up >= down ? 'Use a voltage divider (for example 1 kΩ in series and 2 kΩ to GND).' : 'Join the grounds, and keep negative voltages away from the pins.'}`, part.id);
       }
+      // the regulator, and what the chip gets
+      const vin = c.minVoltage(key('VIN'));
+      const v33 = Math.round(Math.max(0, Math.min(VDD, (vin === null ? VUSB : vin) - RAILS.dropout)) * 20) / 20;
+      const at = c.minVoltage(key('3V3'));
+      const vdd = Math.round(Math.max(0, at === null ? v33 : at) * 20) / 20;
+      if (v33 !== s.v33 || vdd !== s.vdd) { s.v33 = v33; s.vdd = vdd; ctx.again(); }
+      s.brown = vdd < RAILS.brownout;
       const ven = c.voltage(key('EN'));
-      s.enLow = ven !== null && ven < 0.9;
+      // without a supply the pull-up of EN has nothing to pull to: that is the brownout, not the button
+      s.enLow = !s.brown && ven !== null && ven < 0.9;
     },
-    frame(part, s, ctx) {
+    frame(part, s, ctx, dtUs) {
       const rt = ctx.rt;
+      // A protection diode is good for a few milliamperes. More than it takes, for longer
+      // than a moment, and the pin is gone.
+      for (const [n, i] of Object.entries(s.inject)) {
+        if (i <= CLAMP.max || s.dead[n] || !ctx.live) continue;
+        s.hurt[n] = (s.hurt[n] || 0) + (i - CLAMP.max) * (dtUs / 1e6);
+        if (s.hurt[n] < CLAMP.dose) continue;
+        s.dead[n] = true;
+        ctx.again();
+        ctx.sticky(`dead-${n}-${part.id}`, 'error', `GPIO${n}${ctx.several ? ` of ${ctx.label(part)}` : ''} is damaged: ${formatAmps(i)} went through its protection diode for too long. The pin no longer reads or drives anything. Press Compile to put a new board on the bench.`, part.id);
+      }
       s.power = !!rt;
       if (b.led.rgb) {
         // one addressable pixel: it shows what rgbLedWrite() or a NeoPixel object last sent
@@ -465,6 +683,78 @@ function boardDef(b) {
 
 // A small 3 to 6 V toy motor: 10 ohms of winding, 60 mA running free, up to 0.4 A more with
 // a load on the shaft. It gets most of the way to its speed within tau seconds.
+/* ------------------------------------------------------------------ */
+/* Logic chips, infrared                                              */
+/* ------------------------------------------------------------------ */
+
+// What a logic input of a chip sees: the share of the time it is HIGH, 0 to 1, or null when
+// nothing drives the pin. A GPIO that drives it says so itself, PWM included; anything else
+// is read off the solved circuit. vth: the voltage above the chip's GND that counts as HIGH.
+function logicIn(c, key, ctx, pin, vth) {
+  const k = key(pin);
+  const strong = (rt, gpio) => { const d = rt.drive(gpio); return !!d && d.r <= 1000; };
+  const r = ctx.gpioOf(k, strong);
+  const d = r && r.rt ? r.rt.drive(r.gpio) : null;
+  if (d && d.r <= 1000) return d.pwm ? d.duty : d.v > vth ? 1 : 0;
+  if (c.isFloating(k)) return null;
+  const v = c.voltage(k), g = c.voltage(key('GND'));
+  return v === null ? null : v - (g || 0) > vth ? 1 : 0;
+}
+
+// The bit at the data input of a chip at the moment of a clock edge. The circuit is not
+// solved for every edge, so the bit comes from who drives the pin: a GPIO, or the chip before
+// this one in a chain (s.up), whose output field is `out`. Failing both, what the pin had
+// when the circuit was last solved (s.ds).
+function chainBit(s, pin, ctx, out) {
+  for (const r of s.pins[pin] || []) {
+    const d = r.rt ? r.rt.drive(r.gpio) : null;
+    if (d && d.r <= 1000 && !d.pwm) return d.v > 1.6 ? 1 : 0;
+  }
+  if (s.up) return ctx.stateOf(s.up)[out] ? 1 : 0;
+  return s.ds ? 1 : 0;
+}
+
+// The LED matrix behind a MAX7219: which of the 64 LEDs are lit.
+const MATRIX = {
+  // row and column from the top left; the leftmost LED of a row is bit 7 of its register
+  on: (s, row, col) => s.test || (!s.shut && row <= s.limit && ((s.rows[row] >> (7 - col)) & 1) === 1),
+  lit(s) { let n = 0; for (let r = 0; r <= s.limit; r++) for (let b = s.rows[r]; b; b &= b - 1) n++; return n; },
+  // how bright, 0 to 1, for the 16 steps of the intensity register
+  level: (s) => (s.test ? 1 : (2 * s.bright + 1) / 32),
+};
+
+// The remote control: 21 keys in seven rows of three, with the commands of the common
+// "car MP3" remote. How it says them is a setting: NEC as that remote does, or the way of
+// another maker. The marks and spaces of each are in sensors.js (irCode).
+const IR = {
+  keys: [
+    ['POWER', 0x45], ['VOL+', 0x46], ['FUNC', 0x47],
+    ['PREV', 0x44], ['PLAY', 0x40], ['NEXT', 0x43],
+    ['DOWN', 0x07], ['VOL-', 0x15], ['UP', 0x09],
+    ['0', 0x16], ['EQ', 0x19], ['REPT', 0x0D],
+    ['1', 0x0C], ['2', 0x18], ['3', 0x5E],
+    ['4', 0x08], ['5', 0x1C], ['6', 0x5A],
+    ['7', 0x42], ['8', 0x52], ['9', 0x4A],
+  ].map(([label, cmd]) => ({ label, cmd })),
+  // where the keys are on the remote: the centre of key n is at x0 + col * dx, y0 + row * dy
+  cols: 3, x0: -36, y0: -126, dx: 36, dy: 46, r: 13,
+  // the address the remote has in each protocol, and how many frames a key press is at least
+  remotes: {
+    nec: { address: 0x00 }, samsung: { address: 0x0707 }, lg: { address: 0x04 }, jvc: { address: 0x03 },
+    panasonic: { address: 0x008 }, sony: { address: 0x01, bits: 12, least: 3 }, rc5: { address: 0x00 }, rc6: { address: 0x00 },
+  },
+  frame(protocol, key, toggle) {
+    const r = IR.remotes[protocol];
+    return { protocol, address: r.address, command: IR.keys[key].cmd, bits: r.bits, toggle, repeat: false };
+  },
+  // what an IR receiver takes for the light of a remote: flashing at 30 to 60 kHz
+  carries: (pwm) => !!pwm && pwm.freq >= 30000 && pwm.freq <= 60000 && pwm.duty > 0.02 && pwm.duty < 0.98,
+  LAG: 300,                          // microseconds a receiver needs to make up its mind
+  RAW_MAX: 200,                      // marks and spaces a receiver keeps of one frame
+};
+
+const RELAY = { pull: 8000, drop: 4000 };     // microseconds until the contact has moved
+
 const MOTOR = { r: 10, idle: 0.06, loaded: 0.4, tau: 0.3, rpmPerVolt: 1800 };
 
 // r: what the cells lose inside, in ohms
@@ -474,6 +764,81 @@ const BATTERIES = {
   9: { name: '9 V (6 × AA)', r: 0.9, cells: 6 },
   12: { name: '12 V (8 × AA)', r: 1.2, cells: 8 },
 };
+
+// The LED, and the IR LED that is the same part with light an eye does not see.
+function ledPart(type) {
+  const ir = type === 'irled';
+  const colOf = (part) => (ir ? IR_LED : LED_COLORS[part.props.color] || LED_COLORS.red);
+  return {
+    name: ir ? 'IR LED' : 'LED', des: 'D', cat: ir ? 'input' : 'basics',
+    blurb: ir ? 'Gives infrared light, which an IR receiver sees and an eye does not. A sketch flashes it with the IRremote library.' : 'Lights up when current flows from the long leg to the short leg.',
+    box: { x: -8, y: -62, w: 36, h: 68 },
+    pins: [
+      { id: 'A', x: 0, y: 0, label: 'Anode (+)', desc: 'The longer leg. Current enters here. Connect it towards the GPIO or 3V3 side.' },
+      { id: 'K', x: PITCH, y: 0, label: 'Cathode (−)', desc: 'The shorter leg, next to the flat edge of the lens. Connect it towards GND.' },
+    ],
+    props: ir ? {} : {
+      color: { label: 'Colour', kind: 'select', options: Object.fromEntries(Object.entries(LED_COLORS).map(([k, v]) => [k, v.name])), def: 'red' },
+    },
+    initSim: () => ({ i: 0, peak: 0, lum: 0, bright: 0, watts: 0, temp: AMBIENT, burned: false, reversed: false, lines: [], marks: 0, sentAt: -1 }),
+    circuit(part, c, key, s) {
+      const col = colOf(part);
+      s.pair = s.burned ? null : ledDiodes(c, key('A'), key('K'), col.vf, col.rs, part);
+      s.el = s.pair ? s.pair[0] : null;
+    },
+    after(part, c, key, s, ctx) {
+      s.lines = [];
+      if (!s.el) { s.i = 0; s.peak = 0; s.lum = 0; s.watts = 0; return; }
+      const col = colOf(part);
+      const cur = ledCurrent(c, s.pair);
+      s.i = Math.max(0, cur.avg);
+      s.peak = Math.max(0, cur.peak);
+      s.lum = ledBrightness(s.i);
+      // The pins whose PWM flashes this LED fast enough for an IR receiver to take it for a
+      // remote control: the bench hands the light on while such a pin is at it (sim.carrier).
+      if (ir) {
+        c.pwm.forEach((p) => {
+          if (!IR.carries(p.pwm)) return;
+          const swing = Math.abs(c.currentIn(s.el, c.all, null) - c.currentIn(s.el, c.sol([p]), null));
+          if (swing > 0.0005) s.lines.push({ part: p.pwm.part, gpio: p.pwm.gpio, amps: swing });
+        });
+      }
+      s.watts = s.i * (col.vf + col.rs * s.peak);
+      const va = c.voltage(key('A')), vk = c.voltage(key('K'));
+      s.reversed = s.i < 1e-6 && va !== null && vk !== null && vk - va > 1.2;
+      // lit a moment ago and blocking now: that is a sketch switching it, not a mistake
+      if (s.i > 1e-5) s.litAt = ctx.now;
+      if (s.reversed && !shoneLately(s, ctx)) ctx.problem(`rev-${part.id}`, 'info', `${ctx.label(part)} is in backwards, so it blocks the current. Turn it round: the long leg (anode) goes towards the positive side.`, part.id);
+      // one leg wired up, the other leading nowhere: the classic open circuit
+      const links = (pin) => {
+        const n = c.node(key(pin));
+        if (n === null) return 0;
+        let count = 0;
+        for (const e of c.elements) if (!s.pair.includes(e) && (e.na === n || e.nb === n)) count++;
+        return count;
+      };
+      const la = links('A'), lk = links('K');
+      if ((la === 0) !== (lk === 0)) {
+        const loose = la === 0 ? 'long leg (anode, +)' : 'short leg (cathode, −)';
+        ctx.problem(`open-${part.id}`, 'info', `${ctx.label(part)} cannot light: its ${loose} is not connected to anything. Current only flows in a closed loop, from the pin through the resistor and the LED back to GND.`, part.id);
+      }
+      heatProblem(type, part, s, ctx, `${formatAmps(s.i)} through it turn into ${formatWatts(s.watts)} of heat`);
+      if (s.peak > (ir ? 0.11 : 0.025) && settlesAt(THERMAL[type], s.watts) < THERMAL[type].hot) {
+        ctx.problem(`over-${part.id}`, 'warn', `${ctx.label(part)} is carrying ${formatAmps(s.peak)}, more than the ${ir ? '100 mA it is built for' : 'usual 20 mA limit'}. Add a series resistor, or use a larger one.`, part.id);
+      }
+    },
+    slice(part, s, dtUs) { lightAdd(s, s.lum, dtUs); },
+    frame(part, s, ctx, dtUs) {
+      const amps = s.i;
+      if (warm(s, THERMAL[type], ctx, dtUs)) {
+        ctx.sticky(`burn-${part.id}`, 'error', `${ctx.label(part)} burned out: ${formatAmps(amps)} heated it past ${THERMAL[type].max} °C. ${ir ? 'An IR LED takes about 100 mA and needs a series resistor (100 Ω is a safe start)' : 'An LED is built for about 20 mA and needs a series resistor (220 Ω is a safe start)'}. Press Compile to fit a new LED.`, part.id);
+      }
+      // a hot LED gives less light for the same current
+      const lum = lightTake(s, s.lum);
+      s.bright = s.burned || !ctx.live ? 0 : lum * (1 - 0.4 * heatLevel(type, s));
+    },
+  };
+}
 
 const DEFS = {
   /* ---------------- the boards ---------------- */
@@ -491,60 +856,7 @@ const DEFS = {
   },
 
   /* ---------------- LED ---------------- */
-  led: {
-    name: 'LED', des: 'D', cat: 'basics',
-    blurb: 'Lights up when current flows from the long leg to the short leg.',
-    box: { x: -8, y: -62, w: 36, h: 68 },
-    pins: [
-      { id: 'A', x: 0, y: 0, label: 'Anode (+)', desc: 'The longer leg. Current enters here. Connect it towards the GPIO or 3V3 side.' },
-      { id: 'K', x: PITCH, y: 0, label: 'Cathode (−)', desc: 'The shorter leg, next to the flat edge of the lens. Connect it towards GND.' },
-    ],
-    props: {
-      color: { label: 'Colour', kind: 'select', options: Object.fromEntries(Object.entries(LED_COLORS).map(([k, v]) => [k, v.name])), def: 'red' },
-    },
-    initSim: () => ({ i: 0, peak: 0, lum: 0, bright: 0, watts: 0, temp: AMBIENT, burned: false, reversed: false }),
-    circuit(part, c, key, s) {
-      const col = LED_COLORS[part.props.color] || LED_COLORS.red;
-      s.el = s.burned ? null : c.addD(key('A'), key('K'), col.vf, col.rs, part);
-    },
-    after(part, c, key, s, ctx) {
-      if (!s.el) { s.i = 0; s.peak = 0; s.lum = 0; s.watts = 0; return; }
-      const col = LED_COLORS[part.props.color] || LED_COLORS.red;
-      const cur = c.current(s.el);
-      s.i = Math.max(0, cur.avg);
-      s.peak = Math.max(0, cur.peak);
-      s.lum = ledBrightness(s.i);
-      s.watts = s.i * (col.vf + col.rs * s.peak);
-      const va = c.voltage(key('A')), vk = c.voltage(key('K'));
-      s.reversed = s.i < 1e-6 && va !== null && vk !== null && vk - va > 1.2;
-      if (s.reversed) ctx.problem(`rev-${part.id}`, 'info', `${ctx.label(part)} is in backwards, so it blocks the current. Turn it round: the long leg (anode) goes towards the positive side.`, part.id);
-      // one leg wired up, the other leading nowhere: the classic open circuit
-      const links = (pin) => {
-        const n = c.node(key(pin));
-        if (n === null) return 0;
-        let count = 0;
-        for (const e of c.elements) if (e !== s.el && (e.na === n || e.nb === n)) count++;
-        return count;
-      };
-      const la = links('A'), lk = links('K');
-      if ((la === 0) !== (lk === 0)) {
-        const loose = la === 0 ? 'long leg (anode, +)' : 'short leg (cathode, −)';
-        ctx.problem(`open-${part.id}`, 'info', `${ctx.label(part)} cannot light: its ${loose} is not connected to anything. Current only flows in a closed loop, from the pin through the resistor and the LED back to GND.`, part.id);
-      }
-      heatProblem('led', part, s, ctx, `${formatAmps(s.i)} through it turn into ${formatWatts(s.watts)} of heat`);
-      if (s.peak > 0.025 && settlesAt(THERMAL.led, s.watts) < THERMAL.led.hot) {
-        ctx.problem(`over-${part.id}`, 'warn', `${ctx.label(part)} is carrying ${formatAmps(s.peak)}, more than the usual 20 mA limit. Add a series resistor, or use a larger one.`, part.id);
-      }
-    },
-    frame(part, s, ctx, dtUs) {
-      const amps = s.i;
-      if (warm(s, THERMAL.led, ctx, dtUs)) {
-        ctx.sticky(`burn-${part.id}`, 'error', `${ctx.label(part)} burned out: ${formatAmps(amps)} heated it past ${THERMAL.led.max} °C. An LED is built for about 20 mA and needs a series resistor (220 Ω is a safe start). Press Restart to fit a new LED.`, part.id);
-      }
-      // a hot LED gives less light for the same current
-      s.bright = s.burned || !ctx.live ? 0 : s.lum * (1 - 0.4 * heatLevel('led', s));
-    },
-  },
+  led: ledPart('led'),
 
   rgbled: {
     name: 'RGB LED', des: 'D', cat: 'basics',
@@ -556,18 +868,19 @@ const DEFS = {
       { id: 'G', x: PITCH * 2, y: 0, label: 'Green anode', desc: 'Through a resistor to a PWM-capable GPIO.' },
       { id: 'B', x: PITCH * 3, y: 0, label: 'Blue anode', desc: 'Through a resistor to a PWM-capable GPIO.' },
     ],
-    initSim: () => ({ r: 0, g: 0, b: 0, lum: [0, 0, 0], watts: 0, temp: AMBIENT, burned: false, cur: [0, 0, 0] }),
+    initSim: () => ({ r: 0, g: 0, b: 0, lum: [0, 0, 0], mix: [{}, {}, {}], watts: 0, temp: AMBIENT, burned: false, cur: [0, 0, 0] }),
     circuit(part, c, key, s) {
       if (s.burned) { s.els = null; return; }
-      s.els = [
-        c.addD(key('R'), key('K'), 1.9, 14, part),
-        c.addD(key('G'), key('K'), 2.7, 16, part),
-        c.addD(key('B'), key('K'), 2.8, 16, part),
+      s.pairs = [
+        ledDiodes(c, key('R'), key('K'), 1.9, 14, part),
+        ledDiodes(c, key('G'), key('K'), 2.7, 16, part),
+        ledDiodes(c, key('B'), key('K'), 2.8, 16, part),
       ];
+      s.els = s.pairs.map((pair) => pair[0]);
     },
     after(part, c, key, s, ctx) {
       if (!s.els) { s.cur = [0, 0, 0]; s.lum = [0, 0, 0]; s.watts = 0; return; }
-      const cur = s.els.map((e) => c.current(e));
+      const cur = s.pairs.map((pair) => ledCurrent(c, pair));
       s.cur = cur.map((x) => Math.max(0, x.avg));
       s.lum = s.cur.map(ledBrightness);
       s.watts = s.els.reduce((sum, e, i) => sum + s.cur[i] * (e.vf + e.rs * Math.max(0, cur[i].peak)), 0);
@@ -577,13 +890,14 @@ const DEFS = {
         ctx.problem(`over-${part.id}`, 'warn', `One colour of ${ctx.label(part)} is carrying ${formatAmps(peak)}, above the usual 20 mA. Give each colour its own series resistor.`, part.id);
       }
     },
+    slice(part, s, dtUs) { s.lum.forEach((lum, i) => lightAdd(s.mix[i], lum, dtUs)); },
     frame(part, s, ctx, dtUs) {
       const amps = Math.max(...s.cur);
       if (warm(s, THERMAL.rgbled, ctx, dtUs)) {
-        ctx.sticky(`burn-${part.id}`, 'error', `${ctx.label(part)} burned out: ${formatAmps(amps)} through one colour heated it past ${THERMAL.rgbled.max} °C. Each colour needs its own series resistor. Press Restart to fit a new one.`, part.id);
+        ctx.sticky(`burn-${part.id}`, 'error', `${ctx.label(part)} burned out: ${formatAmps(amps)} through one colour heated it past ${THERMAL.rgbled.max} °C. Each colour needs its own series resistor. Press Compile to fit a new one.`, part.id);
       }
       const k = s.burned || !ctx.live ? 0 : 1 - 0.4 * heatLevel('rgbled', s);
-      s.r = s.lum[0] * k; s.g = s.lum[1] * k; s.b = s.lum[2] * k;
+      s.r = lightTake(s.mix[0], s.lum[0]) * k; s.g = lightTake(s.mix[1], s.lum[1]) * k; s.b = lightTake(s.mix[2], s.lum[2]) * k;
     },
   },
 
@@ -616,7 +930,7 @@ const DEFS = {
     frame(part, s, ctx, dtUs) {
       const watts = s.watts;
       if (warm(s, THERMAL.resistor, ctx, dtUs)) {
-        ctx.sticky(`burn-${part.id}`, 'error', `${ctx.label(part)} burned through: ${formatWatts(watts)} is far more than the quarter of a watt it is rated for. It no longer conducts. Press Restart to fit a new one.`, part.id);
+        ctx.sticky(`burn-${part.id}`, 'error', `${ctx.label(part)} burned through: ${formatWatts(watts)} is far more than the quarter of a watt it is rated for. It no longer conducts. Press Compile to fit a new one.`, part.id);
       }
     },
   },
@@ -640,9 +954,12 @@ const DEFS = {
     props: {
       color: { label: 'Cap colour', kind: 'select', options: { red: 'Red', blue: 'Blue', green: 'Green', yellow: 'Yellow', black: 'Black' }, def: 'red' },
       latch: { label: 'Stay pressed after a click', kind: 'toggle', def: false },
+      bounce: { label: 'Contacts bounce', kind: 'toggle', def: true },
     },
-    initSim: () => ({ pressed: false }),
-    circuit(part, c, key, s) { if (s.pressed) c.addR(key('1a'), key('2a'), 0.01, null); },
+    // pressed: what the finger does; closed: what the contact does, which chatters on the way
+    initSim: () => ({ pressed: false, closed: false, was: false }),
+    circuit(part, c, key, s) { if (s.closed) c.addR(key('1a'), key('2a'), 0.01, null); },
+    frame(part, s, ctx) { contact(s, ctx, part.props.bounce !== false); },
   },
 
   slide: {
@@ -655,9 +972,25 @@ const DEFS = {
       { id: '2', x: PITCH * 2, y: 0, label: 'Throw 2', desc: 'Connected to the middle pin when the slider is on the right.' },
     ],
     props: { pos: { label: 'Position', kind: 'select', options: { 0: 'Left', 1: 'Right' }, def: 0, number: true, live: true } },
-    circuit(part, c, key) {
-      if (Number(part.props.pos)) c.addR(key('C'), key('2'), 0.01, null);
-      else c.addR(key('C'), key('1'), 0.01, null);
+    // at: the side the slider touches (0 or 1), or -1 while it is on its way between the two
+    initSim: () => ({ at: null }),
+    circuit(part, c, key, s) {
+      const at = s.at === null ? (Number(part.props.pos) ? 1 : 0) : s.at;
+      if (at === 1) c.addR(key('C'), key('2'), 0.01, null);
+      else if (at === 0) c.addR(key('C'), key('1'), 0.01, null);
+    },
+    // The slider leaves one contact before it reaches the other, and chatters as it lands.
+    frame(part, s, ctx) {
+      const pos = Number(part.props.pos) ? 1 : 0;
+      if (s.was === undefined || !ctx.live) { s.was = pos; s.at = pos; return; }
+      if (pos === s.was) return;
+      s.was = pos;
+      s.at = -1;
+      const turn = s.chat = (s.chat || 0) + 1;
+      ctx.touch();
+      ctx.at(800 + Math.random() * 1200, () => {
+        if (s.chat === turn) chatter(s, ctx, true, true, (v) => { s.at = v ? pos : -1; });
+      });
     },
   },
 
@@ -697,7 +1030,7 @@ const DEFS = {
     frame(part, s, ctx, dtUs) {
       const amps = s.amps || 0;
       if (warm(s, THERMAL.pot, ctx, dtUs)) {
-        ctx.sticky(`burn-${part.id}`, 'error', `${ctx.label(part)} burned its track: with the knob near one end, ${formatAmps(amps)} ran through a short stretch of it. Keep the wiper away from a supply pin, or put a resistor in series. Press Restart to fit a new one.`, part.id);
+        ctx.sticky(`burn-${part.id}`, 'error', `${ctx.label(part)} burned its track: with the knob near one end, ${formatAmps(amps)} ran through a short stretch of it. Keep the wiper away from a supply pin, or put a resistor in series. Press Compile to fit a new one.`, part.id);
       }
     },
   },
@@ -730,22 +1063,79 @@ const DEFS = {
     props: {
       kind: { label: 'Type', kind: 'select', options: { passive: 'Passive (needs a tone signal)', active: 'Active (beeps on steady voltage)' }, def: 'passive' },
     },
-    initSim: () => ({ freq: 0, vol: 0 }),
+    // freq, vol: what it sounds like now. notes: every change of that since the page last
+    // asked, as { t, freq, vol } with t in bench time, for sound that keeps its rhythm.
+    // amps: how loud each PWM pin that reaches it makes it; bang: the tone a sketch makes
+    // by switching a pin by hand.
+    initSim: () => ({ freq: 0, vol: 0, notes: [], amps: {}, pins: [], bang: null, rose: null, swing: 0, edgeAt: -1e9, banged: false, ready: false }),
     circuit(part, c, key, s) { s.el = c.addR(key('P'), key('N'), 250, null, true); },
-    after(part, c, key, s) {
-      s.freq = 0; s.vol = 0;
+    after(part, c, key, s, ctx) {
+      s.pins = [...ctx.pinsOn(key('P')), ...ctx.pinsOn(key('N'))];
+      s.ready = true;
+      let freq = 0, vol = 0;
       if (part.props.kind === 'active') {
         const a = c.voltage(key('P')), b = c.voltage(key('N'));
-        if (a !== null && b !== null && a - b > 1.5) { s.freq = 2300; s.vol = Math.min(1, (a - b) / VDD); }
+        if (a !== null && b !== null && a - b > 1.5) { freq = 2300; vol = Math.min(1, (a - b) / VDD); }
+        // it starts and stops at this moment, not at the end of the frame
+        if ((freq !== s.freq || Math.abs(vol - s.vol) > 0.02) && ctx.live && s.notes.length < 64) s.notes.push({ t: ctx.clock, freq, vol });
+        s.freq = freq; s.vol = vol;
         return;
       }
       for (const sw of c.swings(key('P'), key('N'))) {
         const amp = Math.abs(sw.swing);
         const duty = sw.pwm.duty;
-        if (amp < 0.5 || duty <= 0.005 || duty >= 0.995) continue;
-        const vol = Math.min(1, amp / VDD) * Math.sin(Math.PI * duty);
-        if (vol > s.vol) { s.vol = vol; s.freq = sw.pwm.freq; }
+        if (amp < 0.5) continue;
+        s.amps[sw.pwm.part + '/' + sw.pwm.gpio] = Math.min(1, amp / VDD);
+        if (duty <= 0.005 || duty >= 0.995) continue;
+        const v = Math.min(1, amp / VDD) * Math.sin(Math.PI * duty);
+        if (v > vol) { vol = v; freq = sw.pwm.freq; }
       }
+      if (vol > 0 || !s.banged) { s.freq = freq; s.vol = vol; }
+    },
+    // The PWM of a pin has started, changed or stopped (pwm null): key is "board/gpio".
+    pwm(part, s, key, pwm, t) {
+      if (part.props.kind === 'active') return;
+      // how loud this pin makes it is known once the circuit has seen its PWM; a pin that
+      // is wired straight to the buzzer swings it all the way
+      const amp = s.amps[key] !== undefined ? s.amps[key] : s.pins.some((r) => r.chip.id + '/' + r.gpio === key) ? 1 : undefined;
+      if (amp === undefined) return;
+      const vol = pwm && pwm.duty > 0.005 && pwm.duty < 0.995 ? amp * Math.sin(Math.PI * pwm.duty) : 0;
+      if (s.notes.length < 64) s.notes.push({ t, freq: vol > 0 ? pwm.freq : 0, vol });
+    },
+    // A pin switched by hand, with digitalWrite(): from one rising edge to the next is one
+    // swing of the disc, and edges that keep coming at the pace of a tone are a tone.
+    edgeFast: true,
+    onEdge(part, s, rt, gpio, level, ctx) {
+      if (!s.pins.some((r) => r.rt === rt && r.gpio === gpio)) return false;
+      const t = rt.host.benchTime();
+      if (part.props.kind === 'active') {
+        // The kind with its own tone is switched like a lamp. The circuit is looked at
+        // then and there, so that a beep starts on time; not for every edge of a pin
+        // that is toggled thousands of times a second.
+        if (t - s.edgeAt > 2000) ctx.solve();
+        s.edgeAt = t;
+        return true;
+      }
+      if (!level) return true;
+      const period = s.rose === null ? 0 : t - s.rose, before = s.swing;
+      s.rose = t;
+      s.swing = period;
+      if (period < 62 || period > 33000) return true;       // 30 Hz to 16 kHz
+      // one swing is a click; a tone is two of the same length in a row
+      if (!(Math.abs(period - before) < period * 0.15)) return true;
+      const freq = 1e6 / period;
+      if (s.notes.length < 64 && (!s.bang || !s.banged || Math.abs(freq - s.bang.freq) > s.bang.freq * 0.02)) s.notes.push({ t, freq, vol: 0.8 });
+      s.bang = { freq, at: t };
+      s.banged = true;
+      s.freq = freq; s.vol = 0.8;
+      return true;
+    },
+    frame(part, s, ctx) {
+      // the edges have stopped coming: the tone is over
+      if (!s.banged || (ctx.live && ctx.now - s.bang.at < 3e6 / s.bang.freq + 2000)) return;
+      s.banged = false;
+      s.freq = 0; s.vol = 0;
+      if (s.notes.length < 64) s.notes.push({ t: s.bang.at + 1e6 / s.bang.freq, freq: 0, vol: 0 });
     },
   },
 
@@ -759,15 +1149,33 @@ const DEFS = {
       { id: 'V+', x: PITCH, y: 0, label: 'V+ (red)', desc: 'Red wire. The motor needs 5 V: connect to VIN, not 3V3.' },
       { id: 'SIG', x: PITCH * 2, y: 0, label: 'Signal (orange)', desc: 'Orange or yellow wire. Connect to any output-capable GPIO.' },
     ],
-    initSim: () => ({ angle: 90, target: null, powered: false, src: null, moving: false, amps: 0 }),
+    // bang: the last pulse a sketch made by switching the pin by hand, { us, at }
+    initSim: () => ({ angle: 90, target: null, powered: false, src: null, moving: false, amps: 0, volts: 0, sig: [], bang: null, rose: null, ready: false }),
     // about 10 mA while it holds still, about 220 mA while the motor turns
     circuit(part, c, key, s) { s.ohms = s.moving ? 23 : 500; powerLoad(part, c, key, null, 'V+', 'GND', s.ohms); },
     after(part, c, key, s, ctx) {
       const v = supplyVoltage(c, key, 'V+', 'GND');
       s.amps = Math.max(0, v) / s.ohms;
-      setPowered(s, v >= 4.0, ctx);
-      if (!s.powered && v > 2.5) ctx.problem(`servo-v-${part.id}`, 'warn', `${ctx.label(part)} only gets ${v.toFixed(1)} V. A servo motor needs about 5 V: move its red wire from 3V3 to VIN.`, part.id);
+      s.volts = v;
+      // it runs from 3 V on, but slowly and with little force
+      setPowered(s, v >= 3.0, ctx);
+      if (v > 2.5 && v < 4.0) ctx.problem(`servo-v-${part.id}`, 'warn', `${ctx.label(part)} only gets ${v.toFixed(1)} V${s.powered ? ', so it turns slowly and has little force' : ', too little to turn'}. A servo motor is made for about 5 V: move its red wire from 3V3 to VIN.`, part.id);
       s.src = ctx.gpioOf(key('SIG'));
+      s.sig = ctx.pinsOn(key('SIG'));
+      s.ready = true;
+    },
+    // A pulse made by hand, with digitalWrite() and delayMicroseconds(), tells the servo
+    // its angle just as the pulses of the library do.
+    edgeFast: true,
+    onEdge(part, s, rt, gpio, level) {
+      if (!s.sig.some((r) => r.rt === rt && r.gpio === gpio)) return false;
+      const t = rt.host.benchTime();
+      if (level) { s.rose = t; return true; }
+      if (s.rose === null) return true;
+      const us = t - s.rose;
+      s.rose = null;
+      if (us >= 400 && us <= 2600) s.bang = { us, at: t };
+      return true;
     },
     frame(part, s, ctx, dtUs) {
       const rt = s.src ? s.src.rt : null;
@@ -779,11 +1187,15 @@ const DEFS = {
           if (us >= 400 && us <= 2600) target = Math.max(0, Math.min(180, ((us - 544) / 1856) * 180));
         }
       }
+      // no PWM on the wire: then the pulses a sketch makes itself, as long as they keep coming
+      if (target === null && s.powered && s.bang && ctx.now - s.bang.at < 60000) {
+        target = Math.max(0, Math.min(180, ((s.bang.us - 544) / 1856) * 180));
+      }
       s.target = target;
       const moving = target !== null && Math.abs(target - s.angle) > 0.01;
       if (moving !== s.moving) { s.moving = moving; ctx.again(); }
       if (target === null) return;
-      const step = (dtUs / 1e6) * 500;      // about 0.12 s per 60 degrees
+      const step = (dtUs / 1e6) * 500 * Math.min(1, s.volts / 5);      // about 0.12 s per 60 degrees on 5 V
       if (Math.abs(target - s.angle) <= step) s.angle = target;
       else s.angle += Math.sign(target - s.angle) * step;
     },
@@ -849,7 +1261,8 @@ const DEFS = {
       }
       const d = Number(part.props.distance);
       // sound travels there and back at 343 m/s: 58.3 µs per centimetre of distance
-      const dur = d > 400 ? 38000 : d * 58.31;
+      // and no two echoes take quite the same time: a millimetre or two of difference
+      const dur = d > 400 ? 38000 : Math.max(100, d * 58.31 + noise(9));
       s.busy = true;
       s.pings++;
       rt.schedule(rt.t + 460, () => { s.echo = true; ctx.dirty(); });
@@ -984,6 +1397,273 @@ const DEFS = {
     frame: i2cFrame,
   },
 
+  /* ---------------- MPU6050 ---------------- */
+  mpu6050: {
+    name: 'MPU6050 gyro and accelerometer', des: 'U', cat: 'sensor',
+    blurb: 'Feels which way is down and how fast it is being turned, on three axes each.',
+    box: { x: -14, y: -112, w: 168, h: 130 },
+    pins: row(['VCC', 'GND', 'SCL', 'SDA', 'XDA', 'XCL', 'AD0', 'INT'], [
+      { label: 'VCC', desc: 'Power. The module has its own regulator: 3V3 or VIN both work.' },
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+      { label: 'SCL', desc: 'I2C clock. Connect to the pin named SCL (GPIO22 on the DevKit V1).' },
+      { label: 'SDA', desc: 'I2C data. Connect to the pin named SDA (GPIO21 on the DevKit V1).' },
+      { label: 'XDA', desc: 'Data line of a second I2C bus, for a compass chip behind this one. Leave it empty.' },
+      { label: 'XCL', desc: 'Clock line of that second bus. Leave it empty.' },
+      { label: 'AD0', desc: 'Picks the I2C address. Left empty, a resistor on the module holds it LOW and the address is 0x68. Wired to 3V3 it is 0x69, which makes room for a second module or for a DS3231 clock on the same bus.' },
+      { label: 'INT', desc: 'Interrupt output: goes HIGH when the chip has noticed motion, once a sketch has switched that on. Optional.' },
+    ]),
+    props: {
+      roll: { label: 'Roll', kind: 'range', min: -180, max: 180, step: 1, unit: '°', def: 0, live: true },
+      pitch: { label: 'Pitch', kind: 'range', min: -90, max: 90, step: 1, unit: '°', def: 0, live: true },
+      yaw: { label: 'Turn', kind: 'range', min: -180, max: 180, step: 1, unit: '°', def: 0, live: true },
+    },
+    i2c: (part, s) => s.addr || 0x68,
+    makeChip: (part) => new Mpu6050(part),
+    carry: carryChip,
+    initSim: () => ({ powered: false, sda: [], scl: [], addr: 0x68, dev: null, shaking: false, was: null, int: false }),
+    circuit(part, c, key, s) {
+      powerLoad(part, c, key, null, 'VCC', 'GND', 850);       // 3.9 mA with everything running
+      c.addR(key('AD0'), key('GND'), 4700, null, true);
+      if (s.powered) c.addV(key('INT'), key('GND'), s.int ? VDD : 0, 300, null);
+    },
+    after(part, c, key, s, ctx) {
+      setPowered(s, supplyVoltage(c, key, 'VCC', 'GND') >= 2.4, ctx);
+      chipPower(part, s);
+      busPins(c, key, s, ctx);
+      const addr = supplyVoltage(c, key, 'AD0', 'GND') > 1.6 ? 0x69 : 0x68;
+      if (addr !== s.addr) { s.addr = addr; s.stamp = (s.stamp || 0) + 1; }
+    },
+    frame(part, s, ctx, dtUs) {
+      const d = s.dev, q = part.props;
+      const now = [Number(q.roll) || 0, Number(q.pitch) || 0, Number(q.yaw) || 0];
+      const was = s.was || now;
+      s.was = now;
+      if (!d) return;
+      d.shake = s.shaking ? 1 : 0;
+      if (!ctx.live || dtUs <= 0) { if (!ctx.live) d.rate = [0, 0, 0]; d.moved = 0; return; }
+      const dt = dtUs / 1e6;
+      const wrap = (x) => ((x + 540) % 360) - 180;
+      // how fast the three angles change, in degrees a second, and what the chip feels of
+      // that about its own axes
+      const dr = wrap(now[0] - was[0]) / dt, dp = (now[1] - was[1]) / dt, dy = wrap(now[2] - was[2]) / dt;
+      const r = (now[0] * Math.PI) / 180, p = (now[1] * Math.PI) / 180;
+      const body = [dr - dy * Math.sin(p), dp * Math.cos(r) + dy * Math.sin(r) * Math.cos(p), -dp * Math.sin(r) + dy * Math.cos(r) * Math.cos(p)];
+      // a slider moves in steps; the hand that it stands for does not
+      const k = 1 - Math.exp(-dt / 0.06);
+      d.rate = d.rate.map((v, i) => { const x = v + (body[i] - v) * k; return Math.abs(x) < 0.005 ? 0 : x; });
+      const g0 = gravity(was[0], was[1]), g1 = gravity(now[0], now[1]);
+      d.moved = Math.max(Math.abs(g1[0] - g0[0]), Math.abs(g1[1] - g0[1]), Math.abs(g1[2] - g0[2])) + (s.shaking ? 0.6 : 0);
+      d.frame();
+      const int = s.powered && d.intLevel;
+      if (int !== s.int) { s.int = int; ctx.dirty(); }
+    },
+  },
+
+  /* ---------------- BME280 ---------------- */
+  bme280: {
+    name: 'BME280 weather sensor', des: 'U', cat: 'sensor',
+    blurb: 'Temperature, humidity and air pressure from one small chip on the I2C bus.',
+    box: { x: -19, y: -104, w: 98, h: 122 },
+    pins: row(['VIN', 'GND', 'SCL', 'SDA'], [
+      { label: 'VIN', desc: 'Power, 1.8 to 3.6 V. Connect to 3V3. This small module has no regulator: 5 V destroys the chip.' },
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+      { label: 'SCL', desc: 'I2C clock. Connect to the pin named SCL (GPIO22 on the DevKit V1).' },
+      { label: 'SDA', desc: 'I2C data. Connect to the pin named SDA (GPIO21 on the DevKit V1).' },
+    ]),
+    props: {
+      temperature: { label: 'Temperature', kind: 'range', min: -40, max: 85, step: 0.5, unit: '°C', def: 22, live: true },
+      humidity: { label: 'Humidity', kind: 'range', min: 0, max: 100, step: 1, unit: '%', def: 45, live: true },
+      pressure: { label: 'Air pressure', kind: 'range', min: 300, max: 1100, step: 1, unit: 'hPa', def: 1013, live: true },
+      addr: { label: 'I2C address', kind: 'select', options: { 118: '0x76', 119: '0x77' }, def: 118, number: true },
+    },
+    i2c: (part) => Number(part.props.addr) || 0x76,
+    makeChip: (part) => new Bme280(part),
+    carry: carryChip,
+    initSim: () => ({ powered: false, fried: false, sda: [], scl: [], dev: null }),
+    circuit(part, c, key) { powerLoad(part, c, key, null, 'VIN', 'GND', 4700); },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VIN', 'GND');
+      if (v > 3.9) s.fried = true;
+      if (s.fried) ctx.problem(`bme-v-${part.id}`, 'error', `${ctx.label(part)} got ${v > 3.9 ? v.toFixed(1) : 'more than 3.6'} V and is dead. The BME280 is a 3.3 V chip and this module has no regulator. Move VIN to 3V3, then press Compile to fit a new one.`, part.id);
+      setPowered(s, !s.fried && v >= 1.8, ctx);
+      chipPower(part, s);
+      busPins(c, key, s, ctx);
+    },
+  },
+
+  /* ---------------- DS3231 ---------------- */
+  ds3231: {
+    name: 'DS3231 real-time clock', des: 'U', cat: 'sensor',
+    blurb: 'Keeps the date and the time, on a coin cell while the board is off.',
+    box: { x: -34, y: -254, w: 168, h: 272 },
+    pins: row(['32K', 'SQW', 'SCL', 'SDA', 'VCC', 'GND'], [
+      { label: '32K', desc: 'A 32.768 kHz clock signal for other chips. Too fast to be of use on this bench: leave it empty.' },
+      { label: 'SQW', desc: 'Goes LOW when an alarm is due, or ticks once a second when a sketch asks for the square wave. It only pulls down; a resistor on the module pulls it up to VCC. Optional: connect it to a GPIO with an interrupt on FALLING, or use it to wake the board from deep sleep.' },
+      { label: 'SCL', desc: 'I2C clock. Connect to the pin named SCL (GPIO22 on the DevKit V1).' },
+      { label: 'SDA', desc: 'I2C data. Connect to the pin named SDA (GPIO21 on the DevKit V1).' },
+      { label: 'VCC', desc: 'Power, 2.3 to 5.5 V. Connect to 3V3, so that the pull-up resistors of the module do not put 5 V on the GPIOs.' },
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+    ]),
+    props: { battery: { label: 'Coin cell fitted', kind: 'toggle', def: true } },
+    i2c: () => 0x68,
+    makeChip: (part, s) => new Ds3231(part, s.clock || (s.clock = newClock())),
+    // The clock runs on through a restart of the bench for as long as there is a coin cell:
+    // on the simulated time while a sketch runs, on the time of your computer in between.
+    carry(part, old, s, fresh) {
+      const ck = old.clock || newClock();
+      s.clock = ck;
+      if (!fresh) { s.dev = old.dev || null; return; }
+      if (part.props.battery !== false) {
+        ck.zero += ck.seen / 1000 + (ck.wall === null ? 0 : Date.now() - ck.wall);
+        s.dev = old.dev || null;                    // the alarms are kept by the cell too
+        if (s.dev) s.dev.checked = null;
+      } else { ck.zero = Y2K; ck.lost = true; }
+      ck.seen = 0; ck.wall = null;
+    },
+    initSim: () => ({ powered: false, sda: [], scl: [], dev: null, clock: null, sqw: false }),
+    circuit(part, c, key, s) {
+      powerLoad(part, c, key, null, 'VCC', 'GND', 16500);
+      c.addR(key('SQW'), key('VCC'), 4700, null, true);
+      c.addR(key('32K'), key('VCC'), 4700, null, true);
+      if (s.sqw) c.addR(key('SQW'), key('GND'), 30, null, true);
+    },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VCC', 'GND');
+      setPowered(s, v >= 2.3, ctx);
+      if (!s.dev) s.dev = DEFS.ds3231.makeChip(part, s);
+      busPins(c, key, s, ctx);
+      s.sqwPins = ctx.pinsOn(key('SQW'));
+      if (v > 4 && (s.sda.length || s.scl.length)) ctx.problem(`rtc-5v-${part.id}`, 'warn', `${ctx.label(part)} runs on ${v.toFixed(1)} V, and the resistors on the module pull SDA and SCL up to that. The GPIOs of the board take 3.3 V: move VCC to 3V3.`, part.id);
+    },
+    frame(part, s, ctx) {
+      const ck = s.clock || (s.clock = newClock());
+      if (!ctx.live) { if (ck.wall === null) ck.wall = Date.now(); return; }
+      ck.seen = ctx.now;
+      const d = s.dev;
+      if (!d) return;
+      d.frame(ctx.now);
+      // The square wave of 1 Hz falls on the second, not on the next frame: the board that
+      // listens on SQW gets the edge at its exact time.
+      const ref = d.ctrl & 0x1C ? null : (s.sqwPins || []).find((r) => r.rt && r.chip);
+      if (ref && !(s.edge && s.edge.rt === ref.rt && s.edge.at > ctx.now)) {
+        const since = ((d.now(ctx.now) % 500) + 500) % 500;
+        const at = ctx.now + (500 - since) * 1000;
+        s.edge = { rt: ref.rt, at };
+        ref.rt.schedule(at - ref.chip.t0, () => { const low = d.sqwLow(at + 1); if (low !== s.sqw) { s.sqw = low; ctx.dirty(); } });
+      }
+      const low = d.sqwLow(ctx.now);
+      if (low !== s.sqw) { s.sqw = low; ctx.dirty(); }
+      // the drawing shows the time: once a second is often enough
+      const sec = Math.floor(d.now(ctx.now) / 1000);
+      if (sec !== s.sec) { s.sec = sec; s.stamp = (s.stamp || 0) + 1; }
+    },
+  },
+
+  /* ---------------- rotary encoder ---------------- */
+  encoder: {
+    name: 'Rotary encoder', des: 'RE', cat: 'input',
+    blurb: 'A knob that turns without end and clicks from step to step, with a button under it.',
+    box: { x: -39, y: -204, w: 158, h: 222 },
+    pins: row(['GND', 'VCC', 'SW', 'DT', 'CLK'], [
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+      { label: '+', desc: 'Supply of the two pull-up resistors on the module. Connect to 3V3, so that CLK and DT rest at 3.3 V.' },
+      { label: 'SW', desc: 'The button under the knob. It connects this pin to GND while pressed, so the GPIO needs INPUT_PULLUP.' },
+      { label: 'DT', desc: 'The second contact. Read it at the moment CLK falls: HIGH means the knob went clockwise, LOW means the other way.' },
+      { label: 'CLK', desc: 'The first contact. It goes LOW and HIGH again once for every click of the knob. Connect to a GPIO with an interrupt.' },
+    ]),
+    carry(part, old, s) { for (const k of ['pos', 'phase', 'queue', 'dir']) if (k in old) s[k] = old[k]; },
+    initSim: () => ({ pos: 0, phase: 0, queue: 0, dir: 1, pressed: false, closed: false, was: false, turning: false }),
+    circuit(part, c, key, s) {
+      c.addR(key('CLK'), key('VCC'), 10000, null, true);
+      c.addR(key('DT'), key('VCC'), 10000, null, true);
+      const [clk, dt] = ENCODER_PHASES[s.phase] || ENCODER_PHASES[0];
+      if (clk) c.addR(key('CLK'), key('GND'), 0.05, null, true);
+      if (dt) c.addR(key('DT'), key('GND'), 0.05, null, true);
+      if (s.closed) c.addR(key('SW'), key('GND'), 0.05, null);
+    },
+    // One click of the knob is four changes of the two contacts, a few milliseconds apart:
+    // as fast as a hand turns, whatever the speed of the simulation.
+    frame(part, s, ctx) {
+      // the button under the knob is a push button like any other, and bounces like one
+      contact(s, ctx, true);
+      if (!ctx.live) s.turning = false;
+      if (s.turning || (!s.phase && !s.queue)) return;
+      const step = () => {
+        if (!s.phase) s.dir = Math.sign(s.queue) || 1;
+        s.phase = (s.phase + s.dir + 4) % 4;
+        if (!s.phase) { s.pos += s.dir; s.queue -= s.dir; }
+        ctx.touch();
+        s.turning = ctx.live && (s.phase !== 0 || s.queue !== 0);
+        if (s.turning) ctx.at(2500 + Math.random() * 1500, step);
+      };
+      step();
+    },
+  },
+
+  /* ---------------- TFT touch display ---------------- */
+  tft: {
+    name: 'TFT touch display 2.8"', des: 'DS', cat: 'display',
+    blurb: '240 × 320 pixels in colour on the SPI bus, under a touch panel you press with the mouse.',
+    box: { x: -18, y: -388, w: 296, h: 406 },
+    pins: row(['VCC', 'GND', 'CS', 'RESET', 'DC', 'MOSI', 'SCK', 'LED', 'MISO', 'T_CLK', 'T_CS', 'T_DIN', 'T_DO', 'T_IRQ'], [
+      { label: 'VCC', desc: 'Power. Connect to 3V3 or to VIN; the module has its own regulator.' },
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+      { label: 'CS', desc: 'Chip select of the display. Any output-capable GPIO; it is the first number in Adafruit_ILI9341 tft(cs, dc, rst).' },
+      { label: 'RESET', desc: 'Restarts the display while LOW. Connect it to the GPIO that is the third number in Adafruit_ILI9341 tft(cs, dc, rst), or to 3V3 and leave that number out. Left empty, the display stays blank.' },
+      { label: 'DC', desc: 'Tells the display whether a byte is a command or picture data. Any output-capable GPIO; the second number in Adafruit_ILI9341 tft(cs, dc, rst).' },
+      { label: 'SDI (MOSI)', desc: 'SPI data from the board to the display. Connect to the pin named MOSI (GPIO23 on the DevKit V1).' },
+      { label: 'SCK', desc: 'SPI clock. Connect to the pin named SCK (GPIO18 on the DevKit V1).' },
+      { label: 'LED', desc: 'The backlight. Connect to 3V3 for full brightness, or to a GPIO to dim it with PWM. Without it the picture is there but too dark to see.' },
+      { label: 'SDO (MISO)', quiet: true, desc: 'SPI data from the display to the board. Drawing does not need it: leave it empty, or connect it to the pin named MISO.' },
+      { label: 'T_CLK', desc: 'SPI clock of the touch chip. Connect to the same pin as SCK.' },
+      { label: 'T_CS', desc: 'Chip select of the touch chip. Any output-capable GPIO; it is the number in XPT2046_Touchscreen ts(cs).' },
+      { label: 'T_DIN', desc: 'SPI data to the touch chip. Connect to the same pin as SDI (MOSI).' },
+      { label: 'T_DO', quiet: true, desc: 'SPI data from the touch chip. Connect to the pin named MISO (GPIO19 on the DevKit V1).' },
+      { label: 'T_IRQ', desc: 'Goes LOW while the panel is touched. Optional: the second number in XPT2046_Touchscreen ts(cs, irq), or a GPIO with an interrupt on FALLING.' },
+    ]),
+    carry(part, old, s) { if (old.touch) s.touch = old.touch; },
+    // touch: { x, y } in pixels of the panel while it is pressed. shown: the picture the
+    // driver of the sketch has drawn, once the wiring lets it through.
+    initSim: () => ({ powered: false, lit: 0, touch: null, shown: null, tft: null, why: '', pins: {}, seq: '' }),
+    circuit(part, c, key, s) {
+      // the electronics take about 10 mA, the backlight up to 80 mA more
+      s.ohms = 3.3 / (0.01 + 0.08 * (s.lit || 0));
+      powerLoad(part, c, key, null, 'VCC', 'GND', s.ohms);
+      c.addR(key('LED'), key('GND'), 10000, null, true);
+      if (s.powered) c.addV(key('T_IRQ'), key('GND'), s.touch ? 0 : VDD, 1000, null);
+    },
+    after(part, c, key, s, ctx) {
+      const name = ctx.label(part);
+      setPowered(s, supplyVoltage(c, key, 'VCC', 'GND') >= 3.0, ctx);
+      // the backlight follows the voltage on LED, in steps so that a fade does not ask for a new solution every frame
+      const lit = s.powered ? Math.round(Math.max(0, Math.min(1, supplyVoltage(c, key, 'LED', 'GND') / VDD)) * 20) / 20 : 0;
+      if (lit !== s.lit) { s.lit = lit; ctx.again(); }
+      for (const pin of DEFS.tft.pins) s.pins[pin.id] = ctx.pinsOn(key(pin.id));
+      // the display object of the sketch that has its CS pin here, and what its other pins say
+      const on = (pin, rt, gpio) => s.pins[pin].some((r) => r.rt === rt && r.gpio === gpio);
+      let tft = null, why = '';
+      for (const r of s.powered ? s.pins.CS : []) {
+        const q = r.rt ? r.rt.tfts.find((x) => x.begun && x.cs === r.gpio) : null;
+        if (!q) continue;
+        const bus = q.bus();
+        const miss = [['DC', q.dc], ['MOSI', bus.mosi], ['SCK', bus.sck]].find(([pin, gpio]) => !on(pin, r.rt, gpio));
+        tft = q;
+        if (miss) why = `its ${DEFS.tft.pinMap[miss[0]].label} pin is not on GPIO${miss[1]}`;
+        else if (q.rst >= 0 && !on('RESET', r.rt, q.rst)) why = `the sketch resets it through GPIO${q.rst}, and its RESET pin is somewhere else`;
+        else if (q.rst < 0 && supplyVoltage(c, key, 'RESET', 'GND') < 2) why = 'its RESET pin is not HIGH. Connect RESET to 3V3, or to a GPIO that is the third number in Adafruit_ILI9341 tft(cs, dc, rst)';
+        break;
+      }
+      if (tft && why) ctx.problem(`tft-wire-${part.id}`, 'warn', `${name} is selected by the sketch but shows nothing: ${why}.`, part.id);
+      else if (tft && !s.lit) ctx.problem(`tft-led-${part.id}`, 'info', `${name} has a picture, but its backlight is off. Connect the LED pin to 3V3.`, part.id);
+      s.tft = tft; s.why = why;
+    },
+    frame(part, s, ctx) {
+      const shown = ctx.live && s.powered && s.tft && !s.why ? s.tft.m : null;
+      const seq = `${shown ? shown.seq : '-'}:${s.lit}:${!!s.powered}:${s.touch ? `${s.touch.x},${s.touch.y}` : ''}`;
+      if (shown !== s.shown || seq !== s.seq) { s.shown = shown; s.seq = seq; s.stamp = (s.stamp || 0) + 1; }
+    },
+  },
+
   /* ---------------- joystick ---------------- */
   joystick: {
     name: 'Joystick module', des: 'JS', cat: 'input',
@@ -997,14 +1677,787 @@ const DEFS = {
       { id: 'SW', x: PITCH * 4, y: 0, label: 'SW', desc: 'The button under the stick. It connects this pin to GND while pressed, so the GPIO needs INPUT_PULLUP.' },
     ],
     props: { spring: { label: 'Springs back to the middle', kind: 'toggle', def: true } },
-    initSim: () => ({ jx: 0, jy: 0, pressed: false }),
+    initSim: () => ({ jx: 0, jy: 0, pressed: false, closed: false, was: false }),
     circuit(part, c, key, s) {
       for (const [pin, v] of [['VRX', s.jx], ['VRY', s.jy]]) {
         const x = Math.max(0.001, Math.min(0.999, ((v || 0) + 1) / 2));
         c.addR(key('GND'), key(pin), 10000 * x, null, true);
         c.addR(key(pin), key('VCC'), 10000 * (1 - x), null, true);
       }
-      if (s.pressed) c.addR(key('SW'), key('GND'), 0.05, null);
+      if (s.closed) c.addR(key('SW'), key('GND'), 0.05, null);
+    },
+    // the button under the stick is a push button like any other, and bounces like one
+    frame(part, s, ctx) { contact(s, ctx, true); },
+  },
+
+  /* ---------------- keypad ---------------- */
+  keypad: {
+    name: 'Keypad 4 × 4', des: 'KP', cat: 'input',
+    blurb: 'Sixteen keys on eight wires: four rows, four columns, and every key joins one of each.',
+    box: { x: -34, y: -256, w: 208, h: 268 },
+    pins: row(['R1', 'R2', 'R3', 'R4', 'C1', 'C2', 'C3', 'C4'], [
+      ...[1, 2, 3, 4].map((n) => ({ label: `Row ${n}`, desc: `Every key of row ${n} (${KEYPAD.keys[n - 1].split('').join(' ')}) has one of its two contacts here. Connect to any GPIO; it is number ${n} in the rowPins array of the Keypad library, which switches the pull-up on by itself.` })),
+      ...[1, 2, 3, 4].map((n) => ({ label: `Column ${n}`, desc: `Every key of column ${n} (${KEYPAD.keys.map((r) => r[n - 1]).join(' ')}) has its other contact here. Connect to any output-capable GPIO; it is number ${n} in the colPins array.` })),
+    ]),
+    carry(part, old, s) { if (old.down) s.down = old.down; },
+    // down: the keys that are held, one bit each, row by row from the top left
+    initSim: () => ({ down: 0 }),
+    circuit(part, c, key, s) {
+      for (let i = 0; i < 16; i++) if (s.down & (1 << i)) c.addR(key('R' + ((i >> 2) + 1)), key('C' + ((i & 3) + 1)), KEYPAD.ohms, null);
+    },
+  },
+
+  /* ---------------- 7-segment digit ---------------- */
+  sevenseg: {
+    name: '7-segment digit', des: 'DS', cat: 'display',
+    blurb: 'Eight LEDs in one case, seven bars and a point, with one leg in common.',
+    box: { x: -12, y: -138, w: 104, h: 156 },
+    // seen from the front, point at the bottom right: five legs below, five above
+    pins: [
+      { id: 'E', x: 0, y: 0, label: 'Segment E', desc: 'The lower left bar. Through a resistor of its own to a GPIO.' },
+      { id: 'D', x: PITCH, y: 0, label: 'Segment D', desc: 'The bar at the bottom. Through a resistor of its own to a GPIO.' },
+      { id: 'COM1', x: PITCH * 2, y: 0, label: 'Common', desc: 'The leg all eight LEDs share. To GND on a common-cathode digit, to 3V3 on a common-anode one. Joined inside to the common leg of the upper row: one of the two is enough.' },
+      { id: 'C', x: PITCH * 3, y: 0, label: 'Segment C', desc: 'The lower right bar. Through a resistor of its own to a GPIO.' },
+      { id: 'DP', x: PITCH * 4, y: 0, label: 'Decimal point', desc: 'The point at the bottom right. Through a resistor of its own to a GPIO.' },
+      { id: 'G', x: 0, y: -PITCH * 6, label: 'Segment G', desc: 'The bar in the middle. Through a resistor of its own to a GPIO.' },
+      { id: 'F', x: PITCH, y: -PITCH * 6, label: 'Segment F', desc: 'The upper left bar. Through a resistor of its own to a GPIO.' },
+      { id: 'COM2', x: PITCH * 2, y: -PITCH * 6, label: 'Common', desc: 'The same leg as the common one in the lower row.' },
+      { id: 'A', x: PITCH * 3, y: -PITCH * 6, label: 'Segment A', desc: 'The bar at the top. Through a resistor of its own to a GPIO.' },
+      { id: 'B', x: PITCH * 4, y: -PITCH * 6, label: 'Segment B', desc: 'The upper right bar. Through a resistor of its own to a GPIO.' },
+    ],
+    links: [['COM1', 'COM2']],
+    props: {
+      color: { label: 'Colour', kind: 'select', options: Object.fromEntries(Object.entries(LED_COLORS).map(([k, v]) => [k, v.name])), def: 'red' },
+      common: { label: 'Common leg', kind: 'select', options: { cathode: 'Cathode, to GND', anode: 'Anode, to 3V3' }, def: 'cathode' },
+    },
+    // one entry for each of A B C D E F G DP. lit: how bright it shows; seg: its own heat
+    initSim: () => ({ cur: SEGMENTS.map(() => 0), lit: SEGMENTS.map(() => 0), seg: SEGMENTS.map(() => ({ lum: 0, watts: 0, temp: AMBIENT, burned: false })), reversed: false }),
+    circuit(part, c, key, s) {
+      const col = LED_COLORS[part.props.color] || LED_COLORS.red, anode = part.props.common === 'anode';
+      s.els = SEGMENTS.map((id, i) => (s.seg[i].burned ? null : anode ? c.addD(key('COM1'), key(id), col.vf, col.rs, part) : c.addD(key(id), key('COM1'), col.vf, col.rs, part)));
+    },
+    after(part, c, key, s, ctx) {
+      const col = LED_COLORS[part.props.color] || LED_COLORS.red, anode = part.props.common === 'anode', name = ctx.label(part);
+      let worst = 0, peak = 0, total = 0;
+      s.els.forEach((e, i) => {
+        const q = s.seg[i], cur = e ? c.current(e) : { avg: 0, peak: 0 };
+        s.cur[i] = Math.max(0, cur.avg);
+        q.lum = ledBrightness(s.cur[i]);
+        q.watts = s.cur[i] * (col.vf + col.rs * Math.max(0, cur.peak));
+        if (q.watts > s.seg[worst].watts) worst = i;
+        peak = Math.max(peak, cur.peak);
+        total += s.cur[i];
+      });
+      // every LED the wrong way round: the digit is of the other kind than the wiring expects
+      const vc = c.voltage(key('COM1'));
+      s.reversed = total < 1e-6 && vc !== null && SEGMENTS.some((id) => { const v = c.voltage(key(id)); return v !== null && (anode ? v - vc : vc - v) > 1.2; });
+      if (total > 1e-5) s.litAt = ctx.now;
+      if (s.reversed && !shoneLately(s, ctx)) {
+        ctx.problem(`rev-${part.id}`, 'info', `${name} is a common-${anode ? 'anode' : 'cathode'} digit: its common leg goes to ${anode ? '3V3' : 'GND'}, and a segment lights while its pin is ${anode ? 'LOW' : 'HIGH'}. As it is wired, every LED in it is the wrong way round. Change the wiring, or the kind of digit in its settings.`, part.id);
+      }
+      const label = SEGMENTS[worst] === 'DP' ? 'the decimal point' : `segment ${SEGMENTS[worst]}`;
+      heatProblem('sevenseg', part, s.seg[worst], ctx, `${formatAmps(s.cur[worst])} through ${label} turn into ${formatWatts(s.seg[worst].watts)} of heat`);
+      if (peak > 0.025 && settlesAt(THERMAL.sevenseg, s.seg[worst].watts) < THERMAL.sevenseg.hot) {
+        ctx.problem(`over-${part.id}`, 'warn', `A segment of ${name} is carrying ${formatAmps(peak)}, more than the usual 20 mA. Give every segment a series resistor of its own (220 Ω is a safe start).`, part.id);
+      }
+    },
+    slice(part, s, dtUs) { for (const q of s.seg) lightAdd(q, q.lum, dtUs); },
+    frame(part, s, ctx, dtUs) {
+      s.seg.forEach((q, i) => {
+        const amps = s.cur[i];
+        if (warm(q, THERMAL.sevenseg, ctx, dtUs)) {
+          ctx.sticky(`burn-${part.id}-${i}`, 'error', `${SEGMENTS[i] === 'DP' ? 'The decimal point' : `Segment ${SEGMENTS[i]}`} of ${ctx.label(part)} burned out: ${formatAmps(amps)} heated it past ${THERMAL.sevenseg.max} °C. Every segment is an LED and needs a series resistor of its own. Press Compile to fit a new digit.`, part.id);
+        }
+        const lum = lightTake(q, q.lum);
+        s.lit[i] = q.burned || !ctx.live ? 0 : lum * (1 - 0.4 * heatLevel('sevenseg', q));
+      });
+    },
+  },
+
+  /* ---------------- 4-digit display with a TM1637 ---------------- */
+  tm1637: {
+    name: '4-digit display (TM1637)', des: 'DS', cat: 'display',
+    blurb: 'Four 7-segment digits and a colon behind a driver chip that takes two wires.',
+    box: { x: -74, y: -104, w: 208, h: 122 },
+    pins: row(['CLK', 'DIO', 'VCC', 'GND'], [
+      { label: 'CLK', desc: 'The clock line. Any output-capable GPIO; it is the first number in TM1637Display display(clk, dio).' },
+      { label: 'DIO', desc: 'The data line. Any output-capable GPIO; it is the second number in TM1637Display display(clk, dio).' },
+      { label: 'VCC', desc: 'Power, 3.3 to 5 V. Connect to 3V3: the module pulls CLK and DIO up to this voltage, and the GPIOs of the board take 3.3 V.' },
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+    ]),
+    // tm: the TM1637Display object of the sketch that has its CLK pin here. model: what it
+    // shows once DIO is wired too, { seg: one byte for each digit, bright: 0 to 7, on }
+    initSim: () => ({ powered: false, tm: null, why: '', model: null, seq: '', clk: [], dio: [], load: 0, amps: 0 }),
+    circuit(part, c, key, s) {
+      // the chip takes about 4 mA, every lit segment up to 2.5 mA at full brightness
+      s.ohms = 5 / (0.004 + (s.load || 0) * 0.005);
+      powerLoad(part, c, key, null, 'VCC', 'GND', s.ohms);
+      c.addR(key('CLK'), key('VCC'), 10000, null, true);
+      c.addR(key('DIO'), key('VCC'), 10000, null, true);
+    },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VCC', 'GND'), name = ctx.label(part);
+      s.amps = Math.max(0, v) / s.ohms;
+      setPowered(s, v >= 3.0, ctx);
+      s.clk = ctx.pinsOn(key('CLK'));
+      s.dio = ctx.pinsOn(key('DIO'));
+      const on = (list, rt, gpio) => list.some((r) => r.rt === rt && r.gpio === gpio);
+      let tm = null, why = '';
+      for (const r of s.powered ? s.clk : []) {
+        const q = r.rt ? r.rt.tms.find((x) => x.clk === r.gpio) : null;
+        if (!q) continue;
+        tm = q;
+        if (!on(s.dio, r.rt, q.dio)) why = `its DIO pin is not on GPIO${q.dio}`;
+        break;
+      }
+      if (!tm && s.powered) {
+        // both wires there, each on the pin of the other
+        for (const r of s.dio) {
+          const q = r.rt ? r.rt.tms.find((x) => x.clk === r.gpio && on(s.clk, r.rt, x.dio)) : null;
+          if (q) { tm = q; why = `CLK and DIO are swapped: the sketch has CLK on GPIO${q.clk} and DIO on GPIO${q.dio}`; break; }
+        }
+      }
+      if (tm && why) ctx.problem(`tm-wire-${part.id}`, 'warn', `${name} is driven by the sketch but shows nothing: ${why}.`, part.id);
+      if (v > 4 && (s.clk.length || s.dio.length)) ctx.problem(`tm-5v-${part.id}`, 'warn', `${name} runs on ${v.toFixed(1)} V, and the resistors on the module pull CLK and DIO up to that. The GPIOs of the board take 3.3 V: move VCC to 3V3.`, part.id);
+      s.tm = tm; s.why = why;
+    },
+    frame(part, s, ctx) {
+      const m = ctx.live && s.powered && s.tm && !s.why ? s.tm.m : null;
+      // the supply current in steps of 5 mA
+      let lit = 0;
+      if (m && m.on) for (const b of m.seg.subarray(0, 4)) for (let k = 0; k < 8; k++) lit += (b >> k) & 1;
+      const load = m ? Math.round((lit * 0.0025 * ((m.bright + 1) / 8)) / 0.005) : 0;
+      if (load !== s.load) { s.load = load; ctx.again(); }
+      const seq = m ? String(m.seq) : '-';
+      if (m !== s.model || seq !== s.seq) { s.model = m; s.seq = seq; s.stamp = (s.stamp || 0) + 1; }
+    },
+  },
+
+  /* ---------------- stepper motor ---------------- */
+  stepper: {
+    name: 'Stepper motor (28BYJ-48)', des: 'M', cat: 'output',
+    blurb: 'Turns in small, exact steps. Comes with its driver board, which lets four GPIOs switch the four coils.',
+    box: { x: -32, y: -252, w: 164, h: 270 },
+    pins: row(['IN1', 'IN2', 'IN3', 'IN4', 'GND', 'VCC'], [
+      { label: 'IN1', desc: 'Switches the first coil (blue wire) on while HIGH. Any output-capable GPIO. With the Stepper library the four pins go in the order IN1, IN3, IN2, IN4: Stepper motor(2048, in1, in3, in2, in4).' },
+      { label: 'IN2', desc: 'Switches the second coil (pink wire) on while HIGH. Any output-capable GPIO.' },
+      { label: 'IN3', desc: 'Switches the third coil (yellow wire) on while HIGH. Any output-capable GPIO.' },
+      { label: 'IN4', desc: 'Switches the fourth coil (orange wire) on while HIGH. Any output-capable GPIO.' },
+      { label: '− (GND)', desc: 'Ground of the motor supply. Connect to GND.' },
+      { label: '+ (5 V)', desc: 'Supply of the motor. It needs 5 V: connect to VIN, or to a battery pack whose minus pole is joined to GND. A coil takes about 100 mA, which no GPIO and no 3V3 pin should have to give.' },
+    ]),
+    carry(part, old, s, fresh) { if (!fresh && old.rotor !== undefined) { s.rotor = old.rotor; s.field = old.field; } },
+    // rotor: where the rotor is, in half steps (4096 of them turn the shaft once). field:
+    // where the coils pull it to. mask: the coils that are on, IN1 the lowest bit.
+    initSim: () => ({ powered: false, in: [[], [], [], []], mask: 0, seen: 0, n: 0, rotor: 0, field: 0, goal: null, at: null, angle: 0, rpm: 0, led: [0, 0, 0, 0], acc: [0, 0, 0, 0], accT: 0, lost: 0, cancel: 0, amps: 0 }),
+    circuit(part, c, key, s) {
+      // what the board's own pins say right now; an input nothing of the board drives keeps what the last solution found
+      let n = 0;
+      s.in.forEach((list, i) => {
+        const drives = list.map((r) => r.rt && r.rt.drive(r.gpio)).filter((d) => d && d.r <= 1000);
+        if (drives.length ? drives.some((d) => d.pwm || d.v > 1.6) : s.mask & (1 << i)) n++;
+        c.addR(key('IN' + (i + 1)), key('GND'), 10000, null, true);
+      });
+      s.n = n;
+      s.ohms = n ? STEPPER.coil / n : 20000;
+      powerLoad(part, c, key, null, 'VCC', 'GND', s.ohms);
+    },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VCC', 'GND'), name = ctx.label(part);
+      s.amps = Math.max(0, v) / s.ohms;
+      setPowered(s, v >= STEPPER.minV, ctx);
+      if (!s.powered && v > 2.5) ctx.problem(`stepper-v-${part.id}`, 'warn', `${name} only gets ${v.toFixed(1)} V. The 28BYJ-48 is a 5 V motor and hardly moves on less: connect + to VIN.`, part.id);
+      const g = c.voltage(key('GND'));
+      let mask = 0, n = 0;
+      s.in.forEach((_, i) => {
+        s.in[i] = ctx.pinsOn(key('IN' + (i + 1)));
+        const a = c.onVoltage(key('IN' + (i + 1)));
+        if (a !== null && g !== null && a - g > 1.4) { mask |= 1 << i; n++; }
+      });
+      s.mask = mask;
+      if (n !== s.n) ctx.again();
+    },
+    // a pin of a board changed: the rotor moves on to this moment, then follows the new field
+    onEdge(part, s, rt, gpio, level, ctx) {
+      let ref = null;
+      for (const list of s.in) ref = ref || list.find((r) => r.rt === rt && r.gpio === gpio);
+      if (!ref) return;
+      stepperRun(s, ref.chip.t0 + rt.t);
+      stepperPull(part, s, ctx);
+    },
+    frame(part, s, ctx, dtUs) {
+      if (!ctx.live) { s.at = null; s.goal = null; s.rpm = 0; s.led = [0, 0, 0, 0]; s.acc = [0, 0, 0, 0]; s.accT = 0; return; }
+      const was = s.shown === undefined ? s.rotor : s.shown;      // where the last frame left it
+      stepperRun(s, ctx.now);
+      if (s.mask !== s.seen || (!s.powered && s.goal !== null)) stepperPull(part, s, ctx);      // an input that no sketch moved
+      s.angle = (((s.rotor / STEPPER.perTurn) * 360) % 360 + 360) % 360;
+      if (dtUs > 0) s.rpm += (((s.rotor - was) / STEPPER.perTurn) / (dtUs / 6e7) - s.rpm) * 0.25;
+      if (Math.abs(s.rpm) < 0.01) s.rpm = 0;
+      s.shown = s.rotor;
+      // the four LEDs of the driver board: the share of this frame each coil was on
+      s.led = s.acc.map((t, i) => (s.accT > 0 ? t / s.accT : (s.powered && s.mask >> i) & 1));
+      s.acc = [0, 0, 0, 0]; s.accT = 0;
+    },
+  },
+
+  /* ---------------- DS18B20 ---------------- */
+  ds18b20: {
+    name: 'DS18B20 temperature sensor', des: 'U', cat: 'sensor',
+    blurb: 'A thermometer on one data wire. Several can share that wire: each has an address of its own.',
+    box: { x: -12, y: -52, w: 64, h: 58 },
+    pins: [
+      { id: 'GND', x: 0, y: 0, label: 'GND', desc: 'The left leg with the flat side towards you. Connect to GND.' },
+      { id: 'DQ', x: PITCH, y: 0, label: 'DQ (data)', desc: 'The middle leg, the 1-Wire data line. Connect to any GPIO, and put a resistor of 4.7 kΩ between this leg and 3V3: nothing on the line ever drives it HIGH, the resistor does. One resistor serves every sensor on the line.' },
+      { id: 'VDD', x: PITCH * 2, y: 0, label: 'VDD', desc: 'The right leg. Power, 3.0 to 5.5 V: connect to 3V3. Swapped with GND, the chip gets hot enough to burn a finger and dies.' },
+    ],
+    props: { temperature: { label: 'Temperature', kind: 'range', min: -55, max: 125, step: 0.5, unit: '°C', def: 21.5, live: true } },
+    makeChip: (part) => new Ds18b20(part),
+    carry(part, old, s, fresh) { carryChip(part, old, s, fresh); },
+    initSim: () => ({ powered: false, fried: false, dev: null, dq: [], hadPower: false }),
+    circuit(part, c, key, s) { if (!s.fried) powerLoad(part, c, key, null, 'VDD', 'GND', 3300); else c.addR(key('VDD'), key('GND'), 8, null, true); },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VDD', 'GND'), name = ctx.label(part);
+      if (v < -2.5 && !s.fried) { s.fried = true; ctx.again(); }
+      if (s.fried) ctx.problem(`ds18-v-${part.id}`, 'error', `${name} is in backwards: its VDD leg is on GND and its GND leg on the supply. A DS18B20 wired like this draws a large current, gets burning hot and is dead. With the flat side towards you the legs are GND, DQ, VDD. Turn it round, then press Compile to fit a new one.`, part.id);
+      setPowered(s, !s.fried && v >= 3.0, ctx);
+      chipPower(part, s);
+      s.dq = ctx.pinsOn(key('DQ'));
+      const a = c.node(key('VDD')), g = c.node(key('GND'));
+      if (!s.fried && s.dq.length && a !== null && a === g) {
+        ctx.problem(`ds18-v-${part.id}`, 'info', `${name} has VDD and GND joined, which is how a DS18B20 is wired to live on its data line alone. This bench does not model that: connect VDD to 3V3.`, part.id);
+      }
+    },
+  },
+
+  /* ---------------- microSD card ---------------- */
+  sdcard: {
+    name: 'MicroSD card module', des: 'SD', cat: 'storage',
+    blurb: 'A memory card on the SPI bus. A sketch keeps files on it: a log, settings, readings.',
+    box: { x: -16, y: -196, w: 132, h: 214 },
+    pins: row(['GND', 'VCC', 'MISO', 'MOSI', 'SCK', 'CS'], [
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+      { label: 'VCC', desc: 'Power. Connect to 3V3 or to VIN; the module has a regulator of its own for the card.' },
+      { label: 'MISO', desc: 'SPI data from the card to the board. Connect to the pin named MISO (GPIO19 on the DevKit V1).' },
+      { label: 'MOSI', desc: 'SPI data from the board to the card. Connect to the pin named MOSI (GPIO23 on the DevKit V1).' },
+      { label: 'SCK', desc: 'SPI clock. Connect to the pin named SCK (GPIO18 on the DevKit V1).' },
+      { label: 'CS', desc: 'Chip select. Any output-capable GPIO; it is the number in SD.begin(cs). GPIO5 is what SD.begin() takes when it gets none.' },
+    ]),
+    props: {
+      card: { label: 'Card in the slot', kind: 'toggle', def: true, live: true },
+      size: { label: 'Card', kind: 'select', options: { 2: '2 GB (SD)', 8: '8 GB (SDHC)', 32: '32 GB (SDHC)' }, def: 8, number: true },
+      keep: { label: 'Files stay on the card when the sketch starts again', kind: 'toggle', def: true },
+    },
+    // The files belong to the card, not to the run: they are still there after Compile.
+    // What a file had not been closed or flushed for is lost with the restart, as on a real card.
+    carry(part, old, s, fresh) {
+      if (!old.fs || (fresh && part.props.keep === false)) return;
+      s.fs = old.fs;
+      s.fs.cut();
+    },
+    // fs: the files (made by the SD library in runtime.js on first use). sd: the SD object
+    // of the sketch that has its CS pin here; why: what keeps it from reaching the card.
+    initSim: () => ({ powered: false, fs: null, sd: null, why: '', pins: {}, busy: false, seq: '' }),
+    circuit(part, c, key, s) {
+      // about 1 mA while nothing happens, about 30 mA while the card is mounted
+      s.ohms = s.busy ? 110 : 3300;
+      powerLoad(part, c, key, null, 'VCC', 'GND', s.ohms);
+      // the resistor on the module that holds the data line HIGH while the card says nothing
+      if (s.powered) c.addV(key('MISO'), key('GND'), VDD, 10000, null);
+    },
+    after(part, c, key, s, ctx) {
+      const name = ctx.label(part);
+      setPowered(s, supplyVoltage(c, key, 'VCC', 'GND') >= 3.0, ctx);
+      for (const pin of DEFS.sdcard.pins) s.pins[pin.id] = ctx.pinsOn(key(pin.id));
+      if (s.fs && (!s.powered || part.props.card === false)) {
+        s.fs.cut();
+        const lost = s.fs.takeLost();
+        if (lost) ctx.sticky(`sd-cut-${part.id}`, 'warn', `On ${name}, ${lost}`, part.id);
+      }
+      const on = (pin, rt, gpio) => s.pins[pin].some((r) => r.rt === rt && r.gpio === gpio);
+      let sd = null, why = '';
+      for (const r of s.powered ? s.pins.CS : []) {
+        const q = r.rt ? r.rt.o.SD : null;
+        if (!q || !q.tried || q.cs !== r.gpio) continue;
+        const bus = q.bus();
+        const miss = [['SCK', bus.sck], ['MOSI', bus.mosi], ['MISO', bus.miso]].find(([pin, gpio]) => !on(pin, r.rt, gpio));
+        sd = q;
+        if (miss) { why = `its ${miss[0]} pin is not on GPIO${miss[1]}`; ctx.problem(`sd-wire-${part.id}`, 'warn', `${name} is selected by the sketch but does not answer: ${why}.`, part.id); }
+        else if (part.props.card === false) why = 'there is no card in the slot';       // SD.begin() says so itself
+        break;
+      }
+      s.sd = sd; s.why = why;
+      const busy = !!(sd && !why && sd.mounted);
+      if (busy !== s.busy) { s.busy = busy; ctx.again(); }
+    },
+    frame(part, s) {
+      const fs = s.fs;
+      const seq = `${part.props.card !== false}:${!!s.powered}:${fs ? fs.seq : 0}`;
+      if (seq !== s.seq) { s.seq = seq; s.stamp = (s.stamp || 0) + 1; }
+    },
+  },
+
+  /* ---------------- 74HC595 shift register ---------------- */
+  // Eight outputs from three GPIOs. The chip takes every edge on its clock and latch pins
+  // as it comes (onEdge), so shiftOut(), SPI.transfer() and pins toggled by hand all work,
+  // and so does a second chip on Q7S of the first.
+  hc595: {
+    name: 'Shift register (74HC595)', des: 'U', cat: 'power', edgeFast: true,
+    blurb: 'Eight outputs from three GPIOs: the bits go in one after the other and come out side by side.',
+    box: { x: -14, y: -72, w: 168, h: 84 },
+    // the notch is on the left: pin 1 at the bottom left, pin 16 above it
+    pins: [
+      ...row(['Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q7', 'GND'], [
+        ...[1, 2, 3, 4, 5, 6, 7].map((n) => ({ label: `Q${n}`, desc: `Output ${n}. HIGH or LOW as bit ${n} of the byte that was latched last. Good for an LED with its resistor; a HIGH output gives what VCC has.` })),
+        { label: 'GND', desc: 'Ground. Connect to GND.' },
+      ]),
+      ...row(['VCC', 'Q0', 'DS', 'OE', 'STCP', 'SHCP', 'MR', 'Q7S'], [
+        { label: 'VCC', desc: 'Power, 2 to 6 V. Connect to 3V3: then a HIGH from a GPIO is high enough for the chip.' },
+        { label: 'Q0', desc: 'Output 0: bit 0 of the byte that was latched last, which is the bit that went in last.' },
+        { label: 'DS (data)', desc: 'Serial data in. The level here is taken in at every rising edge of SHCP. Connect to a GPIO; it is the first argument of shiftOut(). On a second chip: to Q7S of the first.' },
+        { label: 'OE (output enable)', desc: 'The outputs are on while this pin is LOW. Connect to GND. HIGH lets go of all eight outputs at once.' },
+        { label: 'STCP (latch)', desc: 'A rising edge here copies the eight bits that were shifted in to the outputs. Connect to a GPIO: LOW before shiftOut(), HIGH after it.' },
+        { label: 'SHCP (clock)', desc: 'Shift clock: every rising edge moves all bits on by one and takes a new one in from DS. Connect to a GPIO; it is the second argument of shiftOut().' },
+        { label: 'MR (reset)', desc: 'LOW clears the shift register. Connect to VCC so that it never does.' },
+        { label: 'Q7S (serial out)', desc: 'The bit that falls out at the far end. To DS of a second 74HC595 for sixteen outputs; otherwise leave it empty.' },
+      ], -PITCH * 3),
+    ],
+    props: {},
+    // sr: the bits shifted in so far; out: the byte on the outputs; q7s: what Q7S shows
+    initSim: () => ({ powered: false, sr: 0, out: 0, q7s: 0, oe: false, reset: false, ds: 0, pins: {}, up: null, els: [], amps: 0, stamp: 0 }),
+    circuit(part, c, key, s) {
+      c.addR(key('VCC'), key('GND'), 60000, null, true);
+      s.els = [];
+      if (!s.powered) return;
+      // a CMOS output is a switch to one of the two rails
+      if (s.oe) for (let i = 0; i < 8; i++) s.els.push(c.addR(key('Q' + i), key((s.out >> i) & 1 ? 'VCC' : 'GND'), 45, null, true));
+      c.addR(key('Q7S'), key(s.q7s ? 'VCC' : 'GND'), 45, null, true);
+    },
+    after(part, c, key, s, ctx) {
+      const name = ctx.label(part);
+      const v = supplyVoltage(c, key, 'VCC', 'GND');
+      setPowered(s, v >= 1.8, ctx);
+      for (const pin of ['SHCP', 'STCP', 'DS', 'MR', 'OE']) s.pins[pin] = ctx.pinsOn(key(pin));
+      s.ready = true;
+      s.up = ctx.partsOn(key('DS'), 'hc595', 'Q7S').find((p) => p !== part) || null;
+      if (!s.powered) { s.sr = 0; s.out = 0; s.q7s = 0; s.amps = 0; return; }
+      const oe = logicIn(c, key, ctx, 'OE', v / 2), mr = logicIn(c, key, ctx, 'MR', v / 2), ds = logicIn(c, key, ctx, 'DS', v / 2);
+      s.ds = ds === null ? 0 : ds >= 0.5 ? 1 : 0;
+      const used = ['SHCP', 'STCP'].some((pin) => s.pins[pin].length);
+      if (used && oe === null) ctx.problem(`595-oe-${part.id}`, 'info', `The OE pin of ${name} is not connected. A real chip then switches its outputs on and off as it pleases; this one keeps them off. Connect OE to GND.`, part.id);
+      if (used && mr === null) ctx.problem(`595-mr-${part.id}`, 'info', `The MR pin of ${name} is not connected. A real chip then clears itself at random; this one stays cleared. Connect MR to VCC.`, part.id);
+      if (used && v > 4 && s.pins.SHCP.some((r) => r.rt)) ctx.problem(`595-5v-${part.id}`, 'info', `${name} runs on ${v.toFixed(1)} V. At that supply it only takes ${(0.7 * v).toFixed(1)} V and more for a HIGH, and a GPIO gives 3.3 V: on a real bench the chip then misses bits now and then. Connect VCC to 3V3.`, part.id);
+      const on = oe !== null && oe < 1, reset = mr === null || mr < 0.5;
+      if (reset && (s.sr || s.q7s)) { s.sr = 0; s.q7s = 0; ctx.again(); }
+      s.reset = reset;
+      if (on !== s.oe) { s.oe = on; s.stamp++; ctx.again(); }
+      const each = s.els.map((el) => Math.abs(c.current(el).avg));
+      s.amps = each.reduce((a, b) => a + b, 0);
+      const most = Math.max(0, ...each);
+      if (most > 0.025) ctx.problem(`595-out-${part.id}`, 'warn', `Q${each.indexOf(most)} of ${name} carries ${formatAmps(most)}. An output of a 74HC595 is good for about 6 mA, and 20 mA at the very most: give every LED a series resistor of 220 Ω or more.`, part.id);
+      else if (s.amps > 0.07) ctx.problem(`595-sum-${part.id}`, 'warn', `The outputs of ${name} carry ${formatAmps(s.amps)} together, and the chip is made for 70 mA in all. Use larger resistors, or a transistor for what needs more.`, part.id);
+    },
+    // rt: the runtime of the board whose pin changed
+    onEdge(part, s, rt, gpio, level, ctx) {
+      if (!s.powered) return false;
+      const is = (pin) => (s.pins[pin] || []).some((r) => r.rt === rt && r.gpio === gpio);
+      let mine = false;
+      if (is('MR')) { mine = true; s.reset = !level; if (!level) s.sr = 0; }
+      if (is('SHCP')) {
+        mine = true;
+        if (level) {
+          if (!s.reset) s.sr = ((s.sr << 1) | chainBit(s, 'DS', ctx, 'q7s')) & 255;
+        } else if (s.q7s !== (s.sr >> 7)) {
+          // Q7S follows half a clock later, so a second chip still sees the old bit at the edge
+          s.q7s = s.sr >> 7;
+          ctx.again();
+        }
+      }
+      if (is('STCP')) {
+        mine = true;
+        if (level && s.out !== s.sr) { s.out = s.sr; s.stamp++; ctx.dirty(); }
+      }
+      return mine;
+    },
+  },
+
+  /* ---------------- MAX7219 with an 8 × 8 LED matrix ---------------- */
+  // The chip keeps 64 LEDs lit by itself; a sketch sends it 16 bits at a time, a register
+  // number and a value. Bit by bit as with the 74HC595, so LedControl, shiftOut() and
+  // SPI.transfer() all reach it, and DOUT feeds the next module of a row.
+  max7219: {
+    name: 'LED matrix 8 × 8 (MAX7219)', des: 'DS', cat: 'display', edgeFast: true,
+    blurb: 'Sixty-four LEDs on three GPIOs. Modules in a row pass the data on from one to the next.',
+    box: { x: -16, y: -56, w: 232, h: 192 },
+    pins: [
+      { id: 'VCC', x: 0, y: 0, label: 'VCC', desc: 'Power, 5 V: connect to VIN. With many LEDs lit the module takes up to 300 mA.' },
+      { id: 'GND', x: 0, y: PITCH, label: 'GND', desc: 'Ground. Connect to GND.' },
+      { id: 'DIN', x: 0, y: PITCH * 2, label: 'DIN', desc: 'Serial data in. Connect to any GPIO, or to DOUT of the module before this one.' },
+      { id: 'CS', x: 0, y: PITCH * 3, label: 'CS (load)', desc: 'A rising edge here makes the chip take the 16 bits it was sent last. Connect to any GPIO.' },
+      { id: 'CLK', x: 0, y: PITCH * 4, label: 'CLK', desc: 'Clock: every rising edge takes one bit in from DIN. Connect to any GPIO.' },
+      { id: 'VCC2', x: PITCH * 10, y: 0, label: 'VCC (out)', desc: 'The same as VCC on the other side, for the next module of a row.' },
+      { id: 'GND2', x: PITCH * 10, y: PITCH, label: 'GND (out)', desc: 'The same as GND on the other side, for the next module of a row.' },
+      { id: 'DOUT', x: PITCH * 10, y: PITCH * 2, label: 'DOUT', desc: 'What went in at DIN comes out here sixteen bits later. To DIN of the next module; never to a GPIO, it swings to 5 V.' },
+      { id: 'CS2', x: PITCH * 10, y: PITCH * 3, label: 'CS (out)', desc: 'The same as CS on the other side, for the next module of a row.' },
+      { id: 'CLK2', x: PITCH * 10, y: PITCH * 4, label: 'CLK (out)', desc: 'The same as CLK on the other side, for the next module of a row.' },
+    ],
+    links: [['VCC', 'VCC2'], ['GND', 'GND2'], ['CS', 'CS2'], ['CLK', 'CLK2']],
+    props: {},
+    // rows: the eight digit registers, one for each row of LEDs, the leftmost LED in bit 7.
+    // The chip wakes up switched off (shut: true) and dark.
+    initSim: () => ({ powered: false, sr: 0, dout: 0, rows: new Uint8Array(8), bright: 0, limit: 0, shut: true, test: false, decode: 0, words: 0, pins: {}, up: null, amps: 0, stamp: 0 }),
+    circuit(part, c, key, s) {
+      // each lit LED is on for an eighth of the time, at up to 40 mA
+      const lit = s.test ? 64 : s.shut ? 0 : MATRIX.lit(s);
+      s.amps = !s.powered ? 0.0002 : s.shut && !s.test ? 0.0002 : 0.008 + lit * 0.005 * ((s.test ? 31 : 2 * s.bright + 1) / 32);
+      c.addR(key('VCC'), key('GND'), 5 / s.amps, null, true);
+      if (s.powered) c.addR(key('DOUT'), key(s.dout ? 'VCC' : 'GND'), 100, null, true);
+    },
+    after(part, c, key, s, ctx) {
+      const name = ctx.label(part);
+      const v = supplyVoltage(c, key, 'VCC', 'GND');
+      const was = s.powered;
+      setPowered(s, v >= 4.0, ctx);
+      for (const pin of ['CLK', 'CS', 'DIN']) s.pins[pin] = ctx.pinsOn(key(pin));
+      s.ready = true;
+      s.up = ctx.partsOn(key('DIN'), 'max7219', 'DOUT').find((p) => p !== part) || null;
+      const din = logicIn(c, key, ctx, 'DIN', 1.6);
+      s.ds = din !== null && din >= 0.5 ? 1 : 0;
+      if (!s.powered && v > 2.5) ctx.problem(`max-v-${part.id}`, 'warn', `${name} only gets ${v.toFixed(1)} V. A MAX7219 needs 4 V and more: connect VCC to VIN. Its inputs are happy with the 3.3 V of a GPIO all the same.`, part.id);
+      if (was && !s.powered) {
+        // without power it forgets everything, and wakes up switched off
+        s.rows.fill(0); s.sr = 0; s.dout = 0; s.bright = 0; s.limit = 0; s.shut = true; s.test = false; s.stamp++;
+      }
+      if (s.powered && s.pins.CLK.length && !s.pins.CS.length) ctx.problem(`max-cs-${part.id}`, 'info', `${name} gets a clock but its CS pin goes to no GPIO. The chip only takes what was sent when CS rises.`, part.id);
+    },
+    onEdge(part, s, rt, gpio, level, ctx) {
+      if (!s.powered) return false;
+      const is = (pin) => (s.pins[pin] || []).some((r) => r.rt === rt && r.gpio === gpio);
+      let mine = false;
+      if (is('CLK')) {
+        mine = true;
+        if (level) s.sr = ((s.sr << 1) | chainBit(s, 'DIN', ctx, 'dout')) & 0xFFFF;
+        else if (s.dout !== (s.sr >> 15)) { s.dout = s.sr >> 15; ctx.again(); }
+      }
+      if (is('CS') && level) {
+        mine = true;
+        // the 16 bits that are in the register now: a register number and a value
+        const reg = (s.sr >> 8) & 15, value = s.sr & 255;
+        const before = s.amps;
+        s.words++;
+        if (reg >= 1 && reg <= 8) { if (s.rows[reg - 1] !== value) { s.rows[reg - 1] = value; s.stamp++; } }
+        else if (reg === 9) s.decode = value;
+        else if (reg === 10) { if (s.bright !== (value & 15)) { s.bright = value & 15; s.stamp++; } }
+        else if (reg === 11) { if (s.limit !== (value & 7)) { s.limit = value & 7; s.stamp++; } }
+        else if (reg === 12) { if (s.shut !== !(value & 1)) { s.shut = !(value & 1); s.stamp++; } }
+        else if (reg === 15) { if (s.test !== !!(value & 1)) { s.test = !!(value & 1); s.stamp++; } }
+        if (reg && before !== undefined) ctx.again();
+      }
+      return mine;
+    },
+  },
+
+  /* ---------------- infrared receiver and remote control ---------------- */
+  // The remote sends NEC frames as light (ctx.irSend); every powered receiver on the bench
+  // sees them. A receiver turns a frame into the pulses a VS1838B gives, LOW while the
+  // remote's LED flashes, at their exact times on the board its OUT pin goes to, and keeps
+  // the frame for the IRremote library, which does not time pulses here but takes frames.
+  irrecv: {
+    name: 'IR receiver (VS1838B)', des: 'U', cat: 'input',
+    blurb: 'Sees the flashes of a remote control. Put an IR remote control or an IR LED on the bench to have something to see.',
+    box: { x: -14, y: -62, w: 68, h: 68 },
+    pins: [
+      { id: 'OUT', x: 0, y: 0, label: 'OUT', desc: 'The left leg with the dome towards you. HIGH at rest, LOW while infrared light flashes at 38 kHz. Connect to any GPIO.' },
+      { id: 'GND', x: PITCH, y: 0, label: 'GND', desc: 'The middle leg. Connect to GND.' },
+      { id: 'VCC', x: PITCH * 2, y: 0, label: 'VCC', desc: 'The right leg. Power, 2.7 to 5.5 V: connect to 3V3, so that OUT stays at 3.3 V as well.' },
+    ],
+    props: {},
+    // low: OUT is pulled LOW now. on: the sources whose light is flashing. open: the frame
+    // that is coming in, as times; frames: the last ones that were complete, for the library.
+    initSim: () => ({ powered: false, vcc: 0, low: false, on: new Set(), ev: 0, done: 0, open: null, frames: [], count: 0, last: null, lastAt: 0, out: [] }),
+    circuit(part, c, key, s) {
+      powerLoad(part, c, key, null, 'VCC', 'GND', 8000);
+      // an open collector with a resistor of 30 kΩ to the supply inside
+      if (s.powered) c.addV(key('OUT'), key('GND'), s.low ? 0.1 : s.vcc, s.low ? 100 : 30000, null);
+    },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VCC', 'GND');
+      if (v >= 2.5 && Math.abs(v - s.vcc) > 0.05) { s.vcc = v; if (s.powered) ctx.again(); }
+      setPowered(s, v >= 2.5, ctx);
+      s.out = ctx.pinsOn(key('OUT'));
+      if (s.powered && v > 4 && s.out.some((r) => r.rt)) ctx.problem(`ir-5v-${part.id}`, 'warn', `${ctx.label(part)} runs on ${v.toFixed(1)} V, and its OUT pin rests at that voltage. Connect VCC to 3V3: the receiver works just as well, and OUT stays at what a GPIO takes.`, part.id);
+    },
+    // Infrared light from `src` starts or stops flashing at bench time t. The receiver takes
+    // a moment to answer, and then pulls OUT low for as long as any light flashes. Every
+    // board that listens on OUT gets the change at its own time.
+    light(part, s, ctx, t, on, src) {
+      if (!s.powered) return;
+      const at = t + IR.LAG, n = ++s.ev;
+      const apply = () => {
+        if (n <= s.done) return;
+        s.done = n;
+        if (on) s.on.add(src); else s.on.delete(src);
+        const low = s.on.size > 0;
+        if (low === s.low) return;
+        s.low = low;
+        if (low) {
+          DEFS.irrecv.close(s, at);
+          if (!s.open) s.open = { t0: at, last: at, raw: [] };
+          else { s.open.raw.push(at - s.open.last); s.open.last = at; }
+        } else if (s.open) { s.open.raw.push(at - s.open.last); s.open.last = at; }
+        ctx.dirty();
+      };
+      const boards = s.out.filter((r) => r.rt && r.chip.run !== 'off');
+      if (!boards.length) apply();
+      for (const r of boards) r.rt.schedule(Math.max(at - r.chip.t0, r.rt.t), apply);
+    },
+    // A frame is over when the light has been off for a while.
+    close(s, now) {
+      const o = s.open;
+      if (!o || s.low || now - o.last < irCode.GAP) return;
+      s.open = null;
+      const raw = o.raw.slice(0, IR.RAW_MAX);
+      s.count++;
+      s.frames.push({ t0: o.t0, t1: o.last, raw, n: s.count, overflow: o.raw.length > IR.RAW_MAX });
+      if (s.frames.length > 8) s.frames.shift();
+      const f = irCode.decode(raw);
+      // a "still down" of NEC belongs to the key before it
+      if (f && f.short && s.last && s.last.protocol === 'nec') s.last = { ...s.last, repeat: true };
+      else s.last = f || { unknown: true, marks: raw.length };
+      s.lastAt = o.last;
+    },
+    frame(part, s, ctx) {
+      if (!ctx.live || !s.powered) { s.low = false; s.on.clear(); s.open = null; s.frames = []; s.done = s.ev; return; }
+      DEFS.irrecv.close(s, ctx.now);
+    },
+  },
+
+  irremote: {
+    name: 'IR remote control', des: 'RC', cat: 'input',
+    blurb: 'Twenty-one keys that send infrared light. Every IR receiver on the bench sees it, wherever the remote lies.',
+    box: { x: -66, y: -200, w: 132, h: 400 },
+    pins: [],
+    props: {
+      protocol: { label: 'Speaks', kind: 'select', options: Object.fromEntries(Object.keys(IR.remotes).map((k) => [k, irCode.PROTOCOLS[k].name])), def: 'nec' },
+    },
+    // down: the keys held, one bit each (the bench sets it); key: the one that is being sent
+    initSim: () => ({ down: 0, key: -1, cur: null, owed: 0, first: false, toggle: 0, nextAt: 0, sent: 0, litUntil: 0, lit: false }),
+    carry(part, old, s) { s.down = old.down || 0; s.toggle = old.toggle || 0; },
+    frame(part, s, ctx) {
+      let key = -1;
+      for (let i = 0; i < IR.keys.length; i++) if (s.down & (1 << i)) { key = i; break; }
+      if (!ctx.live) { s.key = -1; s.cur = null; s.lit = key >= 0; return; }
+      const now = ctx.now;
+      const kind = IR.remotes[part.props.protocol] ? part.props.protocol : 'nec';
+      if (key !== s.key) {
+        s.key = key;
+        if (key >= 0) {
+          // RC5 and RC6 flip one bit with every new press, so that a receiver can tell
+          // a key held down from a key pressed twice
+          s.toggle ^= 1;
+          s.cur = IR.frame(kind, key, s.toggle);
+          s.owed = IR.remotes[kind].least || 1;
+          s.first = true;
+          s.nextAt = now;
+        }
+      }
+      // held down, the frame goes out again and again; NEC then only says "still down"
+      if (s.cur && now >= s.nextAt && (key >= 0 || s.owed > 0)) {
+        const raw = irCode.encode({ ...s.cur, repeat: !s.first });
+        ctx.irBurst(raw, now, 'rc:' + part.id);
+        s.first = false; s.owed--; s.sent++;
+        s.litUntil = now + irCode.length(raw);
+        s.nextAt = Math.max(s.nextAt + irCode.PROTOCOLS[kind].period, now + irCode.length(raw) + irCode.GAP + 2000);
+      }
+      if (key < 0 && s.owed <= 0) s.cur = null;
+      s.lit = now < s.litUntil;
+    },
+  },
+
+  irled: ledPart('irled'),
+
+  /* ---------------- RC522 RFID reader ---------------- */
+  // The reader and a tag to hold to it. As with the SD card, the SPI bytes are not
+  // modelled: the MFRC522 library looks at the wiring and then talks to the tag (sensors.js).
+  rc522: {
+    name: 'RFID reader (RC522)', des: 'U', cat: 'sensor',
+    blurb: 'Reads the number of a card or key fob held to it, and the data stored on it.',
+    box: { x: -14, y: -236, w: 168, h: 254 },
+    pins: row(['SDA', 'SCK', 'MOSI', 'MISO', 'IRQ', 'GND', 'RST', '3V3'], [
+      { label: 'SDA (SS)', desc: 'Chip select of the SPI bus, called SDA on the board. Connect to any GPIO; it is the first number in MFRC522 rfid(ss, rst).' },
+      { label: 'SCK', desc: 'SPI clock. Connect to the pin named SCK (GPIO18 on the DevKit V1).' },
+      { label: 'MOSI', desc: 'SPI data from the board to the reader. Connect to the pin named MOSI (GPIO23 on the DevKit V1).' },
+      { label: 'MISO', quiet: true, desc: 'SPI data from the reader to the board. Connect to the pin named MISO (GPIO19 on the DevKit V1).' },
+      { label: 'IRQ', desc: 'Interrupt output. The library does not use it: leave it empty.' },
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+      { label: 'RST', desc: 'Reset, LOW holds the chip in reset. Connect to any GPIO; it is the second number in MFRC522 rfid(ss, rst).' },
+      { label: '3.3V', desc: 'Power, 3.3 V only: connect to 3V3. 5 V destroys the chip.' },
+    ]),
+    props: {
+      tag: { label: 'Tag', kind: 'select', options: { card: 'White card', fob: 'Blue key fob' }, def: 'card', live: true },
+      present: { label: 'Lies on the reader', kind: 'toggle', def: false, live: true },
+    },
+    // What is written to a tag stays on it when the sketch starts again.
+    carry(part, old, s) { s.tags = old.tags || {}; },
+    // tags: { card, fob } as MifareTag, made on first use. held: the tag is held to the
+    // reader with the mouse. lib: the MFRC522 object of the sketch that has its SS pin here.
+    initSim: () => ({ powered: false, fried: false, held: false, tags: {}, lib: null, why: '', pins: {}, field: false, reads: 0, stamp: 0 }),
+    circuit(part, c, key, s) {
+      if (s.fried) { c.addR(key('3V3'), key('GND'), 8, null, true); return; }
+      // 13 mA at rest, about twice that while the antenna is on
+      powerLoad(part, c, key, null, '3V3', 'GND', s.field ? 125 : 250);
+    },
+    after(part, c, key, s, ctx) {
+      const name = ctx.label(part);
+      const v = supplyVoltage(c, key, '3V3', 'GND');
+      if (v > 4.2 && !s.fried && ctx.live) { s.fried = true; ctx.again(); }
+      if (s.fried) ctx.problem(`rc522-v-${part.id}`, 'error', `${name} got ${v > 4.2 ? v.toFixed(1) : '5'} V at its 3.3V pin and is destroyed: the MFRC522 chip takes 3.6 V at most. Connect the pin to 3V3, then press Compile to fit a new reader.`, part.id);
+      setPowered(s, !s.fried && v >= 2.5, ctx);
+      for (const pin of ['SDA', 'SCK', 'MOSI', 'MISO', 'RST']) s.pins[pin] = ctx.pinsOn(key(pin));
+      const on = (pin, rt, gpio) => s.pins[pin].some((r) => r.rt === rt && r.gpio === gpio);
+      let lib = null, why = '';
+      for (const r of s.powered ? s.pins.SDA : []) {
+        const q = r.rt ? (r.rt.rfids || []).find((x) => x.ss === r.gpio && x.begun) : null;
+        if (!q) continue;
+        const bus = q.bus();
+        const miss = [['SCK', bus.sck], ['MOSI', bus.mosi], ['MISO', bus.miso]].find(([pin, gpio]) => !on(pin, r.rt, gpio));
+        lib = q;
+        if (miss) why = `its ${miss[0]} pin is not on GPIO${miss[1]}`;
+        else if (q.rst >= 0 && !on('RST', r.rt, q.rst)) why = `its RST pin is not on GPIO${q.rst}`;
+        if (why) ctx.problem(`rc522-wire-${part.id}`, 'warn', `${name} is started by the sketch but does not answer: ${why}.`, part.id);
+        break;
+      }
+      s.lib = lib; s.why = why;
+      const field = !!(lib && !why);
+      if (field !== s.field) { s.field = field; ctx.again(); }
+    },
+    frame(part, s) {
+      const key = `${part.props.tag}:${part.props.present === true || s.held}:${s.field}:${s.reads}`;
+      if (key !== s.key) { s.key = key; s.stamp++; }
+    },
+  },
+
+  /* ---------------- L298N motor driver ---------------- */
+  // Two H-bridges. Each output follows its input while the bridge is enabled: IN HIGH puts
+  // the output near the motor supply, IN LOW near GND, and the transistors of the chip keep
+  // about a volt each for themselves. With PWM on an input or on an enable pin the outputs
+  // switch with it: the circuit is solved for both halves of the cycle (addVFollow). PWM on
+  // an enable pin lets go of both outputs in the LOW half, PWM on an input pulls its output
+  // to GND there.
+  l298n: {
+    name: 'Motor driver (L298N)', des: 'U', cat: 'power',
+    blurb: 'Runs two DC motors forwards and backwards from four GPIOs, with a supply of their own.',
+    box: { x: -58, y: -214, w: 336, h: 232 },
+    pins: [
+      { id: 'VS', x: 0, y: 0, label: '+12V (motor supply)', desc: 'The supply for the motors, 5 to 35 V. Connect to the plus pole of a battery pack. From 7 V on the regulator of the board makes 5 V out of it.', screw: true },
+      { id: 'GND', x: PITCH * 2, y: 0, label: 'GND', desc: 'Ground of the motor supply and of the logic. Connect to the minus pole of the battery pack and to GND of the board: both, or the inputs have no reference.', screw: true },
+      { id: '5V', x: PITCH * 4, y: 0, label: '+5V', desc: 'The 5 V the regulator of the board makes for the chip. An output: it can feed VIN of the ESP32. Only below 7 V of motor supply does it need 5 V from outside.', screw: true },
+      { id: 'ENA', x: PITCH * 6, y: 0, label: 'ENA', desc: 'Enables motor A while HIGH. With the jumper on it is tied to 5 V and the motor always enabled; take the jumper off to set the speed with PWM from a GPIO here.' },
+      { id: 'IN1', x: PITCH * 7, y: 0, label: 'IN1', desc: 'HIGH puts OUT1 on the motor supply, LOW on GND. Connect to any output-capable GPIO.' },
+      { id: 'IN2', x: PITCH * 8, y: 0, label: 'IN2', desc: 'HIGH puts OUT2 on the motor supply, LOW on GND. IN1 and IN2 different: motor A turns. Both the same: it brakes.' },
+      { id: 'IN3', x: PITCH * 9, y: 0, label: 'IN3', desc: 'HIGH puts OUT3 on the motor supply, LOW on GND. Connect to any output-capable GPIO.' },
+      { id: 'IN4', x: PITCH * 10, y: 0, label: 'IN4', desc: 'HIGH puts OUT4 on the motor supply, LOW on GND. IN3 and IN4 different: motor B turns.' },
+      { id: 'ENB', x: PITCH * 11, y: 0, label: 'ENB', desc: 'Enables motor B while HIGH. With the jumper on it is tied to 5 V; take the jumper off to set the speed with PWM from a GPIO here.' },
+      { id: 'OUT1', x: -PITCH * 2, y: -PITCH * 4, label: 'OUT1', desc: 'One wire of motor A.', screw: true },
+      { id: 'OUT2', x: -PITCH * 2, y: -PITCH * 6, label: 'OUT2', desc: 'The other wire of motor A.', screw: true },
+      { id: 'OUT3', x: PITCH * 13, y: -PITCH * 6, label: 'OUT3', desc: 'One wire of motor B.', screw: true },
+      { id: 'OUT4', x: PITCH * 13, y: -PITCH * 4, label: 'OUT4', desc: 'The other wire of motor B.', screw: true },
+    ],
+    props: { jumpers: { label: 'Jumpers on ENA and ENB', kind: 'toggle', def: true } },
+    // drv: how each output is driven, null while its bridge lets go of it: { v } held at a
+    // voltage, or { v, src, low } switching with the PWM of the GPIO src.
+    // en, in: what the chip makes of its inputs, as the share of the time they are HIGH.
+    initSim: () => ({ powered: false, vs: 0, v5: 0, drv: [null, null, null, null], en: [0, 0], in: [0, 0, 0, 0], els: [], cur: [0, 0, 0, 0], peak: [0, 0, 0, 0], load: 0.03, watts: 0, reg: null, regOff: false }),
+    circuit(part, c, key, s) {
+      s.els = [null, null, null, null];
+      // what the chip and the motors take out of the supply
+      c.addR(key('VS'), key('GND'), Math.max(0.5, (s.vs || 6) / Math.max(0.001, s.load)), null, true);
+      // the regulator: 5 V once the supply is high enough to make them
+      s.reg = s.vs > 4.5 && !s.burned && !s.regOff ? c.addV(key('5V'), key('GND'), Math.min(5, s.vs - 1.3), 1.5, null) : null;
+      if (part.props.jumpers !== false) { c.addR(key('ENA'), key('5V'), 1, null, true); c.addR(key('ENB'), key('5V'), 1, null, true); }
+      if (s.burned) return;
+      s.drv.forEach((d, i) => {
+        if (!d) return;
+        const out = key('OUT' + (i + 1));
+        s.els[i] = d.src ? c.addVFollow(out, key('GND'), d.v, 0.4, null, d.src, d.low) : c.addV(out, key('GND'), d.v, 0.4, null);
+      });
+    },
+    after(part, c, key, s, ctx) {
+      const name = ctx.label(part);
+      const vs = supplyVoltage(c, key, 'VS', 'GND'), v5 = supplyVoltage(c, key, '5V', 'GND');
+      let again = false;
+      if (Math.abs(vs - s.vs) > 0.03) { s.vs = vs; again = true; }
+      s.v5 = v5;
+      const ok = !s.burned && vs >= 4.5 && v5 >= 4.2;
+      if (ok !== s.powered) { s.powered = ok; again = true; }
+      const wired = [1, 2, 3, 4].some((n) => ctx.pinsOn(key('IN' + n)).length);
+      if (!ok && wired && vs < 4.5 && !s.burned) ctx.problem(`l298-v-${part.id}`, 'info', `${name} has ${vs.toFixed(1)} V at its motor supply and does nothing below 5 V. Connect +12V to the plus pole of a battery pack and GND to its minus pole.`, part.id);
+      if (part.props.jumpers !== false) {
+        const both = ['ENA', 'ENB'].find((pin) => ctx.pinsOn(key(pin)).some((r) => r.rt));
+        if (both) ctx.problem(`l298-jumper-${part.id}`, 'warn', `${both} of ${name} goes to a GPIO while its jumper is on. The jumper ties the pin to 5 V, which is more than a GPIO takes and leaves the sketch nothing to say. Take the jumpers off in the settings of the part.`, part.id);
+      }
+      // the regulator gives current and takes none: with 5 V from elsewhere at its output it rests
+      if (s.reg) {
+        if (!s.regOff && c.current(s.reg).avg > 0.002) { s.regOff = true; again = true; }
+      } else if (s.regOff && v5 < Math.min(5, vs - 1.3) - 0.08) { s.regOff = false; again = true; }
+      const hi = Math.max(0, vs - 1.0), lo = Math.min(0.8, vs / 3);
+      // What a logic pin gets: the share of the time it is HIGH, and the GPIO behind it
+      // when that is PWM.
+      const strong = (rt, gpio) => { const d = rt.drive(gpio); return !!d && d.r <= 1000; };
+      const signal = (pin) => {
+        const lvl = ok ? logicIn(c, key, ctx, pin, 1.5) : 0;
+        let src = null;
+        if (lvl !== null && lvl > 0 && lvl < 1) {
+          const r = ctx.gpioOf(key(pin), strong);
+          const d = r && r.rt ? r.rt.drive(r.gpio) : null;
+          if (d && d.pwm) src = { part: r.chip.id, gpio: r.gpio };
+        }
+        return { lvl, src };
+      };
+      const want = [null, null, null, null];
+      for (let ch = 0; ch < 2; ch++) {
+        const en = signal(ch ? 'ENB' : 'ENA');
+        s.en[ch] = en.lvl === null ? 0 : en.lvl;
+        for (let k = 0; k < 2; k++) {
+          const i = ch * 2 + k;
+          const inp = signal('IN' + (i + 1));
+          s.in[i] = inp.lvl === null ? 0 : inp.lvl;
+          const level = s.in[i] >= 0.5 ? hi : lo;
+          if (s.en[ch] <= 0) continue;
+          const same = en.src && inp.src && en.src.part === inp.src.part && en.src.gpio === inp.src.gpio;
+          if (en.src && inp.src && !same) want[i] = { v: lo + s.en[ch] * s.in[i] * (hi - lo) };   // two PWMs at once: their average
+          else if (en.src) want[i] = { v: inp.src ? hi : level, src: en.src, low: { v: 0, r: Infinity } };
+          else if (inp.src) want[i] = { v: hi, src: inp.src, low: { v: lo, r: 0.4 } };
+          else want[i] = { v: level };
+        }
+        if (ok && en.lvl === null && [0, 1].some((k) => ctx.pinsOn(key('IN' + (ch * 2 + k + 1))).length)) {
+          ctx.problem(`l298-en-${part.id}-${ch}`, 'info', `EN${ch ? 'B' : 'A'} of ${name} is not connected, so motor ${ch ? 'B' : 'A'} stays off. Put the jumper back on, or connect the pin to a GPIO and write it HIGH or give it PWM.`, part.id);
+        }
+      }
+      const sig = (d) => (!d ? '' : `${d.v.toFixed(2)}${d.src ? `/${d.src.part}/${d.src.gpio}/${d.low.v.toFixed(2)}/${d.low.r}` : ''}`);
+      want.forEach((d, i) => { if (sig(d) !== sig(s.drv[i])) { s.drv[i] = d; again = true; } });
+      // what flows out of each output over a PWM cycle, and what that costs the supply and
+      // heats the chip
+      let load = 0.03, watts = vs * 0.03 * 0.3, most = 0;
+      s.els.forEach((el, i) => {
+        const out = (sol, low) => -c.currentIn(el, sol, low);
+        s.cur[i] = el ? c.mean((sol, v, low) => out(sol, low)) : 0;
+        s.peak[i] = el ? Math.abs(c.current(el).peak) : 0;
+        if (!el) return;
+        load += c.mean((sol, v, low) => Math.max(0, out(sol, low)));
+        watts += c.mean((sol, v, low) => { const a = out(sol, low); return Math.abs(a) * (a > 0 ? 1.0 : 0.8); });
+        most = Math.max(most, s.peak[i]);
+      });
+      s.watts = watts;
+      if (Math.abs(load - s.load) > Math.max(0.004, 0.03 * load)) { s.load = load; again = true; }
+      if (most > 2) ctx.problem(`l298-amps-${part.id}`, 'warn', `An output of ${name} carries ${formatAmps(most)}. The L298N is made for 2 A for each motor.`, part.id);
+      if (ok) heatProblem('l298n', part, s, ctx, `${formatAmps(most)} through its transistors, which keep about 2 V for themselves, turn into ${formatWatts(watts)} of heat`);
+      if (again) ctx.again();
+    },
+    frame(part, s, ctx, dtUs) {
+      const watts = s.watts;
+      if (warm(s, THERMAL.l298n, ctx, dtUs)) {
+        ctx.sticky(`burn-${part.id}`, 'error', `${ctx.label(part)} burned out: ${formatWatts(watts)} of heat is more than its heat sink gets rid of. Press Compile to fit a new one.`, part.id);
+      }
     },
   },
 
@@ -1099,14 +2552,31 @@ const DEFS = {
       { id: 'N', x: PITCH, y: 0, label: 'Minus (black)', desc: 'Black wire. Connect to the collector or drain of the transistor that switches the motor.' },
     ],
     props: { load: { label: 'Load on the shaft', kind: 'range', min: 0, max: 100, step: 1, unit: '%', def: 10, live: true } },
-    initSim: () => ({ emf: 0, emfQ: 0, i: 0, v: 0, duty: 1, rpm: 0, spin: 0, stalled: false }),
+    // emf: what the turning motor generates; emfQ: what the solver is told (see frame);
+    // iOn, vOn: current and voltage in the part of a PWM cycle in which it is switched on;
+    // wheel: there is a diode for the current of the winding to run on in the pauses
+    initSim: () => ({ emf: 0, emfQ: 0, i: 0, iOn: 0, vOn: 0, v: 0, duty: 1, rpm: 0, spin: 0, stalled: false, wheel: false }),
     // the winding in series with the voltage the turning motor generates itself
     circuit(part, c, key, s) { s.el = c.addV(key('P'), key('N'), s.emfQ || 0, MOTOR.r, null); },
     after(part, c, key, s, ctx) {
       const cur = c.current(s.el);
       s.i = cur.avg;
-      // with PWM: the share of the time the motor is switched on
-      s.duty = Math.abs(cur.peak) > 1e-6 ? Math.min(1, Math.abs(cur.avg / cur.peak)) : 1;
+      // with PWM: the share of the time the motor is switched on, and what it sees then
+      const np = c.node(key('P')), nn = c.node(key('N'));
+      let peak = 0, at = null;
+      for (const m of c.mix) {
+        const i = c.currentIn(s.el, m.sol, m.sol.low);
+        if (Math.abs(i) > Math.abs(peak)) { peak = i; at = m; }
+      }
+      if (Math.abs(peak) > 1e-4) {
+        s.duty = 0;
+        for (const m of c.mix) if (Math.abs(c.currentIn(s.el, m.sol, m.sol.low)) > 0.05 * Math.abs(peak)) s.duty += m.w;
+        s.iOn = peak;
+        s.vOn = c.vAt(at.sol.V, np) - c.vAt(at.sol.V, nn);
+      } else {
+        s.iOn = 0;
+        if (c.mix.length === 1) s.duty = 1;
+      }
       const a = c.voltage(key('P')), b = c.voltage(key('N'));
       s.v = a === null || b === null ? 0 : a - b;
       const name = ctx.label(part);
@@ -1115,32 +2585,48 @@ const DEFS = {
       if (direct && linksAt(c, key('P'), s.el) && linksAt(c, key('N'), s.el)) {
         ctx.problem(`direct-${part.id}`, 'warn', `${name} is wired straight to ${direct.name}. It asks for up to ${formatAmps(VUSB / MOTOR.r)} when it starts, and a GPIO gives 20 mA with a good conscience. Let the pin switch a transistor, and the transistor the motor.`, part.id);
       }
-      s.stalled = Math.abs(s.emfQ || 0) < 0.02 && Math.abs(s.i) > 0.05 && !direct;
+      s.stalled = Math.abs(s.emf || 0) < 0.02 && Math.abs(s.i) > 0.05 && !direct;
       if (s.stalled) {
         ctx.problem(`stall-${part.id}`, 'info', `${name} gets ${formatAmps(Math.abs(s.i))} and does not turn: the load on its shaft is more than it can move at ${Math.abs(s.v).toFixed(1)} V. A motor that stands still draws its full current and gets hot.`, part.id);
       }
       // switched by a transistor, and nothing to take the kick of the winding when it switches off
       const net = (k) => c.signalNet(k);
       const p = net(key('P')), n = net(key('N'));
+      // a diode across the motor, or the diodes a driver chip has at its outputs
+      const diode = c.elements.some((e) => (e.t === 'D' && e.ref && ((net(e.a) === p && net(e.b) === n) || (net(e.a) === n && net(e.b) === p)))
+        || (e.t === 'V' && e.follow && (net(e.a) === p || net(e.a) === n)));
+      s.wheel = p !== n && diode;
+      if (s.wheel && s.duty < 1) s.i = s.iOn;       // the current in the winding, which the diode keeps going
       if (p !== n && Math.abs(s.i) > 0.005) {
         const switched = c.elements.some((e) => (e.t === 'Q' && [e.b, e.c].some((k) => net(k) === p || net(k) === n))
           || (e.t === 'M' && [e.a, e.b].some((k) => net(k) === p || net(k) === n)));
-        const diode = c.elements.some((e) => e.t === 'D' && e.ref && ((net(e.a) === p && net(e.b) === n) || (net(e.a) === n && net(e.b) === p)));
         if (switched && !diode) {
           ctx.problem(`flyback-${part.id}`, 'info', `${name} is switched by a transistor and has no diode across it. When the transistor switches off, the winding answers with a voltage spike that can kill it. Put a diode across the two motor wires, ring towards plus. The simulator does not model the spike; a real bench does.`, part.id);
         }
       }
     },
     frame(part, s, ctx, dtUs) {
-      if (!ctx.live) { s.emf = 0; s.emfQ = 0; s.rpm = 0; s.i = 0; return; }
+      if (!ctx.live) { s.emf = 0; s.emfQ = 0; s.rpm = 0; s.i = 0; s.iOn = 0; return; }
       // friction: what the motor needs just to keep turning, more with a load on the shaft
       const need = MOTOR.idle + (Number(part.props.load) / 100) * MOTOR.loaded;
       let emf = s.emf || 0;
+      // With PWM and a diode across the motor, the winding keeps its current going through
+      // the diode in the pauses. The motor then runs as on the average voltage: its current
+      // is (duty x supply - emf) / R all the time, and the switch carries just that while it
+      // is on. The solver has no windings, so it is told an emf at which exactly that current
+      // flows in the on part of the cycle; a motor that turns faster than the PWM asks for
+      // takes none.
+      const smooth = s.wheel && s.duty > 0 && s.duty < 1;
+      const told = (e) => {
+        if (!smooth) return e;
+        const drive = s.duty * s.vOn;
+        return drive * (drive - e) > 0 ? e + (1 - s.duty) * s.vOn : s.vOn;
+      };
       // the current right now: the solver knows it for emfQ, and the winding is what lies in between
-      let i = s.i + ((s.emfQ || 0) - emf) / MOTOR.r;
-      // In the pauses of a PWM signal the winding keeps its current going, and the voltage the
-      // motor generates works against it all the time: the motor sees the average voltage.
-      if (s.duty < 1 && i * emf > 0) { const smooth = i - ((1 - s.duty) * emf) / MOTOR.r; i = smooth * i > 0 ? smooth : 0; }
+      let i = (smooth ? s.iOn : s.i) + ((s.emfQ || 0) - told(emf)) / MOTOR.r;
+      // Without a diode the current stops in every pause, and the voltage the motor
+      // generates works against it all the time: the motor sees the average voltage.
+      if (!smooth && s.duty < 1 && i * emf > 0) { const avg = i - ((1 - s.duty) * emf) / MOTOR.r; i = avg * i > 0 ? avg : 0; }
       const dir = emf > 1e-3 ? 1 : emf < -1e-3 ? -1 : Math.abs(i) > need ? Math.sign(i) : 0;
       if (dir !== 0 && dtUs > 0) {
         // current beyond the friction speeds it up, less than the friction slows it down
@@ -1154,7 +2640,7 @@ const DEFS = {
       // for the drawing: a propeller at its real speed would only flicker
       s.spin = ((s.spin || 0) + (s.rpm / 60) * (dtUs / 1e6) * 0.02 + 1) % 1;
       // the solver hears of it in steps of 40 mV
-      const q = Math.round(emf / 0.04) * 0.04;
+      const q = Math.round(told(emf) / 0.04) * 0.04;
       if (q !== (s.emfQ || 0)) { s.emfQ = q; ctx.again(); }
     },
   },
@@ -1173,7 +2659,8 @@ const DEFS = {
       { id: 'NC', x: PITCH * 3, y: -PITCH * 7, label: 'NC (normally closed)', desc: 'Joined to COM while the relay is off.', screw: true },
     ],
     props: { trigger: { label: 'Switches on when IN is', kind: 'select', options: { high: 'HIGH', low: 'LOW' }, def: 'high' } },
-    initSim: () => ({ powered: false, on: false, want: false, vcc: 0, clicks: 0 }),
+    // on: where the contact is; going: where the armature is on its way to, or null
+    initSim: () => ({ powered: false, on: false, want: false, vcc: 0, clicks: 0, going: null, move: 0, pins: [], ready: false }),
     circuit(part, c, key, s) {
       // about 75 mA through the coil while it is on, a couple of milliamps for the rest
       powerLoad(part, c, key, null, 'VCC', 'GND', s.on ? 66 : 2500);
@@ -1191,11 +2678,32 @@ const DEFS = {
       const a = c.voltage(key('IN')), g = c.voltage(key('GND'));
       const vin = a === null || g === null ? null : a - g;
       s.want = !!s.powered && vin !== null && (part.props.trigger === 'low' ? vin < 1.2 : vin > 2.0);
+      // The armature needs a moment: about 8 ms to pull in and 4 ms to fall back, on the
+      // clock of the bench. A coil that loses its current again before that does not switch.
+      if (s.want === s.on) { s.going = null; s.move++; }
+      else if (ctx.live && s.going !== s.want) {
+        const want = s.going = s.want, move = ++s.move;
+        ctx.at(want ? RELAY.pull : RELAY.drop, () => {
+          if (s.move !== move) return;          // the coil changed its mind in between
+          s.going = null;
+          s.on = want;
+          s.clicks++;
+          ctx.touch();
+        });
+      }
+      s.pins = ctx.pinsOn(key('IN'));
+      s.ready = true;
     },
-    // the contact moves between two frames, never in the middle of a calculation
+    // The pin on its input changes: the circuit is looked at then and there, not at the end
+    // of the frame, so that the armature starts to move at the right moment.
+    edgeFast: true,
+    onEdge(part, s, rt, gpio, level, ctx) {
+      if (!s.pins.some((r) => r.rt === rt && r.gpio === gpio)) return false;
+      ctx.solve();
+      return true;
+    },
     frame(part, s, ctx) {
-      const want = ctx.live && s.want;
-      if (want !== s.on) { s.on = want; if (ctx.live) s.clicks++; ctx.again(); }
+      if (!ctx.live && (s.on || s.going !== null)) { s.on = false; s.going = null; s.move++; ctx.again(); }
     },
   },
 
@@ -1244,7 +2752,7 @@ const DEFS = {
       { id: 'CSN', x: -PITCH, y: -PITCH, label: 'CSN', desc: 'SPI chip select. Any output-capable GPIO; it is the second number in RF24 radio(ce, csn).' },
       { id: 'SCK', x: -PITCH * 2, y: 0, label: 'SCK', desc: 'SPI clock. Connect to the pin named SCK (GPIO18 on the DevKit V1).' },
       { id: 'MOSI', x: -PITCH * 2, y: -PITCH, label: 'MOSI', desc: 'SPI data from the board to the radio. Connect to the pin named MOSI (GPIO23 on the DevKit V1).' },
-      { id: 'MISO', x: -PITCH * 3, y: 0, label: 'MISO', desc: 'SPI data from the radio to the board. Connect to the pin named MISO (GPIO19 on the DevKit V1).' },
+      { id: 'MISO', x: -PITCH * 3, y: 0, label: 'MISO', quiet: true, desc: 'SPI data from the radio to the board. Connect to the pin named MISO (GPIO19 on the DevKit V1).' },
       { id: 'IRQ', x: -PITCH * 3, y: -PITCH, label: 'IRQ', desc: 'Goes LOW while a received packet waits to be read. Optional: leave it empty, or connect it to a GPIO with an interrupt on FALLING.' },
     ],
     initSim: () => ({ powered: false, fried: false, radio: null, csn: [], ce: [], sck: [], mosi: [], miso: [], shorted: false }),
@@ -1353,10 +2861,11 @@ for (const b of B.LIST) for (const p of b.internal) DEFS[b.type].pinMap[p.id] = 
 const CATEGORIES = [
   { id: 'basics', name: 'Basics' },
   { id: 'input', name: 'Inputs' },
-  { id: 'sensor', name: 'Sensors' },
+  { id: 'sensor', name: 'Sensors and clock' },
   { id: 'output', name: 'Outputs' },
   { id: 'display', name: 'Displays' },
-  { id: 'power', name: 'Transistors and power' },
+  { id: 'power', name: 'Transistors, chips and power' },
+  { id: 'storage', name: 'Storage' },
   { id: 'radio', name: 'Radio' },
 ];
 
@@ -1379,5 +2888,5 @@ function designators(parts) {
 
 const isBoardPart = (part) => !!(part && DEFS[part.type] && DEFS[part.type].board);
 
-PG.parts = { isBoardPart, BOARDS, PITCH, rotate, pinPos, toLocal, partBounds, pinById, pinKey, LED_COLORS, RESISTOR_VALUES, formatOhms, resistorBands, CAPS, formatFarads, capCode, canSize, formatAmps, formatVolts, BB_COLS, BB_ROWS, describeHole, DEFS, ledBrightness, ldrOhms, AMBIENT, THERMAL, heatLevel, formatTemp, formatWatts, BJT, FET, MOTOR, BATTERIES, CATEGORIES, defaultProps, designators, routerPassOk };
+PG.parts = { isBoardPart, BOARDS, PITCH, rotate, pinPos, toLocal, partBounds, pinById, pinKey, LED_COLORS, IR_LED, RESISTOR_VALUES, formatOhms, resistorBands, CAPS, formatFarads, capCode, canSize, formatAmps, formatVolts, BB_COLS, BB_ROWS, describeHole, DEFS, ledBrightness, ldrOhms, ENCODER_PHASES, MATRIX, IR, KEYPAD, SEGMENTS, SEG_SHAPE, STEPPER, AMBIENT, THERMAL, heatLevel, formatTemp, formatWatts, BJT, FET, MOTOR, BATTERIES, CATEGORIES, defaultProps, designators, routerPassOk };
 })(globalThis.PG = globalThis.PG || {});

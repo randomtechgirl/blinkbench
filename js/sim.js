@@ -16,8 +16,8 @@
 (function (PG) {
 'use strict';
 
-const { compile, CompileError } = PG.compiler;
-const { Runtime, SketchCrash, RestartSignal, SleepSignal, FRAME_BUDGET, describeValue } = PG.runtime;
+const { compile, CompileError, locate, FILE_STEP, MAIN_FILE } = PG.compiler;
+const { Runtime, SketchCrash, RestartSignal, SleepSignal, FRAME_BUDGET, LOOP_US, describeValue } = PG.runtime;
 const { Circuit } = PG.circuit;
 const { Recorder } = PG.trace;
 const { DEFS, pinKey, pinPos, toLocal, partBounds, designators, isBoardPart, routerPassOk } = PG.parts;
@@ -38,7 +38,11 @@ const CAP_SKIP = 5e-4;      // volts: a change too small for an analog input to 
 const CAP_DV = 0.25;        // volts a capacitor may move before diodes and transistors are looked at again
 const CAP_STEPS = 48;       // such stretches at most for one span of time
 const SETTLE_US = 2;        // pin changes closer together than this count as one, and with
+const LIGHT_US = 100;        // a circuit a sketch leaves alone for this long counts for the light it gives,
+const LIGHT_MAX = 32;       // up to this many times a frame
 const SETTLE_RUN = 16;      // every so many of them within a frame that gap doubles
+const BOOT_US = 300000;     // from reset to the first line of setup(): the ROM, the bootloader, the start of the core
+const NO_PINS = new Set();
 
 // Turns generated JavaScript into the sketch factory. `new Function` is the direct way;
 // where a content security policy forbids it, an inline script element does the same job.
@@ -76,7 +80,8 @@ class Chip {
     this.board = board;
     this.index = 0;                   // position among the boards: decides its hardware address
     this.netDev = null;               // its WiFi chip (devices.js), once the sketch uses WiFi
-    this.code = '';                   // the sketch that is running
+    this.code = '';                   // the sketch that is running: its text, or its files [{ name, code }]
+    this.files = [MAIN_FILE];         // the names of those files; a place in the sketch counts from them (compiler.js)
     this.compileInfo = null;
     this.factory = null;
     this.image = null;                // the firmware that is running in place of a sketch (firmware.js), or null
@@ -85,7 +90,8 @@ class Chip {
     this.run = 'off';                 // off | running | crashed | sleeping
     this.t0 = 0;                      // bench time at which this chip last booted
     this.trace = new Recorder();      // pin and serial history for the Scope and the Plotter
-    this.breakLines = new Set();      // lines with a breakpoint
+    this.breakList = [];              // the breakpoints, as [file name, line]
+    this.breakLines = new Set();      // the same as places in the running sketch
     this.stopped = null;              // { line, fn } while the sketch waits at a statement
     this.flashMem = new Map();        // Preferences: group name -> Map(key -> { kind, v }); survives every reset
     this.flashSeq = 0;
@@ -105,6 +111,10 @@ class Chip {
   }
 
   get label() { return this.sim.labels[this.id] || this.board.short; }
+  // A place in the running sketch -> { file: its name, line }
+  where(pos) { const at = locate(pos); return { file: this.files[at.file] || this.files[0], line: at.line }; }
+  // "line 12", and with the file where the sketch has more than one: "line 12 of motor.cpp"
+  lineText(pos) { const at = this.where(pos); return `line ${at.line}${this.files.length > 1 ? ' of ' + at.file : ''}`; }
   get mac() { return '24:6F:28:A1:B2:' + hex2(0xC4 + this.index * 4); }
   get hostname() { return 'esp32-' + this.mac.replace(/:/g, '').slice(6); }
   // The address the board has as a station, or null while it is not joined to a network.
@@ -121,11 +131,19 @@ class Chip {
 
   warn(key, message, level) { this.sim.addSticky(this.id + '/' + key, level || 'warn', message, null, this.rt ? this.rt.L : undefined, this.id); }
   dirty(structural) { this.sim.dirty(structural, this); }
-  settle() { this.sim.settle(this); }
+  settle() { return this.sim.settle(this); }
+  carrier(gpio, on) { this.sim.carrier(this, gpio, on); }
+  pwmChange(gpio, pwm) { this.sim.pwmChange(this, gpio, pwm); }
+  irLeds(gpio) { return (this.sim.irLinks.get(this.id + '/' + gpio) || []).length; }
+  benchTime() { return this.t0 + (this.rt ? this.rt.t : 0); }
   readPin(gpio) { return this.sim.readPin(this, gpio); }
-  gpioEdge(gpio, level) { this.sim.gpioEdge(this, gpio, level); }
+  // the resistance of what is wired to a pin, for the analog input
+  pinOhms(gpio) { this.sim.ensureSolved(); return this.sim.circuit.resistanceAt(this.key(gpio)); }
+  gpioEdge(gpio, level) { return this.sim.gpioEdge(this, gpio, level); }
   partsOn(type, pinName, gpio) { return this.sim.partsOn(this, type, pinName, gpio); }
   i2cAddresses(sda, scl) { return this.sim.i2cAddresses(this, sda, scl); }
+  i2cTalk(sda, scl, addr) { return this.sim.i2cTalk(this, sda, scl, addr); }
+  stateOf(part) { return this.sim.simOf(part); }
   touched(gpio) { return this.sim.touched(this, gpio); }
   uartSend(port, text) { this.sim.uartSend(this, port, text); }
   radioPlace(dev, part) { this.sim.radioPlace(this, dev, part); }
@@ -180,7 +198,14 @@ class Simulator {
     this.capStale = false;            // that charge has moved since the circuit was last solved
     this.afterDue = false;            // the parts have not looked at the latest solution yet
     this.settles = 0;                 // how often a sketch made the capacitors catch up in this frame
+    this.slices = 0;                  // how often it had the circuit solved for the light of its LEDs
+    this.sliceParts = [];             // the parts that add up their light over a frame (def.slice)
+    this.lightAt = 0;                 // bench time up to which they have done so
     this.sticky = new Map();          // problems that stay until the next start
+    this.irEyes = [];                 // the IR receivers on the bench
+    this.irLeds = [];                 // and the IR LEDs
+    this.irLinks = new Map();         // "board/gpio" -> the IR LEDs that pin flashes, once it is known
+    this.irOn = new Map();            // "board/gpio" -> the sources of light it has flashing now
     this.live = new Map();            // problems recomputed with every solve
     this.track = new Map();           // the same, smoothed: key -> { p, first, gone, shown }
     this.clock = 0;                   // milliseconds of frame time, for that smoothing
@@ -197,7 +222,38 @@ class Simulator {
     this.laptop = new Laptop(this.air);   // the computer whose browser the Network tab is
     this.posCache = new Map();
     this.net = { log: [], pending: [], seq: 0 };   // the requests of the Network tab
+    this.timers = [];                 // what is due at a bench time: [{ t, run }] (see at())
+    this.turn = null;                 // the board whose sketch is running right now
+    this.wiredPins = new Map();       // part id -> the ids of its pins that have a wire
     this.ctx = this.makeCtx(null);
+  }
+
+  /* ---- time on the bench ---- */
+
+  // The bench time of this moment. While the sketch of a board has its turn, that is the
+  // clock of that board, which runs ahead of the bench until the turn is over.
+  clockNow() {
+    const c = this.turn;
+    return c && c.rt ? Math.max(this.now, c.t0 + c.rt.t) : this.now;
+  }
+
+  // Runs fn once at bench time t: a contact that bounces, a relay that needs a moment.
+  // Every running board gets it on its own clock, so that the sketch which is ahead meets
+  // it at the right time; whoever reaches it first runs it. With no board running, the
+  // end of the frame does.
+  at(t, fn) {
+    const ev = { t, done: false };
+    ev.run = () => { if (ev.done) return; ev.done = true; fn(); };
+    for (const chip of this.chipList) {
+      if (chip.rt && chip.run === 'running' && chip.t0 <= t) chip.rt.schedule(Math.max(chip.rt.t, t - chip.t0), ev.run);
+    }
+    this.timers.push(ev);
+  }
+
+  runTimers() {
+    if (!this.timers.length) return;
+    for (const ev of this.timers) if (!ev.done && ev.t <= this.now) ev.run();
+    this.timers = this.timers.filter((ev) => !ev.done);
   }
 
   /* ---- model ---- */
@@ -237,6 +293,7 @@ class Simulator {
   retire(chip) {
     for (const r of [...this.net.pending]) if (r.chip === chip) this.failRequest(r, 'The board was taken off the bench before it answered.');
     this.dropNet(chip);
+    this.irQuiet(chip);
     for (const [k, p] of this.sticky) if (p.chip === chip.id) { this.sticky.delete(k); this.problemsChanged = true; }
     chip.rt = null;
     chip.main = null;
@@ -271,6 +328,15 @@ class Simulator {
       get live() { return sim.state !== 'stopped'; },
       get now() { return sim.now; },
       get several() { return sim.chipList.length > 1; },
+      // the bench time of this moment, and a way to have something happen a little later
+      get clock() { return sim.clockNow(); },
+      at(delayUs, fn) { sim.at(sim.clockNow() + delayUs, fn); },
+      // a contact inside a part has moved: the nets are no longer what they were
+      touch() { sim.touch(); sim.wakeInterrupts(null); },
+      // work the circuit out now instead of at the end of the frame
+      solve() { sim.ensureSolved(); },
+      // the pins of a part that have a wire on them
+      wired(id) { return sim.wiredPins.get(id) || NO_PINS; },
       again() { sim.structDirty = true; },
       dirty() { sim.structDirty = true; sim.wakeInterrupts(null); },
       problem(key, level, message, partId) { (sim.liveNext || sim.live).set(key, { key, level, message, partId }); },
@@ -278,6 +344,20 @@ class Simulator {
       label(part) { return sim.label(part); },
       // every GPIO, of any board, that shares a signal net with this pin
       pinsOn(key) { return sim.gpioNets.get(sim.circuit.signalNet(key)) || []; },
+      // the parts of one kind that have this pin of theirs on the same signal net: the
+      // chip before this one in a chain, whose data output feeds this data input
+      partsOn(key, type, pinName) {
+        const net = sim.circuit.signalNet(key);
+        return sim.parts.filter((p) => p.type === type && sim.circuit.signalNet(pinKey(p, pinName)) === net);
+      },
+      stateOf(part) { return sim.simOf(part); },
+      // Infrared light on the bench: what a remote control sends, every receiver sees.
+      // A frame is { address, command, repeat }; t is bench time.
+      // a remote sends: marks and spaces in turn, the first mark at bench time t
+      irBurst(raw, t, src) {
+        raw.forEach((us, i) => { sim.irLight(t, i % 2 === 0, src); t += us; });
+        sim.irLight(t, false, src);
+      },
       // the one GPIO that feeds this pin: the one `prefer` picks, else one that drives the
       // net, else the first one wired to it
       gpioOf(key, prefer) {
@@ -344,6 +424,7 @@ class Simulator {
   build() {
     const c = new Circuit();
     const breadboards = this.parts.filter((p) => DEFS[p.type].isBoard);
+    this.plugs = [];                  // every pin that sits in a breadboard hole: { part, pin, bb, hole }
 
     for (const part of this.parts) {
       const def = DEFS[part.type];
@@ -356,15 +437,21 @@ class Simulator {
           const w = pinPos(part, pin);
           const l = toLocal(bb, w.x, w.y);
           const hole = bdef.holeAt(l.x, l.y);
-          if (hole) c.join(pinKey(part, pin.id), pinKey(bb, hole));
+          if (hole) { c.join(pinKey(part, pin.id), pinKey(bb, hole)); this.plugs.push({ part, pin: pin.id, bb, hole }); }
         }
       }
     }
 
     this.wireEls = new Map();
+    this.wiredPins = new Map();
+    const wired = (end) => {
+      if (!this.wiredPins.has(end.part)) this.wiredPins.set(end.part, new Set());
+      this.wiredPins.get(end.part).add(end.pin);
+    };
     for (const w of this.wires) {
       const pa = this.byId.get(w.from.part), pb = this.byId.get(w.to.part);
       if (!pa || !pb) continue;
+      wired(w.from); wired(w.to);
       this.wireEls.set(w.id, c.addWire(pinKey(pa, w.from.pin), pinKey(pb, w.to.pin), w));
     }
 
@@ -379,6 +466,11 @@ class Simulator {
     const grounds = this.chipList.map((chip) => chip.id + ':' + chip.board.gnd);
     c.finish(grounds.length ? grounds : 'none:GND');
     this.edgeParts = this.parts.filter((p) => DEFS[p.type].onEdge);
+    this.sliceParts = this.parts.filter((p) => DEFS[p.type].slice);
+    this.irEyes = this.parts.filter((p) => p.type === 'irrecv');
+    this.irLeds = this.parts.filter((p) => p.type === 'irled');
+    this.buzzers = this.parts.filter((p) => p.type === 'buzzer');
+    if (this.topoDirty) this.irLinks.clear();
 
     // which GPIOs sit on which signal net
     this.gpioNets = new Map();
@@ -423,7 +515,7 @@ class Simulator {
         this.capStale = false;
         this.circuit.solve();
         this.solveCount++;
-      } else if (duty) this.circuit.blend();
+      } else if (duty) { this.circuit.blend(); this.flowCache = null; }    // the currents changed, the solutions did not
       if (quiet && !duty) {
         this.afterDue = true;
         this.sampleTrace();
@@ -461,7 +553,7 @@ class Simulator {
       solved = false;
     } else if (this.dutyDirty) {
       this.syncDuty();
-      if (solved) this.circuit.blend();
+      if (solved) { this.circuit.blend(); this.flowCache = null; }
     }
     const c = this.circuit;
     for (let n = 0; n < CAP_STEPS; n++) {
@@ -497,9 +589,31 @@ class Simulator {
   // the pulses it makes are then lumped together, and the bench stays fast.
   settle(chip) {
     const t = chip.t0 + chip.rt.t;
-    if (!this.hasCaps || t - this.capT < SETTLE_US * Math.pow(2, Math.floor(this.settles / (SETTLE_RUN * Math.max(1, this.speed))))) return;
-    this.settles++;
-    this.advanceCaps(t);
+    if (this.hasCaps && t - this.capT >= SETTLE_US * Math.pow(2, Math.floor(this.settles / (SETTLE_RUN * Math.max(1, this.speed))))) {
+      this.settles++;
+      this.advanceCaps(t);
+    }
+    // The same for light. A sketch that switches LEDs faster than the bench is drawn, to
+    // multiplex a display, leaves each state standing for a while. That state is solved
+    // here, before the next change, and lightTo() then counts it for as long as it lasted.
+    if (!this.sliceParts.length || !this.structDirty) return false;
+    if (t - this.lightAt >= LIGHT_US && this.slices < LIGHT_MAX) {
+      this.slices++;
+      this.ensureSolved();
+      return false;
+    }
+    // too early: the sketch is still in the middle of its change. Ask again at the next pin call.
+    return this.slices < LIGHT_MAX;
+  }
+
+  // The LEDs add up the light they gave up to bench time t, in the circuit as it is solved
+  // now. What is drawn is the average over the frame, which is what an eye makes of it.
+  lightTo(t) {
+    const dt = t - this.lightAt;
+    if (dt <= 0) return;
+    this.lightAt = t;
+    if (this.state !== 'running') return;
+    for (const part of this.sliceParts) DEFS[part.type].slice(part, this.simOf(part), dt);
   }
 
   afterSolve() {
@@ -520,6 +634,7 @@ class Simulator {
           || DEFS[part.type].pins.some((pin) => c.voltage(pinKey(part, pin.id)) !== null);
         if (wired) this.ctx.problem('nopwr-' + part.id, 'info', `${this.label(part)} has no power yet. It needs both a supply wire and a ground wire before it does anything.`, part.id);
       }
+      this.checkAddresses(c);
       if (this.chipList.length > 1) this.checkGrounds(c);
     }
     this.wireCurrent = new Map();
@@ -540,6 +655,25 @@ class Simulator {
 
   // Two boards that share a signal wire but no ground wire. That works on this bench, and
   // on a real one only while both hang on the same computer.
+  // Two parts on one I2C bus that answer at the same address talk over each other.
+  checkAddresses(c) {
+    const seen = new Map();
+    for (const part of this.parts) {
+      const def = DEFS[part.type];
+      if (!def.i2c) continue;
+      const s = this.simOf(part);
+      if (!s.powered || !s.sda || !s.sda.length || !s.scl.length) continue;
+      const addr = def.i2c(part, s);
+      const key = `${c.signalNet(pinKey(part, 'SDA'))}|${c.signalNet(pinKey(part, 'SCL'))}|${addr}`;
+      const other = seen.get(key);
+      if (!other) { seen.set(key, part); continue; }
+      const mpu = [other, part].find((p) => p.type === 'mpu6050');
+      const way = mpu ? `Wire the AD0 pin of ${this.label(mpu)} to 3V3 to move it to 0x69.`
+        : def.props.addr || DEFS[other.type].props.addr ? 'Give one of them the other address.' : 'They cannot share a bus: put one on other pins with a bus of its own.';
+      this.ctx.problem(`i2c-clash-${part.id}`, 'warn', `${this.label(other)} and ${this.label(part)} are on the same I2C bus and both answer at address 0x${addr.toString(16).toUpperCase()}, so neither can be read. ${way}`, part.id);
+    }
+  }
+
   checkGrounds(c) {
     const gnd = (chip) => chip.id + ':' + chip.board.gnd;
     const seen = new Set();
@@ -584,6 +718,57 @@ class Simulator {
   }
 
   // A pin of some board changed: the other boards look at their interrupt pins again.
+  /* ---- infrared light ---- */
+
+  // Light from `src` starts or stops flashing at bench time t. There is one room, and
+  // every receiver in it sees every light.
+  irLight(t, on, src) {
+    for (const part of this.irEyes) DEFS.irrecv.light(part, this.simOf(part), this.ctx, t, on, src);
+  }
+
+  // A pin starts or stops a PWM fast enough to be the carrier of a remote control. Which
+  // IR LEDs it flashes, through whatever is between them, is read from the solved circuit
+  // the first time and kept until the wiring changes.
+  carrier(chip, gpio, on) {
+    if (!this.irLeds.length) return;
+    const key = chip.id + '/' + gpio, t = chip.t0 + chip.rt.t;
+    if (!on) {
+      for (const src of this.irOn.get(key) || []) this.irLight(t, false, src);
+      this.irOn.delete(key);
+      return;
+    }
+    if (this.topoDirty || !this.irLinks.has(key)) {
+      this.ensureSolved();
+      this.irLinks.set(key, this.irLeds.filter((p) => this.simOf(p).lines.some((l) => l.part === chip.id && Number(l.gpio) === gpio)));
+    }
+    const lit = [];
+    for (const part of this.irLinks.get(key)) {
+      const s = this.simOf(part);
+      if (s.burned) continue;
+      s.marks++; s.sentAt = t;
+      lit.push('led:' + part.id + ':' + key);
+      this.irLight(t, true, lit[lit.length - 1]);
+    }
+    if (lit.length) this.irOn.set(key, lit);
+  }
+
+  // The PWM of a pin started, changed or stopped: a buzzer on it changes its tone at that
+  // moment, which is what keeps a melody in time.
+  pwmChange(chip, gpio, pwm) {
+    if (!this.buzzers || !this.buzzers.length) return;
+    const t = chip.t0 + chip.rt.t;
+    for (const part of this.buzzers) DEFS.buzzer.pwm(part, this.simOf(part), chip.id + '/' + gpio, pwm, t);
+  }
+
+  // A board that restarts or goes to sleep stops sending.
+  irQuiet(chip) {
+    for (const [key, lit] of this.irOn) {
+      if (!key.startsWith(chip.id + '/')) continue;
+      for (const src of lit) this.irLight(this.now, false, src);
+      this.irOn.delete(key);
+    }
+  }
+
   wakeInterrupts(except) {
     for (const chip of this.chipList) if (chip !== except && chip.rt && chip.rt.isrCount) chip.rt.irqCheck = true;
   }
@@ -594,6 +779,14 @@ class Simulator {
       if (!this.structDirty && !this.dutyDirty) this.advanceCaps(chip.t0 + chip.rt.t);
       chip.rt.unsettled = true;
     }
+    if (this.sliceParts.length && chip && chip.rt) {
+      // and the LEDs shone as that circuit made them
+      if (!this.structDirty && !this.dutyDirty) {
+        if (this.afterDue) this.ensureSolved();
+        this.lightTo(chip.t0 + chip.rt.t);
+      }
+      chip.rt.unsettled = true;
+    }
     if (structural) this.structDirty = true; else this.dutyDirty = true;
     if (chip && chip.rt) chip.trace.mark(chip.rt);
     if (structural && this.chipList.length > 1) this.wakeInterrupts(chip);
@@ -601,6 +794,7 @@ class Simulator {
 
   readPin(chip, gpio) {
     const rt = chip.rt;
+    if (chip.dead && chip.dead[gpio]) return { v: 0, floating: false };
     this.advanceCaps(chip.t0 + rt.t, true);
     this.ensureSolved(true);
     const key = chip.key(gpio);
@@ -618,13 +812,21 @@ class Simulator {
     return { v, floating: c.isFloating(key) };
   }
 
+  // Returns how many parts took the edge as one of theirs.
   gpioEdge(chip, gpio, level) {
-    if (!this.edgeParts) return;
+    if (!this.edgeParts) return 0;
+    let heard = 0;
     for (const part of this.edgeParts) {
-      // make sure wiring info is current before the part reacts
-      this.ensureSolved();
-      DEFS[part.type].onEdge(part, this.simOf(part), chip.rt, gpio, level, this.ctx);
+      const def = DEFS[part.type];
+      // Make sure wiring info is current before the part reacts. A logic chip (edgeFast)
+      // takes thousands of edges a second and only needs to know which pin is which, and
+      // that changes with the wiring, not with the levels.
+      // (ready: the part has looked at its wiring since the sketch started).
+      const s = this.simOf(part);
+      if (!def.edgeFast || this.topoDirty || !s.ready) this.ensureSolved();
+      if (def.onEdge(part, s, chip.rt, gpio, level, this.ctx)) heard++;
     }
+    return heard;
   }
 
   partsOn(chip, type, pinName, gpio) {
@@ -642,9 +844,39 @@ class Simulator {
       const def = DEFS[p.type];
       if (!def.i2c) continue;
       const s = this.simOf(p);
-      if (s.powered && on(s.sda, sda) && on(s.scl, scl)) out.push(def.i2c(p));
+      if (s.powered && on(s.sda, sda) && on(s.scl, scl)) out.push(def.i2c(p, s));
     }
     return out;
+  }
+
+  // The part that answers at an I2C address on the bus of these two GPIOs: { part, s, t }
+  // with its state and the time on the bench, or null. A sensor has its chip in s.dev.
+  // Two parts with the same address both answer: every write reaches both, and of what
+  // they send back only the bits survive that both leave HIGH (clash is the second part).
+  i2cTalk(chip, sda, scl, addr) {
+    this.ensureSolved();
+    const on = (list, gpio) => !!list && list.some((r) => r.chip === chip && r.gpio === gpio);
+    const hits = [];
+    for (const p of this.parts) {
+      const def = DEFS[p.type];
+      if (!def.i2c) continue;
+      const s = this.simOf(p);
+      if (s.powered && on(s.sda, sda) && on(s.scl, scl) && def.i2c(p, s) === addr) hits.push({ part: p, s });
+    }
+    if (!hits.length) return null;
+    const t = chip.t0 + (chip.rt ? chip.rt.t : 0);
+    if (hits.length === 1) return { ...hits[0], t };
+    const devs = hits.map((h) => h.s.dev).filter(Boolean);
+    const dev = devs.length ? {
+      kind: 'clash',
+      write(bytes, at) { for (const d of devs) d.write(bytes, at); },
+      read(n, at) {
+        const out = new Array(n).fill(255);
+        for (const d of devs) d.read(n, at).forEach((v, i) => { out[i] &= v; });
+        return out;
+      },
+    } : null;
+    return { part: hits[0].part, s: { dev }, t, clash: hits[1].part };
   }
 
   touched(chip, gpio) {
@@ -662,17 +894,24 @@ class Simulator {
       if (port.port) chip.warn(`uart-open-${port.port}`, `${port.name} sends on GPIO${port.txPin}, but that pin is not wired to any other pin. Connect it to the RX pin of the port that should receive.`);
       return;
     }
-    for (const r of refs) {
-      const rt = r.rt;
-      if (!rt) continue;
-      for (const u of rt.uarts) {
-        if (!u.begun || u.rxPin !== r.gpio) continue;
-        if (u.baud !== port.baud) {
-          r.chip.warn(`uart-baud-${u.port}`, `${u.name} listens at ${u.baud} baud, but ${chip === r.chip ? '' : chip.label + ' '}${port.name} sends at ${port.baud}. At different speeds only rubbish arrives: give both begin() calls the same number.`);
+    // The port sends what it was given by itself, character after character: the other
+    // side has it when the last of them has left.
+    const arrive = () => {
+      for (const r of refs) {
+        const rt = r.rt;
+        if (!rt) continue;
+        for (const u of rt.uarts) {
+          if (!u.begun || u.rxPin !== r.gpio) continue;
+          if (u.baud !== port.baud) {
+            r.chip.warn(`uart-baud-${u.port}`, `${u.name} listens at ${u.baud} baud, but ${chip === r.chip ? '' : chip.label + ' '}${port.name} sends at ${port.baud}. At different speeds only rubbish arrives: give both begin() calls the same number.`);
+          }
+          u.receive(text, port.baud);
         }
-        u.receive(text, port.baud);
       }
-    }
+    };
+    const when = chip.t0 + (port.txEnd || 0);
+    if (when > this.clockNow() + 1) this.at(when, arrive);
+    else arrive();
   }
 
   /* ---- flash memory ---- */
@@ -1053,20 +1292,23 @@ class Simulator {
 
   /* ---- running ---- */
 
-  // Compiles a sketch for a board without starting it. Returns { ok, error?, warnings }.
+  // Compiles a sketch for a board without starting it. code: its text, or its files as
+  // [{ name, code }] with the sketch itself first. Returns { ok, error?, warnings }; an
+  // error and a warning say which file they are in.
   check(code, board) {
     try {
       const res = compile(code, board);
       return { ok: true, warnings: res.warnings, res };
     } catch (e) {
-      if (e instanceof CompileError) return { ok: false, error: { message: e.message, line: e.line, col: e.col } };
-      return { ok: false, error: { message: 'The simulator could not read this sketch: ' + e.message, line: 1, col: 1 } };
+      if (e instanceof CompileError) return { ok: false, error: { message: e.message, line: e.line, col: e.col, file: e.file } };
+      return { ok: false, error: { message: 'The simulator could not read this sketch: ' + e.message, line: 1, col: 1, file: MAIN_FILE } };
     }
   }
 
   // Compiles the sketch of every board and starts them all together. `codes` maps the id
-  // of a board to its sketch. Returns { ok, errors: [{ chip, message, line, col }] }; when
-  // one sketch does not compile, nothing starts.
+  // of a board to its sketch (text, or files as for check()). Returns
+  // { ok, errors: [{ chip, message, line, col, file }] }; when one sketch does not compile,
+  // nothing starts.
   // images: for a board that runs firmware in place of its sketch, its id -> the loaded
   // file (firmware.js), or -> a text that says why there is none.
   start(codes, images = {}) {
@@ -1083,7 +1325,7 @@ class Simulator {
       chip.compileInfo = checked;
       let factory = null, error = checked.ok ? null : checked.error;
       if (checked.ok) {
-        try { factory = instantiate(checked.res.js); } catch (e) { error = { message: 'Internal error while preparing the sketch: ' + e.message, line: 1, col: 1 }; }
+        try { factory = instantiate(checked.res.js); } catch (e) { error = { message: 'Internal error while preparing the sketch: ' + e.message, line: 1, col: 1, file: MAIN_FILE }; }
       }
       if (error) errors.push({ chip: chip.id, ...error });
       else built.push([chip, code, factory, checked]);
@@ -1098,16 +1340,20 @@ class Simulator {
     this.net.log = [];
     this.failPending(null, 'The boards restarted before the answer came.');
     this.now = 0;
+    this.timers = [];
     this.resetAir();
     this.capT = 0;
+    this.lightAt = 0;
     this.state = 'running';
     this.resetParts(true);
     for (const [chip, code, factory, checked, image] of built) {
       chip.code = code;
+      chip.files = checked.res ? checked.res.files : [MAIN_FILE];
+      this.placeBreaks(chip);
       chip.factory = factory;
       chip.image = image || null;
       chip.heldInReset = false;
-      for (const w of checked.warnings) this.addSticky(`${chip.id}/cw-${w.line}-${w.message.slice(0, 30)}`, 'warn', w.message, null, w.line, chip.id);
+      for (const w of checked.warnings) this.addSticky(`${chip.id}/cw-${w.pos}-${w.message.slice(0, 30)}`, 'warn', w.message, null, w.pos, chip.id);
       this.boot(chip, 'POWERON_RESET');
     }
     return { ok: true, errors };
@@ -1133,6 +1379,7 @@ class Simulator {
       const old = this.ps.get(part.id) || {};
       const s = def.initSim ? def.initSim() : {};
       for (const keep of ['pressed', 'touching', 'boot', 'en', 'angle', 'jx', 'jy']) if (keep in old) s[keep] = old[keep];
+      if (def.carry) def.carry(part, old, s, fresh);
       if (!fresh && def.farads && 'vc' in old) s.vc = old.vc;
       this.ps.set(part.id, s);
     }
@@ -1148,9 +1395,11 @@ class Simulator {
     this.resetOthers();
     this.failPending(chip, 'The board restarted before it answered.');
     this.dropNet(chip);
+    this.irQuiet(chip);
     const rt = new Runtime(chip);
     chip.rt = rt;
-    chip.t0 = this.now;
+    // the sketch starts a moment after the reset: until then the pins are let go
+    chip.t0 = this.now + BOOT_US;
     // only a wake-up from deep sleep finds the RTC memory as it was left
     if (reason !== 'DEEPSLEEP_RESET') chip.rtcMem = null;
     rt.rtcMem = chip.rtcMem;
@@ -1168,15 +1417,63 @@ class Simulator {
       for (;;) {
         yield* prog.loop();
         rt.returned();
-        if (rt.tick()) yield;
+        if (rt.tick(LOOP_US)) yield;
       }
     })();
     chip.run = 'running';
     this.structDirty = true;
-    const code = { SW_CPU_RESET: '0xc', DEEPSLEEP_RESET: '0x5' }[reason] || '0x1';
-    if (this.hooks.serial) this.hooks.serial(`rst:${code} (${reason}),boot:0x13 (SPI_FAST_FLASH_BOOT)\n`, 'sys', chip);
+    // A chip that is held in reset, by EN or by a supply that is too low, says nothing
+    // and reads its strapping pins only when it is let go: frame() does that.
+    chip.quiet = reason === 'POWERON_RESET' && this.held(chip);
+    if (!chip.quiet) this.announce(chip, reason);
     this.problemsChanged = true;
     if (this.hooks.state) this.hooks.state();
+  }
+
+  // Is the chip kept in reset: EN pulled LOW, or too little voltage to run on?
+  held(chip) {
+    this.ensureSolved();
+    const part = this.byId.get(chip.id);
+    const ps = part ? this.simOf(part) : null;
+    return !!ps && !!(ps.enLow || ps.brown);
+  }
+
+  // The chip comes out of reset: the line its ROM prints, and the strapping pins, which
+  // may keep the sketch from starting.
+  announce(chip, reason) {
+    const rt = chip.rt;
+    const code = { SW_CPU_RESET: '0xc', DEEPSLEEP_RESET: '0x5' }[reason] || '0x1';
+    const strap = reason === 'POWERON_RESET' ? this.strapped(chip) : null;
+    if (strap) {
+      chip.main = (function* () { for (;;) yield* rt.sleepUntil(rt.t + 1e6); })();
+      this.addSticky(chip.id + '/strap', strap.level, strap.message, chip.id, 0, chip.id);
+      if (this.hooks.serial) this.hooks.serial(strap.serial, 'sys', chip);
+    } else if (this.hooks.serial) this.hooks.serial(`rst:${code} (${reason}),boot:0x13 (SPI_FAST_FLASH_BOOT)\n`, 'sys', chip);
+  }
+
+  // The strapping pins, as the chip reads them when it comes out of reset with every pin
+  // let go. Null when it starts the sketch; otherwise { level, message, serial }.
+  strapped(chip) {
+    this.ensureSolved();
+    const c = this.circuit, b = chip.board;
+    const read = (gpio) => {
+      if (b.PIN_ID_BY_GPIO[gpio] === undefined) return null;
+      const key = chip.key(gpio);
+      return c.node(key) === null || c.isFloating(key) ? null : c.voltage(key);
+    };
+    const boot = read(b.boot);
+    if (boot !== null && boot < 1) {
+      return { level: 'warn', serial: 'rst:0x1 (POWERON_RESET),boot:0x3 (DOWNLOAD_BOOT(UART0/UART1/SDIO_REI_REO_V2))\nwaiting for download\n',
+        message: `${chip.label} started in download mode: GPIO${b.boot} was LOW when the chip came out of reset (the BOOT button, or a circuit that pulls the pin down). It waits for an upload and does not run the sketch. Let go of the pin and press EN.` };
+    }
+    // the classic ESP32 takes the voltage of its flash memory from GPIO12, the S3 from GPIO45
+    const vsel = { esp32: 12, esp32s3: 45 }[b.type];
+    const mtdi = vsel === undefined ? null : read(vsel);
+    if (mtdi !== null && mtdi > 2) {
+      return { level: 'error', serial: 'rst:0x10 (RTCWDT_RTC_RESET),boot:0x33 (SPI_FAST_FLASH_BOOT)\nflash read err, 1000\nets_main.c 371\n',
+        message: `${chip.label} does not start: GPIO${vsel} was HIGH when the chip came out of reset. It is a strapping pin that picks the voltage of the flash memory, and HIGH picks 1.8 V, which the flash of this module does not run on. Keep GPIO${vsel} LOW or unconnected during reset: move what pulls it up to another pin.` };
+    }
+    return null;
   }
 
   // esp_deep_sleep_start(): the sketch is over. Everything it drove goes dark, the pins
@@ -1192,6 +1489,7 @@ class Simulator {
     }
     this.failPending(chip, 'The board went into deep sleep before it answered.');
     this.dropNet(chip);
+    this.irQuiet(chip);
     this.resetOthers();
     const rt = new Runtime(chip);          // an idle chip: every pin lets go
     for (const [n, pull] of Object.entries(cfg.pulls)) if (rt.pins[n]) rt.pins[n].mode = pull;
@@ -1228,6 +1526,7 @@ class Simulator {
     this.failPending(null, 'The simulation was stopped before the board answered.');
     for (const chip of this.chipList) {
       this.dropNet(chip);
+      this.irQuiet(chip);
       chip.rt = null;
       chip.main = null;
       chip.image = null;
@@ -1237,6 +1536,7 @@ class Simulator {
       chip.run = 'off';
     }
     this.state = 'stopped';
+    this.timers = [];
     this.live = new Map();
     this.track = new Map();
     this.structDirty = true;
@@ -1260,8 +1560,20 @@ class Simulator {
 
   /* ---- debugger ---- */
 
-  setBreakpoints(chip, lines) {
-    chip.breakLines = new Set(lines);
+  // list: the breakpoints of a board as [file name, line]; a plain line means the sketch itself.
+  setBreakpoints(chip, list) {
+    chip.breakList = [...list].map((b) => (Array.isArray(b) ? b : [chip.files[0], b]));
+    this.placeBreaks(chip);
+  }
+
+  // The running sketch knows its files by their position: a breakpoint in a file it does
+  // not have (one that was added since Compile) waits for the next start.
+  placeBreaks(chip) {
+    chip.breakLines = new Set();
+    for (const [name, line] of chip.breakList) {
+      const i = chip.files.indexOf(name);
+      if (i >= 0) chip.breakLines.add(i * FILE_STEP + line);
+    }
     if (chip.rt) chip.rt.setBreaks(chip.breakLines);
   }
 
@@ -1297,6 +1609,7 @@ class Simulator {
   crash(chip, e) {
     this.failPending(chip, 'The sketch crashed before the board answered.');
     this.dropNet(chip);
+    this.irQuiet(chip);
     const rt = chip.rt;
     const line = rt ? rt.L : 0;
     let serial, message;
@@ -1320,7 +1633,7 @@ class Simulator {
       message = `The sketch used a value that does not exist, for example an array index out of range or an object that was never set up. (${e.message})`;
     }
     if (this.hooks.serial) this.hooks.serial('\n' + serial, 'err', chip);
-    this.addSticky(chip.id + '/crash', 'error', `The sketch crashed on line ${line}. ${message}`, null, line, chip.id);
+    this.addSticky(chip.id + '/crash', 'error', `The sketch crashed on ${chip.lineText(line)}. ${message}`, null, line, chip.id);
     chip.run = 'crashed';
     chip.crashLine = line;
     if (this.hooks.state) this.hooks.state();
@@ -1332,6 +1645,7 @@ class Simulator {
     const local = target - chip.t0;
     if (rt.t >= local) return;
     rt.frameTarget = local;
+    this.turn = chip;
     try {
       if (rt.isrCount && (poll || rt.irqCheck)) rt.pollInterrupts();
       const r = chip.main.next();
@@ -1351,6 +1665,8 @@ class Simulator {
         chip.trace.sample(rt, (n) => this.tracePin(chip, n));
         this.enterSleep(chip);
       } else this.crash(chip, e);
+    } finally {
+      this.turn = null;
     }
   }
 
@@ -1364,6 +1680,7 @@ class Simulator {
     }
     dtMs = Math.min(dtMs, 100);
     this.settles = 0;
+    this.slices = 0;
     this.posCache.clear();
     this.syncRouters();
     const span = dtMs * 1000 * this.speed;
@@ -1374,13 +1691,33 @@ class Simulator {
     for (const chip of this.chipList) {
       if (chip.run === 'off') continue;
       const part = this.byId.get(chip.id);
-      if (part && this.simOf(part).enLow) {
-        // EN held LOW keeps the chip in reset
-        if (!chip.heldInReset) { chip.heldInReset = true; this.clearSticky(chip); this.boot(chip, 'POWERON_RESET'); }
+      const ps = part ? this.simOf(part) : null;
+      if (ps && (ps.enLow || ps.brown)) {
+        // EN held LOW keeps the chip in reset, and so does a supply that is too low for it
+        if (!chip.heldInReset) {
+          chip.heldInReset = true;
+          chip.heldAt = this.now;
+          chip.brownSaid = false;
+          if (ps.enLow) this.clearSticky(chip);
+          else if (this.now > chip.t0) {
+            // a chip that was running notices at once
+            chip.brownSaid = true;
+            if (this.hooks.serial) this.hooks.serial('\nBrownout detector was triggered\n\n', 'err', chip);
+            this.addSticky(chip.id + '/brownout', 'error', `${chip.label} reset itself: its supply fell to ${ps.vdd.toFixed(1)} V, and below about 2.6 V the brownout detector of the chip restarts it. Something draws more current than the board can give. It starts again when the voltage is back.`, chip.id, undefined, chip.id);
+          }
+          this.boot(chip, 'POWERON_RESET');
+        }
+        // One that is only just getting its supply, which a large capacitor holds down for
+        // a moment, waits for it quietly. If it does not come, that is worth a word.
+        if (ps.brown && !chip.brownSaid && this.now - chip.heldAt > 50000) {
+          chip.brownSaid = true;
+          this.addSticky(chip.id + '/brownout', 'error', `${chip.label} does not start: its supply is at ${ps.vdd.toFixed(1)} V, and the chip needs about 2.6 V. Something draws more current than the board can give.`, chip.id, undefined, chip.id);
+        }
         held.push(chip);
         continue;
       }
       chip.heldInReset = false;
+      if (chip.quiet) { chip.quiet = false; this.announce(chip, 'POWERON_RESET'); }
       if (chip.run === 'sleeping') this.sleepFrame(chip, span);
       if (chip.run !== 'running') continue;
       chip.rt.budget = FRAME_BUDGET * Math.max(1, this.speed);
@@ -1408,11 +1745,13 @@ class Simulator {
       this.air.run(t);
     }
     // a board held in reset starts counting when it is let go
-    for (const chip of held) chip.t0 = this.now;
+    for (const chip of held) chip.t0 = this.now + BOOT_US;
+    this.runTimers();
 
     this.serviceNet();
     this.advanceCaps(this.now);
     this.ensureSolved();
+    this.lightTo(this.now);
     this.runFrameHooks(this.now - start);
     this.sampleTrace();
     this.realSpeed = dtMs > 0 ? (this.now - start) / (dtMs * 1000) : 1;
@@ -1427,6 +1766,67 @@ class Simulator {
   }
 
   /* ---- read-outs for the UI ---- */
+
+  // Where current flows besides the wires, for the moving dots: through the parts with two
+  // legs, and along the strips of a breadboard between the holes that are in use.
+  //   { parts:  [{ id, from, to, avg }]       amperes from pin `from` to pin `to` of part id
+  //     strips: [{ bb, a, b, avg }] }         amperes from hole a to hole b of breadboard bb
+  // Worked out once for every solution of the circuit and every change of a duty cycle;
+  // the same object comes back until then, so a caller can tell by it that nothing changed.
+  flows() {
+    if (this.flowAt === this.solveCount && this.flowCache) return this.flowCache;
+    const out = { parts: [], strips: [] };
+    this.flowAt = this.solveCount;
+    this.flowCache = out;
+    const c = this.circuit;
+    if (this.state === 'stopped' || !c.solved) return out;
+    // what the elements push into the net at each of their pins
+    const into = new Map();
+    const add = (key, amps) => { if (amps) into.set(key, (into.get(key) || 0) + amps); };
+    for (const e of c.elements) {
+      if (e.wire) continue;
+      if (e.t === 'Q') {
+        const ic = c.current(e).avg, ib = c.current(e, 'b').avg;
+        add(e.c, -ic); add(e.a, -ib); add(e.b, ic + ib);
+      } else {
+        const i = c.current(e).avg;
+        add(e.a, -i); add(e.b, i);
+      }
+    }
+    for (const part of this.parts) {
+      const def = DEFS[part.type];
+      if (def.isBoard || def.board || def.pins.length !== 2) continue;
+      const i = -(into.get(pinKey(part, def.pins[0].id)) || 0);
+      if (Math.abs(i) > 1e-6) out.parts.push({ id: part.id, from: def.pins[0].id, to: def.pins[1].id, avg: i });
+    }
+    // a strip: everything that feeds it or draws from it, in the order it sits along the strip
+    const strips = new Map();
+    const term = (bb, hole, amps) => {
+      const key = pinKey(bb, hole);
+      if (!strips.has(key)) strips.set(key, { bb, list: [] });
+      strips.get(key).list.push({ hole, amps });
+    };
+    for (const w of this.wires) {
+      const cur = this.wireCurrent.get(w.id);
+      if (!cur) continue;
+      const pa = this.byId.get(w.from.part), pb = this.byId.get(w.to.part);
+      if (pa && DEFS[pa.type].isBoard) term(pa, w.from.pin, -cur.avg);
+      if (pb && DEFS[pb.type].isBoard) term(pb, w.to.pin, cur.avg);
+    }
+    for (const g of this.plugs || []) term(g.bb, g.hole, into.get(pinKey(g.part, g.pin)) || 0);
+    for (const { bb, list } of strips.values()) {
+      if (list.length < 2) continue;
+      const pins = DEFS[bb.type].pinMap;
+      const along = (t) => { const h = pins[t.hole]; return h.row.length === 2 ? h.x : h.y; };
+      list.sort((p, q) => along(p) - along(q));
+      let run = 0;
+      for (let k = 0; k < list.length - 1; k++) {
+        run += list[k].amps;
+        if (Math.abs(run) > 1e-6 && list[k].hole !== list[k + 1].hole) out.strips.push({ bb: bb.id, a: list[k].hole, b: list[k + 1].hole, avg: run });
+      }
+    }
+    return out;
+  }
 
   pinVoltage(part, pinId) {
     if (this.state === 'stopped') return null;

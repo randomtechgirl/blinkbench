@@ -69,6 +69,10 @@ function cablePath(pts) {
   return d;
 }
 
+// How fast the dots of a current run. The speed grows with the logarithm of the current,
+// so µA and A both read well.
+const dotSpeed = (amps) => Math.min(170, 14 + 58 * Math.log10(1 + Math.abs(amps) / 0.0005));
+
 // The angle a turned part is shown at. It follows the hand, and rests on every quarter turn.
 function detent(deg) {
   const q = Math.round(deg / 90) * 90, d = deg - q, m = Math.abs(d);
@@ -96,6 +100,8 @@ class Workbench {
     this.partEls = new Map();
     this.wireEls = new Map();
     this.flowOff = new Map();
+    this.thru = new Map();     // the dots that are not on a wire: key -> its path and how far it has run
+    this.thruOf = undefined;   // the answer of sim.flows() they were made from
     this.wiring = null;        // click-mode wire in progress
     this.gesture = null;
     this.pointers = new Map();
@@ -120,12 +126,12 @@ class Workbench {
       </defs>
       <rect class="bench-bg" width="100%" height="100%" fill="url(#benchGrid)"/>
       <g class="world">
-        <g class="l-boards"></g><g class="l-parts"></g><g class="l-wires"></g><g class="l-flow"></g><g class="l-pins"></g><g class="l-overlay"></g>
+        <g class="l-boards"></g><g class="l-parts"></g><g class="l-thru"></g><g class="l-wires"></g><g class="l-flow"></g><g class="l-pins"></g><g class="l-overlay"></g>
       </g>`;
     this.world = svg.querySelector('.world');
     this.grid = svg.querySelector('#benchGrid');
     this.L = {};
-    for (const n of ['boards', 'parts', 'wires', 'flow', 'pins', 'overlay']) this.L[n] = svg.querySelector('.l-' + n);
+    for (const n of ['boards', 'parts', 'thru', 'wires', 'flow', 'pins', 'overlay']) this.L[n] = svg.querySelector('.l-' + n);
 
     this.bindSurface(svg);
   }
@@ -283,6 +289,7 @@ class Workbench {
     this.L.boards.textContent = '';
     this.L.parts.textContent = '';
     this.partEls.clear();
+    this.dropThru();
     for (const p of this.model.parts) this.renderPart(p);
     this.renderPins();
     this.renderWires();
@@ -471,6 +478,69 @@ class Workbench {
     return this.svg.querySelector(`.pin[data-part="${CSS.escape(partId)}"][data-pin="${CSS.escape(pinId)}"]`);
   }
 
+  // The dots that are not on a wire: current through a part with two legs, and along a
+  // breadboard strip between the holes in use. Each is a path in the coordinates of its
+  // part, so it moves and turns with it. The paths are made again only when the circuit
+  // has a new solution; after that a frame moves the dots and nothing else.
+  flowThrough(dtMs) {
+    const sim = this.sim, recs = this.thru;
+    const flows = this.showFlow && !this.is3d && sim.state !== 'stopped' ? sim.flows() : null;
+    if (flows !== this.thruOf) {
+      this.thruOf = flows;
+      for (const rec of recs.values()) rec.item = null;
+      if (flows) {
+        for (const it of flows.parts) this.thruRec(it.id, it.id, it);
+        for (const it of flows.strips) this.thruRec(`${it.bb}:${it.a}>${it.b}`, it.bb, it);
+      }
+      for (const [key, rec] of recs) {
+        if (rec.item) continue;
+        rec.el.remove();
+        recs.delete(key);
+      }
+    }
+    for (const rec of recs.values()) {
+      const p = rec.part, amps = rec.item.avg;
+      const turned = this.turned(p.id);
+      if (rec.x !== p.x || rec.y !== p.y || rec.rot !== p.rot || turned || rec.turned) {
+        rec.x = p.x; rec.y = p.y; rec.rot = p.rot; rec.turned = turned;
+        rec.el.setAttribute('transform', this.partTransform(p));
+      }
+      const show = Math.abs(amps) > 2e-5;
+      if (rec.show !== show) { rec.show = show; rec.el.style.display = show ? 'inline' : 'none'; }
+      if (show && sim.state === 'running') {
+        rec.off = (rec.off - Math.sign(amps) * dotSpeed(amps) * (dtMs / 1000)) % 14;
+        rec.el.style.strokeDashoffset = rec.off.toFixed(2);
+      }
+    }
+  }
+
+  // The path of one of those flows, kept from the last solution if it was there already.
+  thruRec(key, owner, item) {
+    const part = this.part(owner);
+    if (!part) return;
+    const pins = DEFS[part.type].pinMap, art = ART[part.type];
+    // a part may say which way the current takes through it; otherwise straight from pin to pin
+    const a = pins[item.bb ? item.a : item.from], b = pins[item.bb ? item.b : item.to];
+    if (!a || !b) return;
+    const d = (!item.bb && art.flow) || `M${a.x},${a.y} L${b.x},${b.y}`;
+    let rec = this.thru.get(key);
+    if (!rec) {
+      rec = { el: el('path', { class: 'flow' }), part: null, item: null, d: '', off: 0, show: false };
+      this.L.thru.appendChild(rec.el);
+      this.thru.set(key, rec);
+    }
+    if (d !== rec.d) { rec.d = d; rec.el.setAttribute('d', d); }
+    if (rec.part !== part) { rec.part = part; rec.x = NaN; }
+    rec.item = item;
+  }
+
+  // Takes all of them away. The next frame makes those again that still have a current.
+  dropThru() {
+    this.L.thru.textContent = '';
+    this.thru.clear();
+    this.thruOf = undefined;
+  }
+
   // Called every animation frame: only cheap, state-driven updates.
   frame(dtMs) {
     const sim = this.sim;
@@ -489,14 +559,13 @@ class Workbench {
       const show = this.showFlow && live && Math.abs(amps) > 2e-5;
       if (rec.show !== show) { rec.show = show; if (rec.flow) rec.flow.style.display = show ? 'inline' : 'none'; }
       if (show && rec.flow && sim.state === 'running') {
-        // dot speed grows with the logarithm of the current so µA and A both read well
-        const speed = Math.min(170, 14 + 58 * Math.log10(1 + Math.abs(amps) / 0.0005));
-        let off = (this.flowOff.get(id) || 0) - Math.sign(amps) * speed * (dtMs / 1000);
+        let off = (this.flowOff.get(id) || 0) - Math.sign(amps) * dotSpeed(amps) * (dtMs / 1000);
         off %= 14;
         this.flowOff.set(id, off);
         rec.flow.style.strokeDashoffset = off.toFixed(2);
       }
     }
+    this.flowThrough(dtMs);
     if (this.is3d) {
       try {
         this.v3.frame(dtMs);
@@ -1254,8 +1323,8 @@ class Workbench {
         break;
       }
       case 'act':
-        // a firm drag that starts on a control moves the part instead (except the knob and the stick)
-        if (g.act !== 'knob' && g.act !== 'stick' && g.act !== 'en' && g.act !== 'boot' && Math.hypot(dx, dy) > 12) {
+        // a firm drag that starts on a control moves the part instead (except those that are dragged themselves)
+        if (!['knob', 'stick', 'dial', 'screen', 'en', 'boot'].includes(g.act) && Math.hypot(dx, dy) > 12) {
           this.partAction(g.part, g.act, 'up', e, true);
           if (!this.selParts.has(g.part.id)) this.select({ parts: [g.part.id] });
           this.startDrag([...this.selParts], { clientX: g.sx, clientY: g.sy }, g.h);
@@ -1431,6 +1500,13 @@ class Workbench {
       case 'en': hold('en'); break;
       case 'boot': hold('boot'); break;
       case 'touch': hold('touching'); break;
+      case 'shake': hold('shaking'); break;
+      case 'tag':
+        // a card held to the RFID reader for as long as the mouse is down
+        hold('held');
+        if (phase === 'down' && !this.selParts.has(part.id)) this.select({ parts: [part.id] });
+        if (phase !== 'move' && this.opts.onProps) this.opts.onProps(part);
+        break;
       case 'motion':
         if (phase === 'down') this.setProp(part, 'motion', true, { commit: false });
         else if (phase === 'up') this.setProp(part, 'motion', false, { commit: false });
@@ -1477,7 +1553,53 @@ class Workbench {
         if (jx !== s.jx || jy !== s.jy) { s.jx = jx; s.jy = jy; this.sim.touch(); if (this.opts.onProps) this.opts.onProps(part); }
         break;
       }
-      default:
+      case 'dial': {
+        // The angle of the pointer around the knob, in the part's own frame. Every 18
+        // degrees it has gone is one click of the encoder.
+        const k3 = this.is3d ? this.v3.actInfo(part, 'dial') : null;
+        const kc = k3 || { x: 40, y: -103 };
+        const w = k3 ? this.v3.planePoint(e.clientX, e.clientY, k3.h) : this.toWorld(e.clientX, e.clientY);
+        const l = rotate(w.x - part.x, w.y - part.y, 360 - (part.rot || 0));
+        const deg = (Math.atan2(l.x - kc.x, -(l.y - kc.y)) * 180) / Math.PI;
+        if (phase === 'down') { if (!this.selParts.has(part.id)) this.select({ parts: [part.id] }); this.dial = { last: deg, sum: 0 }; return; }
+        if (phase === 'up' || !this.dial) { this.dial = null; return; }
+        this.dial.sum += ((deg - this.dial.last + 540) % 360) - 180;
+        this.dial.last = deg;
+        const clicks = Math.trunc(this.dial.sum / 18);
+        if (clicks) {
+          this.dial.sum -= clicks * 18;
+          s.queue = Math.max(-40, Math.min(40, (s.queue || 0) + clicks));
+          if (this.opts.onProps) this.opts.onProps(part);
+        }
+        break;
+      }
+      case 'screen': {
+        // where the pointer is on the picture of the display, in its pixels
+        const S = PG.art.TFT_SCREEN;
+        const k3 = this.is3d ? this.v3.actInfo(part, 'screen') : null;
+        let at = null;
+        if (phase !== 'up') {
+          const w = k3 ? this.v3.planePoint(e.clientX, e.clientY, k3.h) : this.toWorld(e.clientX, e.clientY);
+          const l = rotate(w.x - part.x, w.y - part.y, 360 - (part.rot || 0));
+          at = { x: Math.max(0, Math.min(S.w - 1, Math.round(l.x - S.x))), y: Math.max(0, Math.min(S.h - 1, Math.round(l.y - S.y))) };
+        }
+        if (phase === 'down' && !this.selParts.has(part.id)) this.select({ parts: [part.id] });
+        const was = s.touch;
+        s.touch = at;
+        // pressing and letting go move the T_IRQ pin; sliding the finger does not
+        if (!was !== !at) { this.sim.touch(); if (this.opts.onProps) this.opts.onProps(part); }
+        break;
+      }
+      default: {
+        // a key of the keypad: key0 at the top left to key15 at the bottom right
+        const key = /^key(\d+)$/.exec(act);
+        if (!key || phase === 'move') break;
+        const bit = 1 << Number(key[1]);
+        s.down = phase === 'down' ? (s.down || 0) | bit : (s.down || 0) & ~bit;
+        this.sim.touch();
+        if (phase === 'down' && !this.selParts.has(part.id)) this.select({ parts: [part.id] });
+        if (this.opts.onProps) this.opts.onProps(part);
+      }
     }
   }
 }
