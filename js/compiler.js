@@ -423,7 +423,7 @@ function evalArith(text) {
 /* Types                                                              */
 /* ------------------------------------------------------------------ */
 
-const QUALIFIERS = new Set(['const', 'static', 'volatile', 'extern', 'inline', 'constexpr', 'register', 'IRAM_ATTR', 'PROGMEM', 'RTC_DATA_ATTR', 'DRAM_ATTR', 'mutable']);
+const QUALIFIERS = new Set(['const', 'static', 'volatile', 'extern', 'inline', 'constexpr', 'register', 'IRAM_ATTR', 'ARDUINO_ISR_ATTR', 'PROGMEM', 'RTC_DATA_ATTR', 'DRAM_ATTR', 'mutable']);
 const BASE_WORDS = new Set(['void', 'bool', 'boolean', 'char', 'short', 'int', 'long', 'float', 'double', 'signed', 'unsigned',
   'byte', 'word', 'size_t', 'uint8_t', 'int8_t', 'uint16_t', 'int16_t', 'uint32_t', 'int32_t', 'uint64_t', 'int64_t', 'String', 'auto',
   'uint', 'ulong', 'time_t', 'IPAddress']);
@@ -477,14 +477,31 @@ const UNSUPPORTED_KEYWORDS = {
   delete: 'Dynamic allocation with delete is not supported in this simulator.',
 };
 
-const LIB_ENUMS = ['esp_sleep_wakeup_cause_t', 'gpio_num_t', 'esp_err_t', 'wl_status_t', 'wifi_band_t', 'wifi_band_mode_t', 'wifi_auth_mode_t',
-  'WiFiEvent_t', 'arduino_event_id_t', 'wifi_mode_t', 'wifi_power_t', 'wifi_interface_t', 'wifi_second_chan_t', 'esp_now_send_status_t', 'esp_mac_type_t', 'wifi_err_reason_t', 'KeyState', 'sdcard_type_t'];
+const LIB_ENUMS = ['sntp_sync_status_t', 'esp_sleep_wakeup_cause_t', 'gpio_num_t', 'esp_err_t', 'wl_status_t', 'wifi_band_t', 'wifi_band_mode_t', 'wifi_auth_mode_t',
+  'WiFiEvent_t', 'arduino_event_id_t', 'wifi_mode_t', 'wifi_power_t', 'wifi_interface_t', 'wifi_second_chan_t', 'esp_now_send_status_t', 'esp_mac_type_t', 'wifi_err_reason_t', 'KeyState', 'sdcard_type_t',
+  'eNotifyAction', 'eTaskState'];
 // what a callback gets handed, and what a sketch fills in itself (those can be declared)
-const LIB_STRUCTS = ['WiFiEventInfo_t', 'arduino_event_info_t', 'esp_now_recv_info_t', 'esp_now_recv_info', 'wifi_tx_info_t', 'esp_now_peer_info_t', 'sensors_event_t', 'TS_Point', 'decode_results', 'MIFARE_Key', 'MFRC522_Uid'];
-const DECLARABLE = new Set(['esp_now_peer_info_t', 'sensors_event_t', 'TS_Point', 'decode_results', 'MIFARE_Key']);
+const LIB_STRUCTS = ['WiFiEventInfo_t', 'arduino_event_info_t', 'esp_now_recv_info_t', 'esp_now_recv_info', 'wifi_tx_info_t', 'esp_now_peer_info_t', 'sensors_event_t', 'TS_Point', 'decode_results', 'MIFARE_Key', 'MFRC522_Uid', 'esp_task_wdt_config_t'];
+const DECLARABLE = new Set(['esp_now_peer_info_t', 'sensors_event_t', 'TS_Point', 'decode_results', 'MIFARE_Key', 'esp_task_wdt_config_t']);
 // names the libraries give to plain types. fixed: an array of that many, as in "DeviceAddress probe;"
 const LIB_TYPES = [['KeypadEvent', 'char'], ['DeviceAddress', { arr: 'u8', fixed: 8 }],
-  ['MFRC522_StatusCode', 'i32'], ['MFRC522_PICC_Type', 'i32'], ['MFRC522_PICC_Command', 'i32'], ['decode_type_t', 'i32'], ['IRData', 'unknown']];
+  ['MFRC522_StatusCode', 'i32'], ['MFRC522_PICC_Type', 'i32'], ['MFRC522_PICC_Command', 'i32'], ['decode_type_t', 'i32'], ['IRData', 'unknown'],
+  // FreeRTOS and the hardware timers: handles are values the sketch only hands on
+  ['TaskHandle_t', 'unknown'], ['QueueHandle_t', 'unknown'], ['SemaphoreHandle_t', 'unknown'], ['TimerHandle_t', 'unknown'],
+  ['TaskFunction_t', 'unknown'], ['portMUX_TYPE', 'unknown'], ['hw_timer_t', 'unknown'],
+  ['TickType_t', 'u32'], ['BaseType_t', 'i32'], ['UBaseType_t', 'u32']];
+// Of those, the ones that stand for a thing of a library. A variable of such a type holds
+// whatever it is given, a pointer to one is the same thing again, and without a value it is NULL.
+const HANDLE_TYPES = new Set(['TaskHandle_t', 'QueueHandle_t', 'SemaphoreHandle_t', 'TimerHandle_t', 'TaskFunction_t', 'portMUX_TYPE', 'hw_timer_t']);
+
+// Names that stand for a number which depends on the chip of the board.
+const CHIP_CONSTS = {
+  ARDUINO_RUNNING_CORE: (b) => (b.cpu.cores > 1 ? 1 : 0),
+  CONFIG_ARDUINO_RUNNING_CORE: (b) => (b.cpu.cores > 1 ? 1 : 0),
+  portNUM_PROCESSORS: (b) => b.cpu.cores,
+  configNUM_CORES: (b) => b.cpu.cores,
+  SOC_CPU_CORES_NUM: (b) => b.cpu.cores,
+};
 
 // A type that a library class keeps inside itself, as in MFRC522::MIFARE_Key key; The three
 // tokens become one, with the name the type has in the tables above.
@@ -492,6 +509,8 @@ function scopedTypes(tokens) {
   const out = [];
   for (let i = 0; i < tokens.length; i++) {
     const a = tokens[i], b = tokens[i + 1], c = tokens[i + 2];
+    // fs::File is the File of the SD card and of the file systems in the flash
+    if (a.t === 'id' && a.v === 'fs' && b && b.t === 'op' && b.v === '::' && c && c.t === 'id' && c.v === 'File') { out.push(c); i += 2; continue; }
     const types = a.t === 'id' && Object.prototype.hasOwnProperty.call(CLASSES, a.v) ? CLASSES[a.v].types : null;
     if (types && b && b.t === 'op' && b.v === '::' && c && c.t === 'id' && Object.prototype.hasOwnProperty.call(types, c.v)) {
       out.push({ ...a, v: types[c.v] });
@@ -562,10 +581,12 @@ class Parser {
     const start = this.tok;
     let isConst = false, isStatic = false, isRtc = false, isExtern = false, isInline = false;
     const words = [];
+    const written = [];           // the words of the type itself, for the debugger's list
     let cls = null, user = null;
     for (;;) {
       const t = this.tok;
       if (t.t !== 'id') break;
+      if (!QUALIFIERS.has(t.v) && !(cls || user)) written.push(t.v);
       if (QUALIFIERS.has(t.v)) {
         if (t.v === 'const' || t.v === 'constexpr') isConst = true;
         if (t.v === 'static') isStatic = true;
@@ -585,13 +606,14 @@ class Parser {
       }
       if (BASE_WORDS.has(t.v)) {
         // a second base word is only legal in combinations such as "unsigned long"
-        if (words.length && !this.combinable(words, t.v)) break;
+        if (words.length && !this.combinable(words, t.v)) { written.pop(); break; }
         words.push(t.v);
         this.p++;
         continue;
       }
       if (!words.length && this.isClassName(t.v)) { cls = CLASS_ALIASES[t.v] || t.v; this.p++; continue; }
       if (!words.length && this.userTypes.has(t.v)) { user = t.v; this.p++; continue; }
+      written.pop();              // not part of the type after all
       break;
     }
     let type;
@@ -599,7 +621,7 @@ class Parser {
     else if (user) type = this.userTypes.get(user);
     else if (!words.length) this.fail(`Expected a type but found ${this.describe(this.tok)}`, start);
     else type = this.combineWords(words, start);
-    return { type, isConst, isStatic, isRtc, isExtern, isInline, tok: start, struct: user && DECLARABLE.has(user) ? user : null };
+    return { type, isConst, isStatic, isRtc, isExtern, isInline, tok: start, struct: user && DECLARABLE.has(user) ? user : null, handle: !!user && HANDLE_TYPES.has(user), label: written.join(' ') };
   }
 
   combinable(words, w) {
@@ -626,10 +648,13 @@ class Parser {
   parsePointerSuffix(spec) {
     let type = spec.type;
     this.constSelf = spec.isConst;
+    this.stars = 0;               // how many * the declarator has, for the debugger's list
     while (this.isOp('*') || this.isOp('&')) {
       const t = this.next();
+      this.stars++;
       if (t.v === '&') this.fail('Reference parameters and variables (&) are not supported in this simulator. Return a value or use a global variable.', t);
-      if (type === 'char') type = 'String';            // char* is treated as text
+      if (spec.handle) { /* hw_timer_t *timer: the handle itself */ }
+      else if (type === 'char') type = 'String';            // char* is treated as text
       else if (type === 'String') type = { arr: 'String', ptr: true };
       else type = { arr: type, ptr: true };
       this.constSelf = false;
@@ -833,16 +858,18 @@ class Parser {
     while (!this.isOp(')')) {
       const spec = this.parseTypeSpec();
       let type = this.parsePointerSuffix(spec);
+      let label = writtenType(spec, this.stars, 0);
       let name = null, tok = this.tok;
       if (this.tok.t === 'id') name = this.next().v;
       while (this.eatOp('[')) {
         if (!this.isOp(']')) this.parseCond();
         this.expectOp(']');
         type = { arr: type, ptr: true };
+        if (label) label += '[]';
       }
       let def = null;
       if (this.eatOp('=')) def = this.parseAssign();
-      params.push({ type, name, def, tok });
+      params.push({ type, name, def, tok, label });
       if (!this.eatOp(',')) break;
     }
     this.expectOp(')', 'after the parameter list');
@@ -857,7 +884,7 @@ class Parser {
     const decls = [];
     let type = firstType, nameTok = firstName;
     for (;;) {
-      const d = { name: nameTok.v, tok: nameTok, type, dims: [], init: null, ctorArgs: null, constSelf: this.constSelf };
+      const d = { name: nameTok.v, tok: nameTok, type, dims: [], init: null, ctorArgs: null, constSelf: this.constSelf, stars: this.stars };
       while (this.eatOp('[')) {
         d.dims.push(this.isOp(']') ? null : this.parseCond());
         this.expectOp(']', 'to close the array size');
@@ -1128,8 +1155,14 @@ class Parser {
         this.next();
         return { kind: 'Update', op: t.v, prefix: true, arg: this.parseUnary(), tok: t };
       }
-      if (t.v === '&') { this.next(); return this.parseUnary(); }   // &Wire -> Wire
-      if (t.v === '*') this.fail('Pointer dereferencing (*) is not supported in this simulator. Use array indexing instead.');
+      if (t.v === '&') {
+        // &Wire -> Wire. addr: it was written as an address, which matters where a void * is expected
+        this.next();
+        const e = this.parseUnary();
+        e.addr = true;
+        return e;
+      }
+      if (t.v === '*') { this.next(); return { kind: 'Deref', arg: this.parseUnary(), tok: t }; }
       if (t.v === '(' && this.isCastAhead()) {
         this.next();
         const spec = this.parseTypeSpec();
@@ -1212,6 +1245,12 @@ class Parser {
           this.expectOp('(');
           const arg = this.parseExpr();
           this.expectOp(')');
+          // word(high, low) puts two bytes together
+          if (t.v === 'word' && arg.kind === 'Comma' && arg.exprs.length === 2) {
+            const part = (e) => ({ kind: 'Cast', type: 'u8', arg: e, tok: t });
+            const high = { kind: 'Binary', op: '<<', left: part(arg.exprs[0]), right: { kind: 'Num', v: 8, isFloat: false, tok: t }, tok: t };
+            return { kind: 'Cast', type: spec.type, arg: { kind: 'Binary', op: '|', left: high, right: part(arg.exprs[1]), tok: t }, tok: t };
+          }
           return { kind: 'Cast', type: spec.type, arg, tok: t };
         }
         if (BASE_WORDS.has(t.v) && t.v !== 'String') this.fail(`Unexpected type name "${t.v}" inside an expression`, t);
@@ -1253,10 +1292,25 @@ function distance(a, b) {
   return d[m][n];
 }
 
+// One variable for the debugger: [name, a function that reads it, its type, and the type as
+// the sketch wrote it where that reads differently].
+function varRow(name, v) {
+  const type = typeLabel(v.type);
+  const shown = v.label && v.label !== type ? ',' + JSON.stringify(v.label) : '';
+  return `[${JSON.stringify(name)},()=>${v.js},${JSON.stringify(type)}${shown}]`;
+}
+
 class Scope {
   constructor(parent) { this.parent = parent; this.vars = new Map(); }
   lookup(name) { for (let s = this; s; s = s.parent) { if (s.vars.has(name)) return s.vars.get(name); } return null; }
   names(out = []) { for (let s = this; s; s = s.parent) out.push(...s.vars.keys()); return out; }
+}
+
+// The type of a variable the way the sketch wrote it: "uint32_t", "char *", "TaskHandle_t",
+// "int[]". Null where the sketch left it to the compiler (auto).
+function writtenType(spec, stars, dims) {
+  if (!spec || !spec.label || spec.label === 'auto') return null;
+  return spec.label + (stars ? ' ' + '*'.repeat(stars) : '') + '[]'.repeat(dims || 0);
 }
 
 // How a declaration of a variable or a parameter is written: "int count", "char name[]".
@@ -1425,11 +1479,15 @@ class Gen {
     for (const sc of scopes) {
       for (const [name, v] of sc.vars) {
         if (!v.js || isCls(v.type)) continue;
-        rows.set(name, `[${JSON.stringify(name)},()=>${v.js},${JSON.stringify(typeLabel(v.type))}]`);
+        rows.set(name, varRow(name, v));
       }
     }
     const fn = this.curFunc ? JSON.stringify(this.curFunc.name) : 'null';
-    return `rt.L=${line};if(rt.bp&&rt.brk(()=>[${[...rows.values()].join(',')}],${fn}))yield;`;
+    // a breakpoint stops at the first statement of its line and not again at the others
+    const later = line === this.atLine && this.curFunc === this.atFunc ? ',1' : '';
+    this.atLine = line;
+    this.atFunc = this.curFunc;
+    return `rt.L=${line};if(rt.bp&&rt.brk(()=>[${[...rows.values()].join(',')}],${fn}${later}))yield;`;
   }
 
   // The global variables and static locals, for the debugger: [name, read, type].
@@ -1439,10 +1497,21 @@ class Gen {
     const file = this.unit.index ? this.unit.file : '';
     for (const [name, v] of this.globals.vars) {
       if (!v.js || v.ext || v.isConst || v.isArrayConst || isCls(v.type)) continue;
-      rows.push(`[${JSON.stringify(file ? `${name} (${file})` : name)},()=>${v.js},${JSON.stringify(typeLabel(v.type))}]`);
+      rows.push(varRow(file ? `${name} (${file})` : name, v));
     }
     for (const v of this.staticVars) {
-      rows.push(`[${JSON.stringify(`${v.name} (static in ${v.fn}${file ? ', ' + file : ''})`)},()=>${v.js},${JSON.stringify(typeLabel(v.type))}]`);
+      rows.push(varRow(`${v.name} (static in ${v.fn}${file ? ', ' + file : ''})`, v));
+    }
+    return rows;
+  }
+
+  // The constants of the unit, which the list above leaves out: the conditions of
+  // breakpoints and the watch expressions of the debugger may name them.
+  constRows() {
+    const rows = [];
+    for (const [name, v] of this.globals.vars) {
+      if (!v.js || v.ext || isCls(v.type) || !(v.isConst || v.isArrayConst)) continue;
+      rows.push(varRow(name, v));
     }
     return rows;
   }
@@ -1610,7 +1679,7 @@ class Gen {
       if (!p.name) { params.push('$_' + (this.link.uid++)); continue; }
       if (scope.vars.has(p.name)) this.fail(`Two parameters are both called "${p.name}"`, p.tok);
       const js = '$' + p.name;
-      scope.vars.set(p.name, { type: p.type, js, isConst: false });
+      scope.vars.set(p.name, { type: p.type, js, isConst: false, label: p.label });
       if (p.def) {
         const saved = this.scope; this.scope = this.globals;
         params.push(`${js}=${this.coerce(this.expr(p.def), p.type)}`);
@@ -1707,7 +1776,8 @@ class Gen {
       } else if (isArr(base) && base.ptr) {
         // pointer used as array reference, e.g. const char* names[] handled above; int* p = arr;
         type = base;
-        init = d.init ? this.expr(d.init).code : 'null';
+        const e = d.init ? this.expr(d.init) : null;
+        init = e ? this.addrOf(d.init, e, base) || e.code : 'null';
       } else if (d.ctorArgs) {
         if (isCls(base)) init = this.construct(base.cls, d.ctorArgs, tok);
         else if (base === 'String' && d.ctorArgs.length === 4) init = `rt.ip4(${d.ctorArgs.map((a) => this.expr(a).code).join(',')})`;       // IPAddress ip(192, 168, 4, 1);
@@ -1728,7 +1798,7 @@ class Gen {
           init = this.expr(d.init).code;
         } else {
           const e = this.expr(d.init);
-          if (base === 'unknown') type = e.type === 'void' ? 'unknown' : e.type;   // auto
+          if (base === 'unknown' && !node.spec.handle) type = e.type === 'void' ? 'unknown' : e.type;   // auto
           init = this.coerce(e, type, d.init.tok || tok);
         }
       } else {
@@ -1742,12 +1812,12 @@ class Gen {
         this.rtcVars.push(js);
       }
 
-      const info = { type, js, isConst: node.spec.isConst && !isArr(type) && !isCls(type), isArrayConst: node.spec.isConst };
+      const info = { type, js, isConst: node.spec.isConst && !isArr(type) && !isCls(type), isArrayConst: node.spec.isConst, label: writtenType(node.spec, d.stars, d.dims.length) };
       if (isStatic) {
         // hoisted: initialised once when the program starts
         this.statics.push(`let ${js}=${init};`);
         this.declare(d.name, info, tok);
-        if (!isCls(type) && !info.isConst) this.staticVars.push({ name: d.name, js, type, fn: this.curFunc ? this.curFunc.name : '' });
+        if (!isCls(type) && !info.isConst) this.staticVars.push({ name: d.name, js, type, label: info.label, fn: this.curFunc ? this.curFunc.name : '' });
       } else {
         this.declare(d.name, info, tok);
         out.push(`let ${js}=${init};`);
@@ -2025,8 +2095,11 @@ class Gen {
         if (a.type !== b.type) type = (isInt(a.type) || isFloat(a.type)) && (isInt(b.type) || isFloat(b.type)) ? arithType(a.type, b.type) : (a.type === 'String' || b.type === 'String' ? 'String' : 'unknown');
         return { code: `(${this.cond(node.test)}?${a.code}:${b.code})`, type };
       }
+      case 'Deref': { const t = this.deref(node); return { code: t.code, type: t.type }; }
       case 'Cast': {
-        const e = this.expr(node.arg);
+        let e = this.expr(node.arg);
+        // a void * holds what was handed over in place of an address: (int) and (char *) take it out again
+        if (isArr(e.type) && e.type.arr === 'void' && !isArr(node.type)) e = { code: `rt.unbox(${e.code})`, type: 'unknown' };
         if (node.type === 'void') return { code: `void(${e.code})`, type: 'void' };
         if (node.type === 'float') return { code: e.type === 'String' ? `rt.num(${e.code})` : `(+(${e.code}))`, type: 'float' };
         if (isInt(node.type)) {
@@ -2098,6 +2171,7 @@ class Gen {
       this.fail(`${name} does not exist on the ${board.name}. ${pinNameHelp(name, board)}`, node.tok);
     }
     if (name in CONSTS) return { code: String(CONSTS[name]), type: 'i32', isLiteral: true, value: CONSTS[name] };
+    if (Object.prototype.hasOwnProperty.call(CHIP_CONSTS, name)) { const v = CHIP_CONSTS[name](this.board); return { code: String(v), type: 'i32', isLiteral: true, value: v }; }
     if (name in FLOAT_CONSTS) return { code: String(FLOAT_CONSTS[name]), type: 'float' };
     if (name in OBJECTS) {
       // Serial1 and Serial2 only where the chip has that many serial ports
@@ -2173,7 +2247,19 @@ class Gen {
       const type = this.fieldType(o.type, n);
       return { code: `${o.code}.${n.name}`, type, simple: false, typed: false };
     }
+    if (n.kind === 'Deref') { const t = this.deref(n); return { code: t.code, type: t.type, simple: false, typed: false }; }
     this.fail('The left side of this assignment is not something that can store a value', n.tok || node.tok);
+    return null;
+  }
+
+  // *p, to read or to assign to. A pointer here is what stands for the thing it points at:
+  // the box around a variable that went over as &variable, an array, a struct.
+  deref(node) {
+    const e = this.expr(node.arg);
+    if (e.type === 'String') return { code: `rt.chr(${e.code},0)`, type: 'char' };
+    if (isArr(e.type) && e.type.arr === 'void') this.fail('A void * has to be cast before * can follow it, for example *(int *) pointer', node.tok);
+    if (isArr(e.type) || e.type === 'unknown') return { code: `rt.ptr(${e.code}).v`, type: isArr(e.type) ? e.type.arr : 'unknown' };
+    this.fail(`* in front of a value follows a pointer, but this is ${isCls(e.type) || isStruct(e.type) ? 'a ' : 'a value of type '}${typeLabel(e.type)}`, node.tok);
     return null;
   }
 
@@ -2197,6 +2283,12 @@ class Gen {
     return this.binOp(node, this.expr(node.left), this.expr(node.right));
   }
 
+  // Unsigned 32-bit arithmetic wraps around, which is what makes "millis() - last" work
+  // across the moment the counter starts again at 0.
+  wrapU32(code, type) {
+    return { code: type === 'u32' ? `(${code}>>>0)` : code, type };
+  }
+
   // The typing rules for one binary operator, on already generated operands.
   binOp(node, a, b) {
     const op = node.op;
@@ -2207,9 +2299,15 @@ class Gen {
         if (a.type === 'String' || b.type === 'String') {
           return { code: `(${this.wrap({ code: this.toStr(a) })}+${this.wrap({ code: this.toStr(b) })})`, type: 'String' };
         }
-        return { code: `(${A}+${B})`, type: arithType(a.type, b.type) };
-      case '-': case '*':
-        return { code: `(${A}${op}${B})`, type: arithType(a.type, b.type) };
+        return this.wrapU32(`(${A}+${B})`, arithType(a.type, b.type));
+      case '-':
+        return this.wrapU32(`(${A}-${B})`, arithType(a.type, b.type));
+      case '*': {
+        const type = arithType(a.type, b.type);
+        // the product of two 32-bit numbers has more digits than a JavaScript number keeps
+        if (type === 'u32') return { code: `(Math.imul(${A},${B})>>>0)`, type };
+        return { code: `(${A}*${B})`, type };
+      }
       case '/':
         if (isInt(a.type) && isInt(b.type)) {
           if (b.isLiteral && b.value === 0) this.fail('Division by zero', node.tok);
@@ -2262,7 +2360,7 @@ class Gen {
       if (isArr(t.type) && !t.type.ptr && r.type === 'String' && t.simple) {
         return { code: `rt.strcpy(${t.code},${r.code})`, type: t.type };
       }
-      return { code: `${discard ? '' : '('}${t.code}=${this.coerce(r, t.type, node.tok)}${discard ? '' : ')'}`, type: t.type };
+      return { code: `${discard ? '' : '('}${t.code}=${this.addrOf(node.right, r, t.type) || this.coerce(r, t.type, node.tok)}${discard ? '' : ')'}`, type: t.type };
     }
 
     const bop = op.slice(0, -1);
@@ -2332,6 +2430,29 @@ class Gen {
     return `{v:${x.code},k:${kind}}`;
   }
 
+  // &variable where a pointer is wanted: the box around the variable, so that *pointer
+  // reads and changes the variable itself. Arrays, structs and objects stand for themselves.
+  addrOf(node, x, to) {
+    if (!isArr(to) || !to.ptr) return null;
+    let n = node;
+    while (n.kind === 'Paren' || n.kind === 'Cast') n = n.kind === 'Paren' ? n.expr : n.arg;
+    if (!n.addr) return null;
+    if (n.kind === 'Index' && n.index.kind === 'Num' && n.index.v === 0 && isArr(this.expr(n.obj).type)) return this.expr(n.obj).code;     // &array[0] is the array
+    const e = n === node ? x : this.expr(n);
+    if (typeof e.type !== 'string' || e.type === 'String' || e.type === 'fn' || e.type === 'void') return null;
+    return this.refArg(node, x);
+  }
+
+  // An argument that is a void *, as the parameter of a task: &variable goes over as the
+  // variable itself, to be read and changed there; anything else goes over as its value,
+  // which is what (void *) 5 means.
+  ptrArg(node, x) {
+    let n = node;
+    while (n.kind === 'Paren' || n.kind === 'Cast') n = n.kind === 'Paren' ? n.expr : n.arg;
+    if (n.addr) return this.refArg(node, x);
+    return n === node ? x.code : this.expr(n).code;
+  }
+
   // Arguments for print()/println(): chars print as characters, floats get 2 decimals.
   printArgs(node, args) {
     if (!args.length) return '';
@@ -2366,7 +2487,7 @@ class Gen {
         const want = fn.params.map((p) => `${typeLabel(p.type)}${p.name ? ' ' + p.name : ''}`).join(', ');
         this.fail(`${name}() takes ${fn.params.length === required ? required : required + ' to ' + fn.params.length} argument${fn.params.length === 1 ? '' : 's'} (${want || 'none'}), but this call passes ${node.args.length}`, tok);
       }
-      const a = node.args.map((n, i) => this.coerce(this.expr(n), fn.params[i].type, n.tok || tok));
+      const a = node.args.map((n, i) => { const x = this.expr(n); return this.addrOf(n, x, fn.params[i].type) || this.coerce(x, fn.params[i].type, n.tok || tok); });
       // the default values are filled in where the call is: the function itself may be in
       // another file, which never saw the prototype that holds them
       if (a.length < fn.params.length) {
@@ -2404,7 +2525,7 @@ class Gen {
       for (const x of a) if (x.type === 'void') this.fail(`An argument of ${name}() is a function that returns nothing (void)`, tok);
       let type = spec.ret;
       if (type === 'num') type = a.some((x) => x.type === 'float') ? 'float' : a.some((x) => x.type === 'unknown') ? 'unknown' : 'i32';
-      const codes = a.map((x, i) => (spec.ref && spec.ref.includes(i) ? this.refArg(node.args[i], x) : x.code));
+      const codes = a.map((x, i) => (spec.ref && spec.ref.includes(i) ? this.refArg(node.args[i], x) : spec.ptr && spec.ptr.includes(i) ? this.ptrArg(node.args[i], x) : x.code));
       this.checkBuiltinArgs(name, node, a);
       const callCode = `F.${name}(${codes.join(',')})`;
       return { code: spec.gen ? `(yield* ${callCode})` : callCode, type };
@@ -2426,6 +2547,13 @@ class Gen {
     }
     if (name === 'attachInterrupt' && a[1] && a[1].type !== 'fn') {
       this.fail('The second argument of attachInterrupt() must be the name of a function, without parentheses', node.args[1].tok || node.tok);
+    }
+    // the functions that take the name of a function of the sketch, and where
+    const fnArg = { xTaskCreate: 0, xTaskCreatePinnedToCore: 0, timerAttachInterrupt: 1, timerAttachInterruptArg: 1, xTimerCreate: 4 };
+    if (name in fnArg) {
+      const k = fnArg[name], want = { xTaskCreate: 6, xTaskCreatePinnedToCore: 7, xTimerCreate: 5 }[name];
+      if (want && a.length !== want) this.fail(`${name}() takes ${want} arguments: ${FUNCS[name].sig}. This call passes ${a.length}.`, node.tok);
+      if (a[k] && a[k].type !== 'fn') this.fail(`Argument ${k + 1} of ${name}() must be the name of a function, without parentheses`, node.args[k].tok || node.tok);
     }
     if ((name === 'delay') && a[0] && a[0].isLiteral && a[0].value < 0) this.fail('delay() cannot wait a negative time', node.tok);
   }
@@ -2505,12 +2633,15 @@ function pinNameHelp(name, board) {
 const KNOWN_HEADERS = new Set([
   'Arduino.h', 'Wire.h', 'SPI.h', 'WiFi.h', 'ESP32Servo.h', 'Servo.h', 'DHT.h', 'DHT_U.h', 'Adafruit_Sensor.h',
   'Adafruit_NeoPixel.h', 'LiquidCrystal_I2C.h', 'Adafruit_GFX.h', 'Adafruit_SSD1306.h', 'pitches.h',
-  'Adafruit_ILI9341.h', 'XPT2046_Touchscreen.h', 'Adafruit_MPU6050.h', 'Adafruit_BME280.h', 'RTClib.h',
+  'Adafruit_ILI9341.h', 'XPT2046_Touchscreen.h', 'Adafruit_MPU6050.h', 'Adafruit_BME280.h', 'PCF8574.h', 'Adafruit_ADS1X15.h', 'RTClib.h',
   'Keypad.h', 'Key.h', 'TM1637Display.h', 'Stepper.h', 'AccelStepper.h', 'OneWire.h', 'DallasTemperature.h', 'SD.h', 'FS.h',
-  'LedControl.h', 'IRremote.h', 'IRremote.hpp', 'MFRC522.h',
+  'EEPROM.h', 'LittleFS.h', 'SPIFFS.h',
+  'LedControl.h', 'IRremote.h', 'IRremote.hpp', 'MFRC522.h', 'TinyGPS++.h', 'TinyGPSPlus.h',
   'Preferences.h', 'Ticker.h', 'WebServer.h', 'esp_sleep.h', 'driver/rtc_io.h', 'RF24.h', 'nRF24L01.h', 'printf.h',
   'WiFiUdp.h', 'WiFiUDP.h', 'WiFiClient.h', 'WiFiServer.h', 'WiFiAP.h', 'HTTPClient.h', 'NetworkClient.h', 'NetworkServer.h', 'NetworkUdp.h',
   'esp_now.h', 'esp_wifi.h', 'esp_mac.h',
+  'freertos/FreeRTOS.h', 'freertos/task.h', 'freertos/queue.h', 'freertos/semphr.h', 'freertos/timers.h', 'esp_task_wdt.h', 'esp32-hal-timer.h',
+  'time.h', 'sys/time.h', 'esp_sntp.h', 'sntp.h', 'lwip/apps/sntp.h', 'NTPClient.h', 'PubSubClient.h',
   'math.h', 'stdio.h', 'stdlib.h', 'string.h', 'stdint.h', 'esp32-hal-ledc.h', 'driver/ledc.h', 'driver/adc.h', 'driver/dac.h',
 ]);
 
@@ -2536,6 +2667,32 @@ function compile(source, board) {
   }
 }
 
+// <time.h>: its struct tm and struct timeval. A sketch that uses one of the types gets
+// it as if it had written the struct itself, so the fields are whole numbers and
+// sizeof() is right.
+const TIME_STRUCTS = {
+  tm: 'struct tm { int tm_sec; int tm_min; int tm_hour; int tm_mday; int tm_mon; int tm_year; int tm_wday; int tm_yday; int tm_isdst; };',
+  timeval: 'struct timeval { time_t tv_sec; long tv_usec; };',
+};
+function usesStruct(tokens, name) {
+  const starts = new Set([';', '{', '}', '(', ',']);
+  const isWord = (t) => t && t.t === 'id';
+  let used = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.t !== 'id' || t.v !== name) continue;
+    const prev = tokens[i - 1], next = tokens[i + 1], after = tokens[i + 2];
+    if (!next) continue;
+    if (next.t === 'op' && next.v === '{') return false;                              // the sketch defines its own
+    if (isWord(prev) && prev.v === 'struct') { used = true; continue; }              // struct tm timeinfo;
+    if (isWord(prev) && !QUALIFIERS.has(prev.v)) return false;                       // TM1637Display tm(2, 3): a variable of that name
+    if (isWord(next)) used = true;                                                   // tm timeinfo;
+    // tm *now = localtime(&t);  at the start of a statement or of a parameter
+    else if (next.t === 'op' && next.v === '*' && isWord(after) && (!prev || (prev.t === 'op' && starts.has(prev.v)) || isWord(prev))) used = true;
+  }
+  return used;
+}
+
 function build(files, board) {
   // The units: the sketch with all its .ino files (the Arduino IDE joins them in
   // alphabetical order behind the first), then every .cpp and .c file as one of its own.
@@ -2557,12 +2714,16 @@ function build(files, board) {
       return e;
     };
     u.run = (fn) => { try { return fn(); } catch (e) { throw again(e); } };
-    const { tokens, includes, used, counts } = tokenize(files, u.roots, u.isC);
+    const { tokens, includes, used, counts, macros } = tokenize(files, u.roots, u.isC);
+    u.macros = macros;
     u.includes = includes;
     u.counts = counts;
     for (const fi of used) read.add(fi);
     // any header of the core or of a library brings Arduino.h with it
     u.arduino = includes.some((inc) => KNOWN_HEADERS.has(inc.name) && !C_HEADERS.has(inc.name));
+    for (const [name, text] of Object.entries(TIME_STRUCTS)) {
+      if (usesStruct(tokens, name)) tokens.unshift(...lexRaw(text, tokens.length ? tokens[0].line : 1).filter((t) => t.t !== 'eof'));
+    }
     u.gen = new Gen(u.run(() => new Parser(tokens).parseProgram()), u, link, board);
   }
   for (const u of units) u.run(() => u.gen.collect());
@@ -2597,12 +2758,35 @@ function build(files, board) {
     ...order.flatMap((g) => [...g.body, ...g.statics]),
     ...order.flatMap((g) => g.funcCode),
     `rt.vars=()=>[${[units[0].gen, ...order.slice(0, -1)].flatMap((g) => g.varRows()).join(',')}];`,
+    `rt.consts=()=>[${[units[0].gen, ...order.slice(0, -1)].flatMap((g) => g.constRows()).join(',')}];`,
     `rt.rtcSave=()=>({${rtc.map((v) => `${JSON.stringify(v)}:${v}`).join(',')}});`,
     `return {setup:${link.funcs.get('setup').sig.js},loop:${link.funcs.get('loop').sig.js}};`,
     '};',
   ].join('\n');
-  return { js, warnings, includes, usedClasses: [...link.usedClasses], lines: [...link.stmtLines].sort((a, b) => a - b), files: files.map((f) => f.name) };
+  // the #define names of the sketch, for the expressions of the debugger; the sketch itself goes first
+  const macros = new Map();
+  for (const u of units) for (const [name, toks] of u.macros || []) if (!macros.has(name)) macros.set(name, toks);
+  return { js, warnings, includes, usedClasses: [...link.usedClasses], lines: [...link.stmtLines].sort((a, b) => a - b), files: files.map((f) => f.name), macros };
 }
 
-PG.compiler = { CompileError, tokenize, compile, locate, fileKind, isLibraryHeader: (name) => KNOWN_HEADERS.has(name), FILE_STEP, MAIN_FILE };
+// One expression in the language of a sketch, as the debugger takes it for the condition of
+// a breakpoint or for its watch list: text -> syntax tree. macros: the #define names of
+// the running sketch (Map name -> tokens), replaced as in the sketch. Throws a CompileError.
+function parseExpression(text, macros) {
+  const raw = lexRaw(String(text), 1);
+  const toks = [];
+  const put = (tok, depth) => {
+    if (tok.t === 'id' && macros && macros.has(tok.v) && depth < 20) for (const m of macros.get(tok.v)) put({ ...m, line: 1, col: tok.col }, depth + 1);
+    else toks.push(tok);
+  };
+  for (const t of raw) put(t, 0);
+  if (!toks.length) throw new CompileError('There is nothing to work out here', 1, 1);
+  toks.push({ t: 'eof', v: '<end>', what: 'the end of the expression', line: 1, col: String(text).length + 1 });
+  const parser = new Parser(toks);
+  const tree = parser.parseExpr();
+  if (parser.tok.t !== 'eof') parser.fail(`Unexpected ${parser.describe(parser.tok)} after the expression`);
+  return tree;
+}
+
+PG.compiler = { CompileError, tokenize, compile, parseExpression, locate, fileKind, isLibraryHeader: (name) => KNOWN_HEADERS.has(name), FILE_STEP, MAIN_FILE };
 })(globalThis.PG = globalThis.PG || {});

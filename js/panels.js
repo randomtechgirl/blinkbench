@@ -136,8 +136,13 @@ function renderInspectPart(part, label) {
       </div>
     </div>
     <div id="inspect-live" class="live"></div>`;
+  if (def.note) {
+    // the words of a note are written here; main.js hands every change to the bench
+    const spec = def.props.text;
+    html += `<label class="note-edit"><span>Text</span><textarea id="note-text" rows="7" maxlength="${spec.max}" spellcheck="false" autocomplete="off">${esc(part.props.text === undefined ? '' : part.props.text)}</textarea></label>`;
+  }
   if (part.type === 'sdcard') html += '<div id="inspect-card"></div>';
-  if (def.board) html += boardFacts(def.board);
+  if (def.board) html += boardFacts(def.board) + '<div id="inspect-card"></div>';
   if (doc.what) html += `<h4>What it is</h4>${doc.what.map((p) => `<p>${esc(p)}</p>`).join('')}`;
   if (doc.wiring) {
     html += `<h4>How to connect it</h4><table class="kv"><tbody>${doc.wiring.map(([a, b]) => `<tr><th>${esc(a)}</th><td>${esc(b)}</td></tr>`).join('')}</tbody></table>`;
@@ -173,10 +178,18 @@ const fileSize = (n) => (n < 2000 ? `${n} byte${n === 1 ? '' : 's'}` : n < 2e6 ?
 
 // What is on the card of an SD module, with what can be done to it. It is there whether a
 // sketch runs or not. fs: the card's CardFs or null; kept: whether it is saved with the bench.
-function renderCard(part, fs, kept) {
+// w: the words, which differ for the files in the flash of a board (renderFlash).
+const CARD_WORDS = {
+  title: 'On the card', lead: '',
+  empty: 'The card is empty. A sketch makes files on it with SD.open(); Add files puts files from this computer on it.',
+  add: 'Put files from this computer on the card', zip: 'All files of the card in one .zip archive', clear: 'Empty the card', clearAlways: false,
+  kept: 'The card is kept with the bench: it is still there after the page is reloaded, and it travels with Share.',
+  left: 'The card holds more than is kept with the bench (256 KB), so after the page is reloaded it is empty, and Share leaves it out. Save the files you need.',
+};
+function renderCard(part, fs, kept, w = CARD_WORDS) {
   const list = fs ? [...fs.files].filter(([k]) => k !== '/') : [];
   const SHOWN = 60;
-  let html = `<h4>On the card</h4>`;
+  let html = `<h4>${w.title}</h4>${w.lead}`;
   if (list.length) {
     html += `<table class="kv card-files"><tbody>${list.slice(0, SHOWN).map(([k, e]) => `<tr><th><code>${esc(k)}${e.dir ? '/' : ''}</code></th><td>${e.dir
       ? '<span class="dim">folder</span>'
@@ -188,13 +201,44 @@ function renderCard(part, fs, kept) {
       const tail = last.data.slice(-240).map((c) => (c === 10 || (c >= 32 && c < 127) ? String.fromCharCode(c) : c === 13 ? '' : '·')).join('');
       html += `<p class="card-tail">The end of <code>${esc(fs.last)}</code>, which was written last:</p><pre class="file-tail">${esc(tail)}</pre>`;
     }
-  } else html += '<p class="dim">The card is empty. A sketch makes files on it with SD.open(); Add files puts files from this computer on it.</p>';
-  html += `<div class="row"><button class="btn small" data-card-add title="Put files from this computer on the card">Add files…</button>${list.some(([, e]) => !e.dir)
-    ? '<button class="btn small" data-card-zip title="All files of the card in one .zip archive">Save all as .zip</button>' : ''}${list.length
-    ? '<button class="btn small" data-card-clear>Empty the card</button>' : ''}</div>`;
-  if (list.length) html += kept
-    ? '<p class="dim">The card is kept with the bench: it is still there after the page is reloaded, and it travels with Share.</p>'
-    : '<p class="dim">The card holds more than is kept with the bench (256 KB), so after the page is reloaded it is empty, and Share leaves it out. Save the files you need.</p>';
+  } else html += `<p class="dim">${w.empty}</p>`;
+  html += `<div class="row"><button class="btn small" data-card-add title="${w.add}">Add files…</button>${list.some(([, e]) => !e.dir)
+    ? `<button class="btn small" data-card-zip title="${w.zip}">Save all as .zip</button>` : ''}${list.length || w.clearAlways
+    ? `<button class="btn small" data-card-clear>${w.clear}</button>` : ''}</div>`;
+  if (list.length) html += `<p class="dim">${kept ? w.kept : w.left}</p>`;
+  return html;
+}
+
+// What a board keeps in its flash besides the sketch: the block of the EEPROM library and
+// the files of LittleFS or SPIFFS. Like the card it is there whether a sketch runs or not.
+// view: { eeprom: what flash.js says about the block or null, fs, kind, prefs: how many values Preferences holds }
+function renderFlash(part, view, kept) {
+  let html = '';
+  const ee = view.eeprom;
+  if (ee) {
+    const hex = Array.from(ee.bytes.subarray(0, 16), (b) => b.toString(16).padStart(2, '0')).join(' ');
+    html += `<h4>EEPROM</h4><table class="kv"><tbody>
+      <tr><th>Size</th><td><b class="num">${ee.size}</b> bytes${ee.open ? '' : ' <span class="dim">as they were last committed</span>'}</td></tr>
+      ${ee.open ? `<tr><th>State</th><td>${ee.unsaved
+    ? '<span class="chip warn">not committed</span> <span class="dim">the changes are in the memory only, until EEPROM.commit()</span>'
+    : '<span class="chip ok">committed</span>'}</td></tr>` : ''}
+      <tr><th>Bytes</th><td><span class="num">${hex}</span>${ee.size > 16 ? ' <span class="dim">and so on</span>' : ''}</td></tr>
+    </tbody></table>`;
+  }
+  const lib = view.kind === 'spiffs' ? 'SPIFFS' : 'LittleFS';
+  const lead = !view.fs ? ''
+    : view.kind ? `<p class="dim">The data partition is formatted as ${lib}${view.kind === 'spiffs' ? ', which has no folders' : ''}.</p>`
+      : '<p class="dim">No sketch has mounted these files yet. They are there for LittleFS or SPIFFS, whichever the sketch begins with.</p>';
+  html += renderCard(part, view.fs, kept, {
+    title: 'Files in the flash', lead,
+    empty: view.fs
+      ? `There are no files. A sketch makes them with ${lib}.open(); Add files puts files from this computer there, as the data upload of the Arduino IDE does.`
+      : 'The data partition is not formatted, as on a board that is new: LittleFS.begin(true) formats it. Add files puts files from this computer there, as the data upload of the Arduino IDE does.',
+    add: 'Put files from this computer into the flash of the board', zip: 'All files of the flash in one .zip archive',
+    clear: 'Erase the flash', clearAlways: !!(view.fs || ee || view.prefs),
+    kept: 'The flash is kept with the bench: it is still there after the page is reloaded, and it travels with Share.',
+    left: 'The files take more than is kept with the bench (256 KB), so after the page is reloaded they are gone, and Share leaves them out. Save the ones you need. The EEPROM and the values of Preferences are kept.',
+  });
   return html;
 }
 
@@ -262,6 +306,16 @@ function readout(part, s, sim) {
       break;
     }
     case 'ldr': rows.push(['Light', `<b class="num">${part.props.light} %</b>`], ['Resistance now', `<b class="num">${formatOhms(Math.round(s.ohms || 0))}</b>`]); break;
+    case 'ntc': rows.push(['Temperature', `<b class="num">${Number(part.props.temperature).toFixed(1)} °C</b>`], ['Resistance now', `<b class="num">${formatOhms(Math.round(s.ohms || 0))}</b>`]); break;
+    case 'soil': {
+      rows.push(['Power', state(!!s.powered, 'ok', 'off')]);
+      rows.push(['Moisture', `<b class="num">${Math.round(part.props.moisture)} %</b>`]);
+      const out = drop('AOUT', 'GND');
+      if (s.powered && out !== null) rows.push(['AOUT', `<b class="num">${formatVolts(out)}</b> <span class="dim">lower means wetter</span>`]);
+      break;
+    }
+    case 'reed': rows.push(['Magnet', `<b>${Number(part.props.pos) ? 'near' : 'away'}</b>`], ['Contact', state(typeof s.closed === 'boolean' ? s.closed : Number(part.props.pos) === 1, 'closed', 'open')]); break;
+    case 'tilt': rows.push(['Position', `<b>${Number(part.props.pos) ? 'tipped over' : 'upright'}</b>`], ['Contact', state(typeof s.closed === 'boolean' ? s.closed : Number(part.props.pos) !== 1, 'closed', 'open')]); break;
     case 'buzzer': rows.push(['Sound', s.freq > 0 && s.vol > 0.02 ? `<b class="num">${Math.round(s.freq)} Hz</b>` : '<span class="dim">silent</span>']); break;
     case 'servo':
       rows.push(['Power', state(!!s.powered, 'ok', 'needs 5 V')]);
@@ -283,10 +337,20 @@ function readout(part, s, sim) {
       break;
     case 'touch': rows.push(['Finger', state(!!s.touching, 'touching', 'away')]); break;
     case 'neopixel':
+    case 'strip':
+    case 'neomatrix':
       rows.push(['Power', state(!!s.powered, 'ok', 'off')]);
       if (s.powered) rows.push(['Supply current', `<b class="num">${formatAmps(s.amps || 0)}</b> <span class="dim">up to 60 mA for each LED at full white</span>`]);
-      rows.push(['Data from', s.src ? `<b>${esc(s.src.name)}</b>` : '<span class="dim">no GPIO connected</span>']);
+      rows.push(['Data from', s.src ? `<b>${esc(s.src.name)}</b>`
+        : s.up ? `<b>DOUT of ${esc(sim.label(s.up))}</b>${s.skip ? ` <span class="dim">the first LED here is pixel ${s.skip} of the sketch</span>` : ''}`
+        : '<span class="dim">no GPIO connected</span>']);
       break;
+    case 'mic': {
+      rows.push(['Power', state(!!s.powered, 'ok', 'off')]);
+      rows.push(['Sound', `<b class="num">${Math.round((s.loud || 0) * 100)} %</b>${s.clap ? ' <span class="chip warn">clap</span>' : ''}`]);
+      rows.push(['DO', s.powered ? state(!!s.out, 'HIGH: loud', 'LOW') + ` <span class="dim">switches at ${Math.round(part.props.threshold)} %</span>` : '<span class="dim">off</span>']);
+      break;
+    }
     case 'lcd1602':
     case 'oled': {
       rows.push(['Power', state(!!s.powered, 'ok', part.type === 'oled' ? 'off' : 'needs 5 V')]);
@@ -370,6 +434,30 @@ function readout(part, s, sim) {
         rows.push(['Shifted in', `<b class="num">${bits(s.sr)}</b> <span class="dim">${s.reset ? 'held at zero: MR is not HIGH' : s.sr === s.out ? 'the same as the outputs' : 'reaches the outputs at the next rising edge of STCP'}</span>`]);
         rows.push(['Q7S', `<b class="num">${s.q7s ? 'HIGH' : 'LOW'}</b>`]);
         if (s.amps > 0.0005) rows.push(['Output current', `<b class="num">${formatAmps(s.amps)}</b> <span class="dim">of 70 mA for the whole chip</span>`]);
+      }
+      break;
+    }
+    case 'pcf8574':
+    case 'ads1115': {
+      const d = s.dev;
+      rows.push(['Power', state(!!s.powered, 'ok', 'off')]);
+      const addr = '0x' + DEFS[part.type].i2c(part, s).toString(16).toUpperCase();
+      const sda = (s.sda || []).find((a) => (s.scl || []).some((b) => b.chip === a.chip));
+      const scl = sda && s.scl.find((b) => b.chip === sda.chip);
+      rows.push(['I2C', `address <b class="num">${addr}</b>${sda ? ` <span class="dim">SDA GPIO${sda.gpio}, SCL ${esc(scl.name)}</span>` : ' <span class="dim">bus not wired</span>'}`]);
+      if (!d || !s.powered) break;
+      if (part.type === 'pcf8574') {
+        const bits = (v) => (v || 0).toString(2).padStart(8, '0');
+        rows.push(['Written', `<b class="num">${bits(d.out)}</b> <span class="dim">P7 on the left, P0 on the right; a 0 pulls its pin to GND, a 1 lets it go</span>`]);
+        rows.push(['On the pins', `<b class="num">${bits(d.pins)}</b> <span class="dim">what a read returns now</span>`]);
+        rows.push(['INT', d.int ? '<span class="chip warn">LOW</span> <span class="dim">a pin has changed since the last read</span>' : '<span class="chip">let go</span>']);
+        if (s.amps > 0.0005) rows.push(['Current into the pins', `<b class="num">${formatAmps(s.amps)}</b> <span class="dim">of 100 mA for the whole chip</span>`]);
+      } else {
+        const [p, n] = PG.sensors.ADS_MUX[d.mux];
+        for (let i = 0; i < 4; i++) rows.push(['A' + i, s.open && s.open[i] ? '<span class="dim">not connected</span>' : `<b class="num">${d.volts[i].toFixed(3)} V</b>`]);
+        const counts = d.value >= 0x8000 ? d.value - 0x10000 : d.value;
+        rows.push(['Measures', `<b>A${p}</b> against <b>${n < 0 ? 'GND' : 'A' + n}</b>, up to <b class="num">${d.range} V</b>, ${d.single ? 'one conversion at a time' : `<b class="num">${d.rate}</b> conversions a second`}`]);
+        rows.push(['Last result', `<b class="num">${counts}</b> <span class="dim">of 32767, which is ${((counts * d.range) / 32768).toFixed(4)} V</span>`]);
       }
       break;
     }
@@ -541,6 +629,35 @@ function readout(part, s, sim) {
       }
       break;
     }
+    case 'gps': {
+      rows.push(['Power', state(!!s.powered, 'ok', 'off')]);
+      if (!s.powered) break;
+      rows.push(['Fix', s.has ? '<span class="chip ok">has a fix</span> <span class="dim">8 satellites</span>'
+        : part.props.fix === false ? '<span class="chip warn">none</span> <span class="dim">no sky in view</span>' : '<span class="chip">searching</span> <span class="dim">a few seconds after power-up</span>']);
+      if (s.has) rows.push(['Position', `<b class="num">${esc(DEFS.gps.where(part, s))}</b>, <b class="num">${Math.round(part.props.altitude)} m</b>${Number(part.props.speed) > 0 ? ` <span class="dim">moving at ${Number(part.props.speed)} km/h, heading ${Number(part.props.course)}°</span>` : ''}`]);
+      if (s.had && s.utc) rows.push(['Time', `<b class="num">${esc(PG.sensors.clockText(s.utc))}</b> <span class="dim">UTC</span>`]);
+      const to = (s.tx || []).filter((r) => r.rt);
+      const ports = to.flatMap((r) => r.rt.uarts.filter((u) => u.begun && u.rxPin === r.gpio).map((u) => `${u.name}${u.baud === 9600 ? '' : ` at ${u.baud} baud, which is the wrong speed`}`));
+      rows.push(['TX', to.length ? `<b class="num">9600</b> baud to ${esc(to.map((r) => r.name).join(', '))} <span class="dim">${ports.length ? 'read by ' + esc(ports.join(', ')) : 'no serial port reads there'}</span>` : '<span class="dim">not wired to a GPIO</span>']);
+      if (s.line) rows.push(['Last sent', `<code>${esc(s.line)}</code>`]);
+      break;
+    }
+    case 'meter': {
+      const r = DEFS.meter.reading(part, s);
+      const mode = part.props.mode;
+      rows.push(['Reading', `<b class="num">${esc(r.text)} ${esc(r.unit)}</b>${r.note ? ` <span class="chip ok">${esc(r.note)}</span>` : ''}`]);
+      if (!s.on) { rows.push(['Display', '<span class="dim">dashes: the bench is stopped, and nothing on it has power</span>']); break; }
+      if (mode === 'volts') {
+        if (s.hi - s.lo > 0.01) rows.push(['Swings', `<b class="num">${formatVolts(s.lo)}</b> to <b class="num">${formatVolts(s.hi)}</b> <span class="dim">a PWM pin switches it; the display shows the average</span>`]);
+        rows.push(['Between the probes', '<b class="num">10 MΩ</b> <span class="dim">it takes next to no current</span>']);
+      } else if (mode === 'amps') {
+        if (Math.abs(s.ipeak || 0) - Math.abs(s.i || 0) > 1e-5) rows.push(['Peak', `<b class="num">${formatAmps(Math.abs(s.ipeak))}</b> <span class="dim">a PWM pin switches it; the display shows the average</span>`]);
+        rows.push(['Between the probes', '<b class="num">0.1 Ω</b> <span class="dim">the current runs through the meter</span>']);
+      } else {
+        rows.push(['Test current', `<b class="num">${formatAmps(Math.abs(s.itest || 0))}</b> <span class="dim">from 1 V behind 1 kΩ</span>`]);
+      }
+      break;
+    }
     case 'router': {
       const r = sim.routers.get(part.id);
       if (!r || !r.cfg) break;
@@ -552,6 +669,9 @@ function readout(part, s, sim) {
       const st = r.stations();
       rows.push(['Stations', st.length ? st.map((x) => `${who(x.mac)} <span class="num">${esc((r.server.leases.get(x.mac) || {}).ip || '')}</span> <span class="dim num">${Math.round((r.radios[x.band].peers.get(x.mac) || {}).rssi || 0)} dBm, ${x.band === 5 ? '5' : '2.4'} GHz</span>`).join('<br>') : '<span class="dim">none</span>']);
       rows.push(['Frames', `<b class="num">${r.radios[2].count.tx + r.radios[5].count.tx}</b> sent, <b class="num">${r.radios[2].count.rx + r.radios[5].count.rx}</b> received, <b class="num">${r.radios[2].count.retries + r.radios[5].count.retries}</b> repeated`]);
+      rows.push(['Uplink', r.online
+        ? `<span class="chip ok">on</span> <span class="dim">outside it is</span> <span class="num">${esc(r.wanIp)}</span><span class="dim">, about ${Math.round((2 * r.wanLag + 1500) / 1000)} ms to the servers and back;</span> <b class="num">${r.passed.out}</b> packet${r.passed.out === 1 ? '' : 's'} out, <b class="num">${r.passed.in}</b> in`
+        : '<span class="chip">off</span> <span class="dim">the time server and the MQTT broker are out of reach</span>']);
       break;
     }
     default:
@@ -580,9 +700,23 @@ function wifiRows(sim, chip) {
     rows.push(['Its stations', w.ap.stations.length ? w.ap.stations.map((x) => `${who(x.mac)} <span class="num">${esc(x.ip)}</span> ${dbm(x.rssi)}`).join('<br>') : '<span class="dim">none</span>']);
   }
   if (w.now) rows.push(['ESP-NOW', `<b class="num">${w.now.peers}</b> peer${w.now.peers === 1 ? '' : 's'}, <b class="num">${w.now.sent}</b> delivered, <b class="num">${w.now.failed}</b> without an answer, <b class="num">${w.now.got}</b> received`]);
+  const clk = chip.rt && chip.rt.clk;
+  if (clk && (clk.sntp.on || chip.sysTime)) {
+    const ms = PG.timelib.clockMs(chip.rt), sn = clk.sntp;
+    rows.push(['Clock', ms > 1e12
+      ? `<b class="num">${esc(new Date(ms).toISOString().slice(0, 19).replace('T', ' '))}</b> <span class="dim">UTC${sn.count ? `, set ${sn.count} time${sn.count === 1 ? '' : 's'} by ${esc(sn.servers[0] || 'a time server')}` : ''}; time zone</span> <span class="num">${esc(clk.tz.text)}</span>`
+      : `<span class="chip">not set</span> <span class="dim">${sn.on ? `waiting for ${esc(sn.servers[0])}` : 'no time server named'}</span>`]);
+  }
   rows.push(['MAC address', `<span class="num">${esc(w.mac)}</span>`]);
   rows.push(['Frames', `<b class="num">${w.frames.tx}</b> sent, <b class="num">${w.frames.rx}</b> received, <b class="num">${w.frames.retries}</b> repeated, <b class="num">${w.frames.failed}</b> given up`]);
   return rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join('');
+}
+
+// The tasks of a sketch that has made some with xTaskCreate(), loop() among them.
+function taskRows(rt) {
+  const tasks = PG.rtos.list(rt);
+  if (!tasks.length) return '';
+  return `<tr><th>Tasks</th><td>${tasks.map((t) => `${esc(t.name)}: priority <span class="num">${t.prio}</span>, ${t.core === 'any' ? 'any core' : `core <span class="num">${t.core}</span>`}, ${t.state}`).join('<br>')}</td></tr>`;
 }
 
 function renderInspectLive(part, sim) {
@@ -609,6 +743,7 @@ function renderInspectLive(part, sim) {
       <tr><th>${esc(b.vinLabel)} pin</th><td>${volts(sim.pinVoltage(part, 'VIN'))}</td></tr>
       ${ports.map((u) => `<tr><th>${u.name}</th><td><span class="num">${u.baud}</span> baud, RX ${u.rxPin < 0 ? 'none' : 'GPIO' + u.rxPin}, TX ${u.txPin < 0 ? 'none' : 'GPIO' + u.txPin}${u.rx.length ? `, <span class="num">${u.rx.length}</span> waiting` : ''}</td></tr>`).join('')}
       ${wifiRows(sim, chip)}
+      ${taskRows(rt)}
       ${flash.length ? `<tr><th>Flash</th><td>${flash.slice(0, 8).map((e) => `<span class="num">${esc(e.group)}/${esc(e.key)} = ${show(e.value)}</span>`).join('<br>')}${flash.length > 8 ? `<br>and ${flash.length - 8} more` : ''}</td></tr>` : ''}
     </tbody></table><p class="dim">The Pins tab below the bench lists every GPIO of the board that is picked above the editor, with its mode and voltage.</p>`;
   }
@@ -762,22 +897,26 @@ function apiReference() {
   for (const [name, f] of Object.entries(FUNCS)) {
     if (f.quiet) continue;            // a variant that the entry next to it already explains
     if (!groups.has(f.group)) groups.set(f.group, []);
-    groups.get(f.group).push({ sig: f.sig || name + '()', doc: f.doc || '' });
+    groups.get(f.group).push({ name, sig: f.sig || name + '()', doc: f.doc || '' });
   }
   let html = '<input id="api-filter" class="filter" type="search" placeholder="Filter functions, for example analog or delay" aria-label="Filter the function list">';
   html += '<div id="api-list">';
   for (const [g, items] of groups) {
-    html += `<section class="api-group"><h4>${esc(g)}</h4>${items.map((i) => `<div class="api"><code>${esc(i.sig)}</code><p>${esc(i.doc)}</p></div>`).join('')}</section>`;
+    html += `<section class="api-group"><h4>${esc(g)}</h4>${items.map((i) => `<div class="api" data-api="${esc(i.name)}"><code>${esc(i.sig)}</code><p>${esc(i.doc)}</p></div>`).join('')}</section>`;
   }
   for (const [name, c] of Object.entries(CLASSES)) {
+    if (c.inside) continue;           // an object inside another one: listed there
     html += `<section class="api-group"><h4>${esc(c.title || name)}</h4>`;
-    html += `<div class="api lead-api"><p>${esc(c.doc || '')}</p>${c.include ? `<code>#include &lt;${esc(c.include)}&gt;</code>` : ''}${c.construct ? `<code>${esc(c.construct)}</code>` : ''}</div>`;
+    html += `<div class="api lead-api" data-api="${esc(name)}"><p>${esc(c.doc || '')}</p>${c.include ? `<code>#include &lt;${esc(c.include)}&gt;</code>` : ''}${c.construct ? `<code>${esc(c.construct)}</code>` : ''}</div>`;
     const seen = new Set();
-    for (const [m, d] of Object.entries(c.methods)) {
-      const sig = d.sig || `${m}()`;
-      if (seen.has(sig) || d.quiet) continue;
-      seen.add(sig);
-      html += `<div class="api"><code>${esc(sig)}</code><p>${esc(d.doc || '')}</p></div>`;
+    const inner = Object.values(c.fields || {}).filter((t) => t && t.cls && CLASSES[t.cls] && CLASSES[t.cls].inside === name).map((t) => CLASSES[t.cls].methods);
+    for (const methods of [c.methods, ...inner]) {
+      for (const [m, d] of Object.entries(methods)) {
+        const sig = d.sig || `${m}()`;
+        if (seen.has(sig) || d.quiet) continue;
+        seen.add(sig);
+        html += `<div class="api" data-api="${esc(name)}.${esc(m)}"><code>${esc(sig)}</code><p>${esc(d.doc || '')}</p></div>`;
+      }
     }
     html += '</section>';
   }
@@ -788,6 +927,7 @@ const SHORTCUTS = [
   ['Ctrl + Enter', 'Compile the sketch and run it'],
   ['F8', 'Pause the sketch, or let a paused one run on'],
   ['F9', 'In the editor: set or remove a breakpoint on the line of the cursor'],
+  ['Shift + F9', 'In the editor: give the breakpoint on the line of the cursor a condition, or a hit to wait for'],
   ['F2', 'On the name of a file above the editor: rename the file'],
   ['F10', 'While paused: run one line (step)'],
   ['F11 / Shift + F11', 'While paused: step into a function, or run until it returns'],
@@ -807,6 +947,11 @@ const SHORTCUTS = [
   ['Shift + drag', 'Select several parts with a box'],
   ['Tab / Shift + Tab', 'In the editor: indent or outdent'],
   ['Ctrl + /', 'In the editor: comment or uncomment lines'],
+  ['Ctrl + F', 'In the editor: find a word in the file that is open. Enter and F3 go to the next match, Shift with either to the one before. All files and All boards in the bar look through every file of the sketch, or the sketches of all boards'],
+  ['Ctrl + H', 'In the editor: find and replace (Cmd + Alt + F on a Mac)'],
+  ['F1', 'In the editor: what the name at the cursor is. F1 once more opens its entry in this tab'],
+  ['Shift + Alt + F', 'In the editor: tidy the indentation and the spaces of the file, or of the selected lines'],
+  ['Shift twice', 'Search parts, examples, the functions of this tab and things the page can do'],
 ];
 
 // board: the one whose pinout the page opens with
@@ -873,7 +1018,7 @@ function renderReference(board = BRD.BOARDS[BRD.DEFAULT]) {
           <li>Raw strings, <code>R"rawliteral( ... )rawliteral"</code>, for long texts such as a web page.</li>
           <li>Functions written in place as a callback, <code>[]() { ... }</code>, as long as they take no parameters.</li>
           <li><code>RTC_DATA_ATTR</code> on global and <code>static</code> variables.</li>
-          <li><code>#include</code> lines are accepted for the bundled libraries: Wire, SPI, RF24, WiFi, WebServer, Preferences, Ticker, ESP32Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_GFX, Adafruit_SSD1306, Adafruit_ILI9341, XPT2046_Touchscreen, Adafruit_MPU6050, Adafruit_BME280, RTClib, Keypad, TM1637Display, Stepper, AccelStepper, OneWire, DallasTemperature, SD, LedControl, IRremote and MFRC522.</li>
+          <li><code>#include</code> lines are accepted for the bundled libraries: Wire, SPI, RF24, WiFi, WebServer, Preferences, Ticker, ESP32Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_GFX, Adafruit_SSD1306, Adafruit_ILI9341, XPT2046_Touchscreen, Adafruit_MPU6050, Adafruit_BME280, PCF8574, Adafruit_ADS1X15, RTClib, Keypad, TM1637Display, Stepper, AccelStepper, OneWire, DallasTemperature, SD, EEPROM, LittleFS, SPIFFS, LedControl, IRremote, MFRC522, TinyGPS++, NTPClient and PubSubClient.</li>
           <li>A variable handed over by its address where a library asks for it, as in <code>radio.read(&amp;value, sizeof(value))</code>.</li>
           <li>A sketch in several files, with <code>#include "file.h"</code>, <code>#pragma once</code>, include guards and <code>extern</code>: see “Several files” below.</li>
         </ul>
@@ -944,11 +1089,12 @@ function renderReference(board = BRD.BOARDS[BRD.DEFAULT]) {
           <li><b>Protocols at the level a sketch sees them:</b> I2C addresses and the displays behind them, the DHT22 reading cycle, the HC-SR04 echo timing, NeoPixel data, servo pulses.</li>
           <li><b>Radio between boards.</b> Two boards with an nRF24L01 each send each other packets. A packet arrives when the receiver is powered, wired, listening, set to the same address, channel, data rate and packet length, and near enough: the signal follows from the distance between the two modules on the bench, from <code>setPALevel()</code> and from <code>setDataRate()</code>. The acknowledgement and every repeat are transmissions of their own, so <code>write()</code> takes as long as they do. When it returns false after its repeats, the Problems tab names what differs, or the distance and the level the packets arrive at. The modules share the air with the WiFi radios: an nRF24L01 channel inside a busy WiFi channel loses packets, and the WiFi frames need more repeats.</li>
           <li><b>History.</b> Every change on a pin is recorded with its exact simulated time. The Scope tab draws it, and PWM and servo signals are drawn from their frequency and duty cycle. The Plotter tab draws the numbers a sketch prints.</li>
-          <li><b>Memory that survives.</b> Preferences keep their values through every reset, and <code>RTC_DATA_ATTR</code> variables through deep sleep. Both are emptied when another project is loaded.</li>
+          <li><b>Memory that survives.</b> The flash of a board keeps the values of Preferences, what <code>EEPROM.commit()</code> wrote and the files of LittleFS or SPIFFS through every reset, through Stop and Compile, and it is saved with the bench. <code>RTC_DATA_ATTR</code> variables last through deep sleep. A board that is new on the bench, and every board of an example, starts with an erased flash.</li>
           <li><b>Deep sleep.</b> The sketch ends, the pins let go, and the timer or an RTC pin starts the board again from <code>setup()</code>.</li>
           <li><b>WiFi, frame by frame.</b> The bench is a room for radio waves. A board that calls <code>WiFi.softAP()</code> sends a beacon ten times a second; a board that calls <code>WiFi.begin()</code> scans the channels, authenticates, proves its password in a four-way handshake and asks for an address over DHCP. Every frame has a channel, a data rate, a length and a time in the air; it is acknowledged, repeated up to seven times at falling rates, or lost. Radios wait for a free channel, and two that send at once collide.</li>
           <li><b>Signal strength from distance.</b> The level one radio hears another at follows from where the two parts lie: free-space loss for the first metres, a steeper fall after that, a few dB of shadowing that changes from place to place, and a flutter from frame to frame. Drag a board away and <code>WiFi.RSSI()</code> sinks, the data rate drops, frames are repeated, and at about -95 dBm the connection breaks. The Network tab sets how many metres a centimetre of the bench stands for.</li>
           <li><b>Packets.</b> On top of the frames runs a small IP stack: ARP, DHCP, UDP and TCP with its handshake, sequence numbers, acknowledgements, window, retransmissions and orderly close. <code>WiFiUDP</code>, <code>WiFiClient</code>, <code>WiFiServer</code>, <code>WebServer</code> and <code>HTTPClient</code> sit on it, and ESP-NOW sends its messages straight as frames. The Network tab lists every frame with what it carries.</li>
+          <li><b>Something behind the router.</b> A WiFi router with its uplink on passes packets for other addresses to the outside and translates the addresses on the way. Out there, under any host name, a time server answers NTP requests on UDP port 123 and an MQTT broker listens on TCP port 1883. <code>configTime()</code> and <code>getLocalTime()</code>, <code>NTPClient</code> and <code>PubSubClient</code> reach them with real packets, and so does a sketch that writes the bytes itself. The MQTT view of the Network tab lists the messages that pass the broker and can publish one.</li>
           <li><b>A web server on the board.</b> The Network tab is a browser on a computer that hangs on every router by cable and joins the network of a board over WiFi. Its requests travel as TCP packets to the running sketch, and the answer is shown as a page.</li>
           <li><b>Five boards.</b> Each has its own header, its own GPIO numbers and its own limits: which pins are analog, whether there are touch pins or a DAC, which pin names exist, and whether the LED is a plain one or an addressable RGB LED.</li>
           <li><b>Several boards on one bench.</b> Each board has a sketch, a serial monitor and a pin history of its own, and all of them share one clock and one circuit. A pin of one board that is wired to a pin of another is read there like any other voltage, interrupts included. <code>Serial1</code> and <code>Serial2</code> carry text over such a wire, from a TX pin to an RX pin. Compile and Stop act on all boards together; a board is reset on its own with its EN button.</li>
@@ -957,7 +1103,7 @@ function renderReference(board = BRD.BOARDS[BRD.DEFAULT]) {
         <h4>Simplified or left out</h4>
         <ul>
           <li>Inductors, and anything that changes gradually over time apart from the charge of a capacitor, heat and the speed of the motor. A capacitor sees a PWM pin as its average voltage: the ripple a real one leaves on top is not shown. It has no leakage, and pulses that a sketch makes by hand thousands of times a frame are lumped together. The supply gives way under a load that lasts, but it has no noise and no short dips, so a capacitor across the supply changes nothing. A motor or relay coil that is switched off produces no voltage spike here; the Problems tab reminds you of the diode a real one needs.</li>
-          <li>The internet. The networks end at the bench: the routers, the boards and the computer of the Network tab are all there is, so there is no MQTT broker, no time server and no web site to fetch. There is no TLS, so no <code>https</code> and no <code>WiFiClientSecure</code>. Scripts inside a served page are not run, and its images are left out. There is no Bluetooth, Zigbee or Thread on any board.</li>
+          <li>The internet. Nothing leaves this page, and what is behind the routers is small: a time server and an MQTT broker, simulated like the rest. There is no web site to fetch, no other service, and no TLS, so no <code>https</code>, no <code>WiFiClientSecure</code> and no MQTT on port 8883. The broker speaks MQTT 3.1.1 without user accounts; the time server has the clock of this computer. Scripts inside a served page are not run, and its images are left out. There is no Bluetooth, Zigbee or Thread on any board.</li>
           <li>Inside the radio. Frames are whole things with a length and a rate, not modulated bits: whether one arrives is drawn from its signal-to-noise ratio and its length. WPA2 is the real exchange of four messages with a wrong password failing where it really fails, but nothing is encrypted, and the same goes for ESP-NOW with <code>encrypt</code> set. There is no power save, no frame aggregation, no RTS/CTS, no 40 MHz channels and no roaming logic beyond "the strongest access point with that name". The room has no walls: obstacles are a smooth few dB that depend on the place, not something you can draw.</li>
           <li>Inside the IP stack. Packets carry their fields as values, not as bytes with checksums, and nothing arrives corrupted: a frame is either received whole or not at all. There is no fragmentation, no IPv6, no multicast groups and no mDNS; a router knows the boards by their DHCP host name instead. A board does not route between its station side and its access point side.</li>
           <li>Between boards: every board is powered over USB from the same computer, so all their grounds are joined even without a wire, and the Problems tab only notes a missing ground wire. Boards take turns in steps of 100 microseconds, so a pulse shorter than that can be missed by the board that listens. A serial wire carries whole characters, not bits, and the Scope shows its TX pin resting HIGH. None can be an I2C device for another. The nRF24L01 radio is simulated as whole packets, not as SPI bytes: there are no acknowledgement payloads, and its settings live in the sketch, so they are gone with a reset of the board and not with the power of the module.</li>
@@ -966,8 +1112,8 @@ function renderReference(board = BRD.BOARDS[BRD.DEFAULT]) {
           <li>Burned parts are replaced when you press Compile. Real ones are not.</li>
           <li>Heat stays inside each part: parts do not warm their neighbours, and the DHT22 does not feel them. An overloaded output pin is only reported, not damaged; a pin is damaged by a voltage above its supply alone. Motors, relays and batteries do not wear out or run empty.</li>
           <li>Execution speed. A pass through a loop or a call of a function costs a quarter of a microsecond here, whatever is in it, and the functions of the core have typical times of their own. That is the right size for an ESP32, not a count of its instructions.</li>
-          <li>The second processor core, light sleep, SPI devices other than the nRF24L01, and hardware timers (<code>hw_timer_t</code>). For timed work use <code>Ticker</code>.</li>
-          <li>The debugger does not stop inside an interrupt handler or a Ticker function.</li>
+          <li>Two cores at the same moment. The tasks of <code>xTaskCreate()</code> share the one clock of their board: the cores decide which tasks may run, and those take turns in slices of a millisecond. Stacks and the heap are not counted, so a stack that is too small does no harm here. There are no event groups, stream buffers or queue sets, no <code>esp_timer</code> and no light sleep.</li>
+          <li>The debugger does not stop inside an interrupt handler or a Ticker function. The condition of a breakpoint and the entries of the watch list read values and change nothing: they take no assignments and call none of the sketch's own functions.</li>
         </ul>
         <p>Circuits that work here are wired correctly. Before powering real hardware, still double-check the supply voltage of every module and the direction of every LED.</p>
       </div>
@@ -1025,5 +1171,5 @@ function bindReference(root) {
   });
 }
 
-PG.panels = { esc, renderExamples, renderExampleItems, renderCard, fileSize, renderInspectEmpty, renderInspectPart, renderInspectLive, pinInfo, renderInspectPin, renderPinLive, renderInspectWire, renderWireLive, renderReference, bindReference, pinoutTable };
+PG.panels = { esc, exampleParts: partsOf, renderExamples, renderExampleItems, renderCard, renderFlash, fileSize, renderInspectEmpty, renderInspectPart, renderInspectLive, pinInfo, renderInspectPin, renderPinLive, renderInspectWire, renderWireLive, renderReference, bindReference, pinoutTable };
 })(globalThis.PG = globalThis.PG || {});

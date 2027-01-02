@@ -154,8 +154,12 @@ Not in this list, but there: the constants of these libraries (`HIGH`, `WL_CONNE
 
 Not there, although a sketch on the page has them: `Adafruit_MPU6050`, `Adafruit_BME280`,
 `RTClib`, `Adafruit_ILI9341` and `XPT2046_Touchscreen`, `Keypad`, `TM1637Display`,
-`Stepper`, `AccelStepper`, `OneWire`, `DallasTemperature`, `SD`, `LedControl`, `IRremote`
-and `MFRC522`. What these do through
+`Stepper`, `AccelStepper`, `OneWire`, `DallasTemperature`, `SD`, `LedControl`, `IRremote`,
+`MFRC522`, `PCF8574`, `Adafruit_ADS1X15`, `TinyGPS++`, `EEPROM`, `LittleFS`, `SPIFFS`,
+`NTPClient` and `PubSubClient`, and of the core the FreeRTOS functions (`xTaskCreate()` and
+the rest), the hardware timers and the clock functions (`configTime()`, `getLocalTime()`).
+The time server and the MQTT broker behind the router are there for firmware as for a
+sketch, through `WiFiUDP` and `WiFiClient`. What the libraries do through
 plain pins a firmware can do itself: scan a keypad, light a 7-segment digit, switch the
 coils of a stepper motor, clock bits into a 74HC595 or a MAX7219, switch an L298N, time
 the pulses of an IR receiver, send with an IR LED by switching a 38 kHz PWM on its pin

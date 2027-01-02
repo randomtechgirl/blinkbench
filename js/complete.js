@@ -20,7 +20,9 @@ const KEYWORD_SET = new Set(KEYWORDS);
 // Types of the libraries that a sketch names but that have no entry in api.js.
 const LIB_TYPES = ['esp_err_t', 'gpio_num_t', 'wl_status_t', 'esp_sleep_wakeup_cause_t', 'WiFiEvent_t', 'WiFiEventInfo_t',
   'esp_now_peer_info_t', 'esp_now_recv_info_t', 'esp_now_send_status_t', 'wifi_mode_t', 'wifi_power_t', 'wifi_band_mode_t',
-  'sensors_event_t', 'TS_Point'];
+  'sensors_event_t', 'TS_Point', 'tm', 'timeval', 'time_t', 'sntp_sync_status_t',
+  'TaskHandle_t', 'QueueHandle_t', 'SemaphoreHandle_t', 'TimerHandle_t', 'TickType_t', 'BaseType_t', 'UBaseType_t', 'portMUX_TYPE', 'hw_timer_t',
+  'esp_task_wdt_config_t'];
 
 // The fields of the library structs: name -> type of the field.
 const LIB_FIELDS = {
@@ -28,6 +30,9 @@ const LIB_FIELDS = {
   sensors_event_t: { acceleration: '$xyz', gyro: '$xyz', temperature: 'float', timestamp: 'int32_t' },
   $xyz: { x: 'float', y: 'float', z: 'float' },
   TS_Point: { x: 'int16_t', y: 'int16_t', z: 'int16_t' },
+  timeval: { tv_sec: 'time_t', tv_usec: 'long' },
+  tm: { tm_sec: 'int', tm_min: 'int', tm_hour: 'int', tm_mday: 'int', tm_mon: 'int', tm_year: 'int', tm_wday: 'int', tm_yday: 'int', tm_isdst: 'int' },
+  esp_task_wdt_config_t: { timeout_ms: 'uint32_t', idle_core_mask: 'uint32_t', trigger_panic: 'bool' },
   esp_now_recv_info_t: { src_addr: 'uint8_t', des_addr: 'uint8_t', rx_ctrl: '$rx_ctrl' },
   $rx_ctrl: { rssi: 'int', channel: 'uint8_t' },
   WiFiEventInfo_t: {
@@ -47,8 +52,9 @@ const TYPE_ALIASES = { ...CLASS_ALIASES, arduino_event_info_t: 'WiFiEventInfo_t'
 
 const HEADERS = ['Arduino.h', 'Wire.h', 'SPI.h', 'WiFi.h', 'ESP32Servo.h', 'DHT.h', 'Adafruit_NeoPixel.h', 'LiquidCrystal_I2C.h',
   'Adafruit_GFX.h', 'Adafruit_SSD1306.h', 'Adafruit_ILI9341.h', 'XPT2046_Touchscreen.h', 'Adafruit_MPU6050.h', 'Adafruit_Sensor.h',
-  'Adafruit_BME280.h', 'RTClib.h', 'Keypad.h', 'TM1637Display.h', 'Stepper.h', 'AccelStepper.h', 'OneWire.h', 'DallasTemperature.h', 'SD.h', 'FS.h', 'LedControl.h', 'IRremote.hpp', 'MFRC522.h', 'pitches.h', 'Preferences.h', 'Ticker.h', 'WebServer.h', 'HTTPClient.h', 'WiFiUdp.h',
-  'WiFiClient.h', 'WiFiServer.h', 'RF24.h', 'nRF24L01.h', 'esp_now.h', 'esp_wifi.h', 'esp_mac.h', 'esp_sleep.h', 'driver/rtc_io.h', 'math.h'];
+  'Adafruit_BME280.h', 'PCF8574.h', 'Adafruit_ADS1X15.h', 'RTClib.h', 'Keypad.h', 'TM1637Display.h', 'Stepper.h', 'AccelStepper.h', 'OneWire.h', 'DallasTemperature.h', 'SD.h', 'FS.h', 'EEPROM.h', 'LittleFS.h', 'SPIFFS.h', 'LedControl.h', 'IRremote.hpp', 'MFRC522.h', 'TinyGPS++.h', 'pitches.h', 'Preferences.h', 'Ticker.h', 'WebServer.h', 'HTTPClient.h', 'WiFiUdp.h',
+  'WiFiClient.h', 'WiFiServer.h', 'RF24.h', 'nRF24L01.h', 'esp_now.h', 'esp_wifi.h', 'esp_mac.h', 'esp_sleep.h', 'driver/rtc_io.h', 'math.h',
+  'time.h', 'esp_sntp.h', 'NTPClient.h', 'PubSubClient.h'];
 
 // The lines that start with #, as far as the compiler knows them. `then` opens the list
 // again once the entry is in place: the headers follow #include <
@@ -319,6 +325,8 @@ function typeBefore(toks, i, info, pos) {
       const m = owner === 'String' ? STRING_METHODS[name] : CLASSES[owner] && CLASSES[owner].methods[name];
       return m ? retType(m.ret) : null;
     }
+    const inner = objectFields(owner)[name];
+    if (inner) return inner;
     const fields = info.structs[owner] || LIB_FIELDS[owner];
     return fields && fields[name] ? TYPE_ALIASES[fields[name]] || fields[name] : null;
   }
@@ -334,10 +342,22 @@ function typeBefore(toks, i, info, pos) {
   return OBJECTS[name] || null;
 }
 
+// The objects a library object keeps inside itself, by name: gps.location is a TinyGPSLocation.
+function objectFields(type) {
+  const out = {};
+  const fields = (CLASSES[type] && CLASSES[type].fields) || {};
+  for (const [name, t] of Object.entries(fields)) if (t && typeof t === 'object' && t.cls) out[name] = t.cls;
+  return out;
+}
+
 function memberItems(type, info) {
   const items = [];
   const cls = CLASSES[type];
   if (cls) {
+    for (const [name, inner] of Object.entries(objectFields(type))) {
+      const first = Object.values(CLASSES[inner].methods).find((m) => m.sig && !m.quiet);
+      items.push({ label: name, kind: 'object', detail: '', sig: first ? first.sig : '', doc: '', insert: name });
+    }
     for (const [name, m] of Object.entries(cls.methods)) {
       items.push({ label: name, kind: 'method', detail: retLabel(m.ret), sig: m.sig || '', doc: m.doc || '', insert: name + callTail(m.sig, name) });
     }
@@ -582,5 +602,176 @@ function finish(items, from, to, typed, member, manual) {
   return { from, to, typed, items: items.slice(0, 200), member };
 }
 
-PG.complete = { suggest, scan, score, inCommentOrString, HEADERS };
+/* ------------------------------------------------------------------ */
+/* What a name is                                                     */
+/* ------------------------------------------------------------------ */
+
+// Where the tables name a constant: HIGH -> digitalWrite(), WL_CONNECTED -> WiFi.status().
+let usedBy = null;
+
+function constantUses(name) {
+  if (!usedBy) {
+    usedBy = new Map();
+    const note = (text, label) => {
+      for (const w of String(text || '').match(/\b[A-Z][A-Z0-9_]{2,}\b/g) || []) {
+        if (!(w in CONSTS) && !(w in FLOAT_CONSTS) && !PIN_CONSTS.has(w)) continue;
+        if (!usedBy.has(w)) usedBy.set(w, []);
+        const list = usedBy.get(w);
+        if (!list.includes(label)) list.push(label);
+      }
+    };
+    for (const [fn, f] of Object.entries(FUNCS)) note((f.sig || '') + ' ' + (f.doc || ''), fn + '()');
+    const owner = {};
+    for (const [obj, cls] of Object.entries(OBJECTS)) if (!(cls in owner)) owner[cls] = obj;
+    for (const [cls, c] of Object.entries(CLASSES)) {
+      for (const [m, d] of Object.entries(c.methods)) note((d.sig || '') + ' ' + (d.doc || ''), `${owner[cls] || c.title || cls}.${m}()`);
+    }
+  }
+  return usedBy.get(name) || [];
+}
+
+const structText = (name, fields) => {
+  const list = Object.entries(fields).map(([f, t]) => `${t.startsWith('$') ? 'struct' : t} ${f};`);
+  const text = `struct ${name} { ${list.join(' ')} }`;
+  return text.length > 150 ? `struct ${name} { ${list.slice(0, 6).join(' ')} ... }` : text;
+};
+
+// The class whose heading the Reference lists a class under: an object inside another one is listed there.
+const refClass = (cls) => (CLASSES[cls] && CLASSES[cls].inside) || cls;
+
+// What a pin name is on a board.
+function describePin(name, board) {
+  if (!board || !board.consts) return null;
+  if (!(name in board.consts)) return { sig: name, doc: '', note: `The ${board.name} has no pin of this name.`, ref: null };
+  const n = board.consts[name];
+  const g = (board.GPIO && board.GPIO[n]) || null;
+  const can = g ? [g.adc, g.touch && 'touch ' + g.touch, g.dac, g.spi, g.i2c, g.uart].filter((x) => typeof x === 'string') : [];
+  if (!g) {
+    // the name of an addressable LED is a number past the real pins
+    const led = board.led && board.led.rgb && n === board.ledPin;
+    const at = led && board.GPIO && board.GPIO[board.led.gpio];
+    return { sig: `${name} = ${n}`, doc: (at && at.note) || '', note: led ? `The LED of the ${board.name}, on GPIO${board.led.gpio}` : `A number of the ${board.name}, not a GPIO`, ref: null };
+  }
+  return { sig: `${name} = ${n}`, doc: g.note || '', note: `GPIO${n} on the ${board.name}${can.length ? ': ' + can.join(', ') : ''}`, ref: null };
+}
+
+// What the name at pos is, for the note the editor shows next to it. Returns null for
+// a keyword, a number, a comment, a string and a name nothing is known about, otherwise
+//   { from, to, sig, doc, note, ref }
+// from..to is the name in the text, sig a line of code, doc a paragraph, note a short
+// remark, and ref the entry of the Reference tab that tells more, or null.
+// opts.board and opts.files are what suggest() takes.
+function describe(code, pos, opts = {}) {
+  let from = pos, to = pos;
+  while (from > 0 && isWord(code[from - 1])) from--;
+  while (to < code.length && isWord(code[to])) to++;
+  if (from === to) return null;
+  const name = code.slice(from, to);
+  if (/^\d/.test(name)) return null;
+  const files = opts.files || [];
+  if (files.length !== others.length || files.some((f, i) => f.name !== others[i].name || f.code !== others[i].code)) others = files.map((f) => ({ name: f.name, code: f.code }));
+  const hit = (d) => (d ? { from, to, sig: '', doc: '', note: '', ref: null, ...d } : null);
+
+  const lineStart = code.lastIndexOf('\n', from - 1) + 1;
+  let lineEnd = code.indexOf('\n', from);
+  if (lineEnd < 0) lineEnd = code.length;
+  const line = code.slice(lineStart, lineEnd);
+  const directive = /^[ \t]*#/.test(line);
+  // #include <Wire.h>: the library, or the file of the sketch
+  const inc = /^[ \t]*#[ \t]*include[ \t]*[<"]([^>"\n]*)[>"]?/.exec(line);
+  if (inc) {
+    const at = lineStart + line.indexOf(inc[1], line.indexOf('include') + 7);
+    if (from < at || to > at + inc[1].length) return null;
+    const header = inc[1].trim();
+    const own = others.find((f) => f.name === header);
+    if (own) return { from: at, to: at + inc[1].length, sig: `#include "${header}"`, doc: '', note: 'A file of this sketch', ref: null };
+    let classes = Object.entries(CLASSES).filter(([, c]) => c.include === header && !c.inside);
+    // <Wire.h> and <SPI.h> bring an object of that name
+    const stem = header.replace(/\.h(pp)?$/, '');
+    if (!classes.length && OBJECTS[stem]) classes = [[OBJECTS[stem], CLASSES[OBJECTS[stem]]]];
+    if (!classes.length) return null;
+    const [cls, c] = classes[0];
+    const names = classes.map(([n, k]) => Object.keys(OBJECTS).find((o) => OBJECTS[o] === n) || k.title || n);
+    return { from: at, to: at + inc[1].length, sig: `#include <${header}>`, doc: c.doc || '', note: names.length > 1 ? 'Brings ' + names.join(', ') : '', ref: cls };
+  }
+  if (inCommentOrString(code, from + 1)) return null;
+  if (KEYWORD_SET.has(name) || QUALIFIERS.has(name) || (BASE_TYPES.includes(name) && name !== 'IPAddress')) return null;
+
+  // after a dot, an arrow or ::
+  let b = from;
+  while (b > lineStart && /[ \t]/.test(code[b - 1])) b--;
+  const member = code[b - 1] === '.' ? 1 : (code[b - 1] === '>' && code[b - 2] === '-') || (code[b - 1] === ':' && code[b - 2] === ':') ? 2 : 0;
+  if (member && !directive) {
+    const info = scanCached(code);
+    const toks = tokenize(mask(code.slice(0, b - member)));
+    const lastTok = toks[toks.length - 1];
+    const type = code[b - 1] === ':' ? (lastTok && (TYPE_ALIASES[lastTok.v] || lastTok.v)) : typeBefore(toks, toks.length - 1, info, from);
+    if (!type) return null;
+    const cls = CLASSES[type];
+    if (cls) {
+      const m = cls.methods[name];
+      const title = cls.title || type;
+      if (m) {
+        const ret = retLabel(m.ret);
+        return hit({ sig: m.sig || `${name}()`, doc: m.doc || '', note: `${title}${ret && ret !== 'void' ? ', gives ' + (ret === 'number' ? 'a number' : ret) : ''}`, ref: m.quiet || !m.sig ? refClass(type) : `${refClass(type)}.${name}` });
+      }
+      const inner = objectFields(type)[name];
+      if (inner) return hit({ sig: name, doc: CLASSES[inner].doc || '', note: `Inside ${title}`, ref: refClass(inner) });
+      if (cls.consts && name in cls.consts) return hit({ sig: `${type}::${name} = ${cls.consts[name]}`, note: `A constant of ${title}`, ref: refClass(type) });
+      if (cls.types && name in cls.types) return hit({ sig: `${type}::${name}`, note: `A type of ${title}`, ref: refClass(type) });
+      return null;
+    }
+    if (type === 'String' && STRING_METHODS[name]) {
+      const ret = retLabel(STRING_METHODS[name].ret);
+      return hit({ sig: `${name}()`, note: `A function of String${ret && ret !== 'void' ? ', gives ' + ret : ''}` });
+    }
+    const fields = info.structs[type] || LIB_FIELDS[type];
+    if (fields && fields[name]) return hit({ sig: `${fields[name].startsWith('$') ? 'struct' : fields[name]} ${name}`, note: `A field of ${type.startsWith('$') ? 'that struct' : type}` });
+    return null;
+  }
+
+  // a name of the sketch itself
+  const info = scanCached(code);
+  const own = lookup(info, name, from);
+  if (own) {
+    if (own.at === from && !directive) return null;             // this is where it is declared
+    let sig = own.decl || name, where = '';
+    const far = /^(.*?)\s{2}\(([^()]+)\)$/.exec(sig);
+    if (own.at < 0 && far) { sig = far[1]; where = ` in ${far[2]}`; }
+    else if (own.at >= 0) where = `, line ${code.slice(0, own.at).split('\n').length}`;
+    if (own.kind === 'type' && own.type === 'struct' && info.structs[name]) sig = structText(name, info.structs[name]);
+    const what = own.kind === 'fn' ? (own.call && /^\s*#/.test(sig) ? 'A macro of this sketch' : 'A function of this sketch')
+      : own.kind === 'macro' ? 'A #define of this sketch'
+        : own.kind === 'enum' ? `A value of ${own.type === 'enum' ? 'an enum' : 'enum ' + own.type}`
+          : own.kind === 'type' ? `A${own.type === 'enum' ? 'n enum' : ' struct'} of this sketch`
+            : own.scope ? 'Declared in this function' : 'A global variable of this sketch';
+    return hit({ sig, note: what + where });
+  }
+
+  if (PIN_CONSTS.has(name)) return hit(describePin(name, opts.board) || { sig: name, note: 'The name of a pin' });
+  if (name in FUNCS) {
+    const f = FUNCS[name];
+    return hit({ sig: f.sig || `${name}()`, doc: f.doc || '', note: f.group || '', ref: f.quiet ? null : name });
+  }
+  if (name in OBJECTS) {
+    const cls = OBJECTS[name], c = CLASSES[cls];
+    return hit({ sig: name, doc: c.doc || '', note: (c.title && c.title !== name ? c.title : c.group) || '', ref: refClass(cls) });
+  }
+  const clsName = TYPE_ALIASES[name] in CLASSES ? TYPE_ALIASES[name] : name;
+  if (clsName in CLASSES) {
+    const c = CLASSES[clsName];
+    return hit({ sig: c.construct || clsName, doc: c.doc || '', note: c.include ? `#include <${c.include}>` : c.group || '', ref: refClass(clsName) });
+  }
+  if (name in CONSTS || name in FLOAT_CONSTS) {
+    const v = name in CONSTS ? CONSTS[name] : +FLOAT_CONSTS[name].toFixed(6);
+    const uses = constantUses(name).slice(0, 3);
+    const hex = typeof v === 'number' && Number.isInteger(v) && v > 255 && !/^NOTE_/.test(name) ? ` (0x${v.toString(16).toUpperCase()})` : '';
+    return hit({ sig: `${name} = ${v}${hex}`, note: /^NOTE_/.test(name) ? 'A note: its frequency in hertz' : uses.length ? 'Used with ' + uses.join(', ') : 'A constant of the core' });
+  }
+  const libType = TYPE_ALIASES[name] || name;
+  if (LIB_FIELDS[libType]) return hit({ sig: structText(libType, LIB_FIELDS[libType]), note: 'A struct of the libraries' });
+  return null;
+}
+
+PG.complete = { suggest, describe, scan, score, inCommentOrString, HEADERS };
 })(globalThis.PG = globalThis.PG || {});

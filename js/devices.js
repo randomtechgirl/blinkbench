@@ -5,7 +5,8 @@
 //   ChipNet   the WiFi side of one board: one radio, a station interface and an access
 //             point interface on it, ESP-NOW, and the IP stack with its DHCP client
 //   Router    a WiFi router from the parts shelf: an access point on 2.4 GHz and one on
-//             5 GHz, bridged with its cable ports, a DHCP server and a name server
+//             5 GHz, bridged with its cable ports, a DHCP server and a name server, and
+//             an uplink to the outside (inet.js) with address translation
 //   Laptop    the computer whose browser the Network tab is: on a cable to every router,
 //             and joining the network of a board when a page is asked for there
 //
@@ -16,7 +17,7 @@
 
 const { M_PER_UNIT } = PG.radio;
 const { Radio, ApIf, StaIf, CHANNELS, REASON, BROADCAST, macAdd, isGroup, bandOf } = PG.wifi;
-const { Stack, DhcpServer, DhcpClient, toBytes, toText, sameNet, ANY } = PG.ip;
+const { Stack, DhcpServer, DhcpClient, toBytes, toText, sameNet, ipNum, ANY, LIMITED } = PG.ip;
 
 const AP_IP = '192.168.4.1';
 const MASK = '255.255.255.0';
@@ -28,6 +29,11 @@ const NOW_PEERS = 20;
 const QUICK_US = [300, 2500];
 const ROUTER_DHCP_US = [15000, 200000];
 const BOARD_DHCP_US = [2000, 12000];
+const WAN = '198.51.100.';    // the outer addresses of the routers (TEST-NET-2, kept free for examples)
+const WAN_US = [6000, 14000]; // one way from a router to the servers out there: each router has its own
+const WAN_JITTER_US = 1500;
+const WAN_HOPS = 11;          // routers a packet passes on that way
+const NAT_MAX = 600;
 
 /* ------------------------------------------------------------------ */
 /* The WiFi chip of a board                                           */
@@ -238,7 +244,9 @@ class ChipNet {
 /* ------------------------------------------------------------------ */
 
 class Router {
-  // o: { id, label, mac, pos(), subnet }: subnet is the third number of its addresses
+  // o: { id, label, mac, pos(), subnet, outside, noWay(pkt) }: subnet is the third number of
+  // its addresses, outside what its uplink leads to (inet.js), noWay is told of a packet
+  // that wanted out while the uplink was off
   constructor(air, o) {
     this.air = air;
     this.o = o;
@@ -262,16 +270,94 @@ class Router {
     this.self = { mac: o.mac, l2send: (dst, proto, pkt, done) => { this.bridge(dst, o.mac, proto, pkt, this.self); if (done) done(true); return true; } };
     this.lan = this.stack.addIf(this.self, 'lan');
     this.stack.setAddr(this.lan, { ip: this.ip, mask: MASK });
-    this.server = new DhcpServer(this.stack, this.lan, { first: `192.168.${o.subnet}.100`, count: 100, lease: 86400, dns: this.ip, names: true, lag: ROUTER_DHCP_US });
+    this.server = new DhcpServer(this.stack, this.lan, { first: `192.168.${o.subnet}.100`, count: 100, lease: 86400, dns: this.ip, names: true, lag: ROUTER_DHCP_US, upstream: (name) => this.lookup(name) });
     this.cfg = null;
+    // the uplink: what is not for this network leaves through it, under the router's outer address
+    this.outside = o.outside || null;
+    this.uplink = true;
+    this.wanIp = WAN + o.subnet;
+    this.wanLag = WAN_US[0] + air.rand() * (WAN_US[1] - WAN_US[0]);
+    this.natOut = new Map();    // "udp:192.168.1.100:50000" -> the port it has outside
+    this.natIn = new Map();     // "udp:50000" -> { ip, port } inside
+    this.upAt = 0; this.downAt = 0;
+    this.seen = new Set();      // names that were looked up outside already
+    this.passed = { out: 0, in: 0 };
+    if (this.outside) this.outside.routers.add(this);
+    const own = this.self.input;
+    this.self.input = (src, dst, proto, pkt) => { if (proto === 'ip' && this.leaves(pkt)) this.toOutside(pkt); else own(src, dst, proto, pkt); };
   }
 
-  // cfg: { power, ssid, pass, band ('both' | '2' | '5'), ch2, ch5 }
+  get online() { return !!(this.uplink && this.outside && this.cfg && this.cfg.power); }
+
+  // Is a packet that reached the router meant for somewhere else than its own network?
+  leaves(pkt) {
+    return pkt.dst !== LIMITED && pkt.dst !== this.ip && !sameNet(pkt.dst, this.ip, MASK) && (ipNum(pkt.dst) >>> 28) !== 14;
+  }
+
+  // One way to the servers, in microseconds: a little different for every packet, but
+  // never so that a later one overtakes an earlier one.
+  wanDelay() { return this.wanLag + this.air.rand() * WAN_JITTER_US; }
+
+  toOutside(pkt) {
+    const l4 = pkt[pkt.proto];
+    if (!l4) return;
+    if (!this.online) { if (this.o.noWay) this.o.noWay(pkt); return; }
+    const key = `${pkt.proto}:${pkt.src}:${l4.sport}`;
+    let port = this.natOut.get(key);
+    if (!port) {
+      port = l4.sport;
+      while (this.natIn.has(`${pkt.proto}:${port}`)) port = 20000 + Math.floor(this.air.rand() * 40000);
+      this.natOut.set(key, port);
+      this.natIn.set(`${pkt.proto}:${port}`, { ip: pkt.src, port: l4.sport });
+      if (this.natIn.size > NAT_MAX) {
+        const first = this.natIn.keys().next().value, e = this.natIn.get(first);
+        this.natIn.delete(first);
+        this.natOut.delete(`${first.slice(0, first.indexOf(':'))}:${e.ip}:${e.port}`);
+      }
+    }
+    const out = { ...pkt, src: this.wanIp, ttl: pkt.ttl - 1, [pkt.proto]: { ...l4, sport: port } };
+    this.passed.out++;
+    this.upAt = Math.max(this.upAt + 1, this.air.t + this.wanDelay());
+    this.air.at(this.upAt, () => { if (this.online && this.outside.routers.has(this)) this.outside.arrive(out, this); });
+  }
+
+  // A packet from out there for the outer address of this router.
+  fromOutside(ip) {
+    this.downAt = Math.max(this.downAt + 1, this.air.t + this.wanDelay());
+    this.air.at(this.downAt, () => {
+      if (!this.online) return;
+      const l4 = ip[ip.proto];
+      const e = this.natIn.get(`${ip.proto}:${l4.dport}`);
+      if (!e) return;
+      const pkt = { ...ip, dst: e.ip, [ip.proto]: { ...l4, dport: e.port } };
+      const id = ip.id, ttl = ip.ttl - WAN_HOPS;
+      this.passed.in++;
+      this.stack.sendIp(pkt);
+      pkt.id = id; pkt.ttl = ttl;
+    });
+  }
+
+  // The inner address and port behind one of the outer ports, or null.
+  inner(proto, port) { return this.natIn.get(`${proto}:${port}`) || null; }
+
+  // A name that no board of this network has: the router asks out there. Returns
+  // { ip, lag } or null: the first time the answer takes the way there and back.
+  lookup(name) {
+    if (!this.online) return null;
+    const ip = PG.inet.addressOf(name);
+    if (!ip) return null;
+    const known = this.seen.has(name);
+    this.seen.add(name);
+    return { ip, lag: known ? 300 + this.air.rand() * 400 : 2 * this.wanDelay() + 2000 + this.air.rand() * 9000 };
+  }
+
+  // cfg: { power, ssid, pass, band ('both' | '2' | '5'), ch2, ch5, uplink }
   apply(cfg) {
     const key = JSON.stringify(cfg);
     if (key === this.key) return;
     this.key = key;
     this.cfg = cfg;
+    this.uplink = cfg.uplink !== false;
     for (const band of [2, 5]) {
       const on = cfg.power && (cfg.band === 'both' || Number(cfg.band) === band) && cfg.ssid !== '';
       const ap = this.aps[band], radio = this.radios[band];
@@ -319,6 +405,7 @@ class Router {
 
   destroy() {
     for (const b of [2, 5]) { this.aps[b].stop(); this.air.remove(this.radios[b]); }
+    if (this.outside) this.outside.routers.delete(this);
   }
 }
 

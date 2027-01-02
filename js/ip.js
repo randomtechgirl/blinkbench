@@ -11,7 +11,8 @@
 // 1436 bytes and a receive window of four segments.
 //
 // Left out: IP fragments, ICMP, IPv6, multicast groups, TCP options beyond the segment
-// size, and routing between networks (a router here has no internet behind it).
+// size, and routing between networks. What a router sends on to the outside, and what is
+// out there, is in devices.js and inet.js.
 
 (function (PG) {
 'use strict';
@@ -617,7 +618,8 @@ class Stack {
 // shout: answer to everybody, as the server inside the ESP32 does; a router answers the
 // one client. lag: [least, most] microseconds the server takes to find an address and
 // offer it; it confirms one in a third of that. Also a name server for the names the
-// clients gave, when o.names is set.
+// clients gave, when o.names is set; a name it does not know it hands to o.upstream(name),
+// which answers { ip, lag } or null.
 class DhcpServer {
   constructor(stack, iface, o) {
     this.stack = stack; this.iface = iface; this.o = o;
@@ -673,7 +675,10 @@ class DhcpServer {
     const short = q.name.replace(/\.(local|lan|home)$/, '');
     let ip = short === this.stack.hostname.toLowerCase() ? this.iface.ip : null;
     for (const l of this.leases.values()) if (l.name && l.name.toLowerCase() === short && l.until > this.stack.air.t) ip = l.ip;
-    this.stack.udpSend(53, from, port, null, { app: { dns: 'answer', id: q.id, name: q.name, ip }, size: 33 + q.name.length + 1 });
+    const say = (addr) => this.stack.udpSend(53, from, port, null, { app: { dns: 'answer', id: q.id, name: q.name, ip: addr }, size: 33 + q.name.length + 1 });
+    const up = !ip && this.o.upstream ? this.o.upstream(q.name) : null;
+    if (up) this.stack.air.after(up.lag, () => { if (this.iface.server === this) say(up.ip); });
+    else say(ip);
   }
 }
 
@@ -812,6 +817,8 @@ function describe(proto, p) {
     const u = p.udp, a = u.app;
     if (a && a.dhcp) return { proto: 'DHCP', src: p.src, dst: p.dst, info: `DHCP ${DHCP_NAME[a.dhcp]}${a.ip ? ', address ' + a.ip : a.want ? ', asking for ' + a.want : ''}${a.dhcp === 'ack' ? `, for ${a.lease >= 3600 ? Math.round(a.lease / 3600) + ' h' : Math.round(a.lease / 60) + ' min'}` : ''}` };
     if (a && a.dns) return { proto: 'DNS', src: p.src, dst: p.dst, info: a.dns === 'query' ? `Query: address of ${a.name}?` : a.ip ? `Answer: ${a.name} is ${a.ip}` : `Answer: no such name, ${a.name}` };
+    const ntp = (u.sport === 123 || u.dport === 123) && u.data && PG.inet ? PG.inet.ntpInfo(u.data) : null;
+    if (ntp) return { proto: 'NTP', src: p.src, dst: p.dst, info: ntp, more: `${u.sport} → ${u.dport}, ${u.size} bytes` };
     return { proto: 'UDP', src: p.src, dst: p.dst, info: `${u.sport} → ${u.dport}, ${u.size} byte${u.size === 1 ? '' : 's'}` };
   }
   if (p.proto === 'tcp') {
@@ -821,6 +828,8 @@ function describe(proto, p) {
     const http = t.data.length ? httpLine(t.data) : null;
     const tail = `${t.sport} → ${t.dport} [${flags}] Seq=${t.rseq}${t.flags.includes('A') ? ' Ack=' + t.rack : ''} Win=${t.win} Len=${t.data.length}${t.mss ? ' MSS=' + t.mss : ''}`;
     if (http) return { proto: 'HTTP', src: p.src, dst: p.dst, info: http, more: tail };
+    const mqtt = t.data.length && (t.sport === 1883 || t.dport === 1883) && PG.inet ? PG.inet.mqttInfo(t.data) : null;
+    if (mqtt) return { proto: 'MQTT', src: p.src, dst: p.dst, info: mqtt, more: tail };
     return { proto: 'TCP', src: p.src, dst: p.dst, info: t.refused ? tail + ' (nothing listens on that port)' : tail };
   }
   return { proto: 'IP', src: p.src, dst: p.dst, info: p.proto };

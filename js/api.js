@@ -39,6 +39,13 @@ const CONSTS = {
   MSBFIRST: 1, LSBFIRST: 0,
   RGB_BRIGHTNESS: 64,
   NULL: 0,
+  // FreeRTOS
+  pdTRUE: 1, pdFALSE: 0, pdPASS: 1, pdFAIL: 0, errQUEUE_FULL: 0, errQUEUE_EMPTY: 0,
+  portMAX_DELAY: 0xFFFFFFFF, portTICK_PERIOD_MS: 1, portTICK_RATE_MS: 1, configTICK_RATE_HZ: 1000,
+  tskIDLE_PRIORITY: 0, configMAX_PRIORITIES: 25, configMINIMAL_STACK_SIZE: 768, tskNO_AFFINITY: 0x7FFFFFFF,
+  portMUX_INITIALIZER_UNLOCKED: 0,
+  eNoAction: 0, eSetBits: 1, eIncrement: 2, eSetValueWithOverwrite: 3, eSetValueWithoutOverwrite: 4,
+  eRunning: 0, eReady: 1, eBlocked: 2, eSuspended: 3, eDeleted: 4,
   DHT11: 11, DHT21: 21, DHT22: 22, AM2302: 22,
   NEO_RGB: 6, NEO_GRB: 82, NEO_RGBW: 198, NEO_GRBW: 210, NEO_KHZ800: 0, NEO_KHZ400: 256,
   RF24_PA_MIN: 0, RF24_PA_LOW: 1, RF24_PA_HIGH: 2, RF24_PA_MAX: 3,
@@ -66,6 +73,16 @@ const CONSTS = {
   DS3231_SquareWave1Hz: 0x00, DS3231_SquareWave1kHz: 0x08, DS3231_SquareWave4kHz: 0x10, DS3231_SquareWave8kHz: 0x18, DS3231_OFF: 0x1C,
   DS3231_A1_PerSecond: 0x0F, DS3231_A1_Second: 0x0E, DS3231_A1_Minute: 0x0C, DS3231_A1_Hour: 0x08, DS3231_A1_Date: 0x00, DS3231_A1_Day: 0x10,
   DS3231_A2_PerMinute: 0x7, DS3231_A2_Minute: 0x6, DS3231_A2_Hour: 0x4, DS3231_A2_Date: 0x0, DS3231_A2_Day: 0x8,
+  // PCF8574: the names one of its libraries has for the pins, and what lastError() answers
+  P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7,
+  PCF8574_OK: 0x00, PCF8574_PIN_ERROR: 0x81, PCF8574_I2C_ERROR: 0x82, PCF8574_INITIAL_VALUE: 0xFF,
+  // ADS1115: the gain and rate bits of its configuration, and the inputs a conversion compares
+  GAIN_TWOTHIRDS: 0x0000, GAIN_ONE: 0x0200, GAIN_TWO: 0x0400, GAIN_FOUR: 0x0600, GAIN_EIGHT: 0x0800, GAIN_SIXTEEN: 0x0A00,
+  RATE_ADS1115_8SPS: 0x0000, RATE_ADS1115_16SPS: 0x0020, RATE_ADS1115_32SPS: 0x0040, RATE_ADS1115_64SPS: 0x0060,
+  RATE_ADS1115_128SPS: 0x0080, RATE_ADS1115_250SPS: 0x00A0, RATE_ADS1115_475SPS: 0x00C0, RATE_ADS1115_860SPS: 0x00E0,
+  ADS1X15_ADDRESS: 0x48,
+  ADS1X15_REG_CONFIG_MUX_DIFF_0_1: 0x0000, ADS1X15_REG_CONFIG_MUX_DIFF_0_3: 0x1000, ADS1X15_REG_CONFIG_MUX_DIFF_1_3: 0x2000, ADS1X15_REG_CONFIG_MUX_DIFF_2_3: 0x3000,
+  ADS1X15_REG_CONFIG_MUX_SINGLE_0: 0x4000, ADS1X15_REG_CONFIG_MUX_SINGLE_1: 0x5000, ADS1X15_REG_CONFIG_MUX_SINGLE_2: 0x6000, ADS1X15_REG_CONFIG_MUX_SINGLE_3: 0x7000,
   TIMESTAMP_FULL: 0, TIMESTAMP_TIME: 1, TIMESTAMP_DATE: 2,
   NO_KEY: 0, IDLE: 0, PRESSED: 1, HOLD: 2, RELEASED: 3,
   SEG_A: 0x01, SEG_B: 0x02, SEG_C: 0x04, SEG_D: 0x08, SEG_E: 0x10, SEG_F: 0x20, SEG_G: 0x40, SEG_DP: 0x80,
@@ -100,6 +117,11 @@ const CONSTS = {
   HTTPC_ERROR_CONNECTION_LOST: -5, HTTPC_ERROR_NO_HTTP_SERVER: -7, HTTPC_ERROR_READ_TIMEOUT: -11,
   HTTP_PUT: 8, HTTP_DELETE: 4,
   HTTP_GET: 1, HTTP_POST: 2, HTTP_ANY: 127,
+  // PubSubClient: what client.state() answers, and the sizes the library starts with
+  MQTT_CONNECTION_TIMEOUT: -4, MQTT_CONNECTION_LOST: -3, MQTT_CONNECT_FAILED: -2, MQTT_DISCONNECTED: -1, MQTT_CONNECTED: 0,
+  MQTT_CONNECT_BAD_PROTOCOL: 1, MQTT_CONNECT_BAD_CLIENT_ID: 2, MQTT_CONNECT_UNAVAILABLE: 3, MQTT_CONNECT_BAD_CREDENTIALS: 4, MQTT_CONNECT_UNAUTHORIZED: 5,
+  MQTT_MAX_PACKET_SIZE: 256, MQTT_KEEPALIVE: 15, MQTT_SOCKET_TIMEOUT: 15, MQTTQOS0: 0, MQTTQOS1: 1,
+  SNTP_SYNC_STATUS_RESET: 0, SNTP_SYNC_STATUS_COMPLETED: 1, SNTP_SYNC_STATUS_IN_PROGRESS: 2, SNTP_OPMODE_POLL: 0, ESP_SNTP_OPMODE_POLL: 0,
   ESP_SLEEP_WAKEUP_UNDEFINED: 0, ESP_SLEEP_WAKEUP_EXT0: 2, ESP_SLEEP_WAKEUP_EXT1: 3, ESP_SLEEP_WAKEUP_TIMER: 4, ESP_SLEEP_WAKEUP_TOUCHPAD: 5,
   ...gpioNumConstants(),
   ...noteConstants(),
@@ -184,7 +206,7 @@ const FUNCS = {
     doc: 'Waits for a pulse on the pin and returns its length in microseconds, or 0 after the timeout (default one second).' },
   pulseInLong: { ret: 'u32', gen: true, group: 'Time', sig: 'pulseInLong(pin, HIGH | LOW, [timeoutUs])',
     doc: 'Same as pulseIn().' },
-  yield: { ret: 'void', group: 'Time', sig: 'yield()', doc: 'Lets background tasks run. No effect in the simulator.' },
+  yield: { ret: 'void', gen: true, group: 'Time', sig: 'yield()', doc: 'Lets the other tasks of the same priority run. Without tasks of your own it has no effect.' },
 
   // ---- Interrupts
   attachInterrupt: { ret: 'void', group: 'Interrupts', sig: 'attachInterrupt(pin, handler, RISING | FALLING | CHANGE)',
@@ -194,6 +216,149 @@ const FUNCS = {
     doc: 'Returns the pin unchanged. On the ESP32 every GPIO can be an interrupt.' },
   noInterrupts: { ret: 'void', group: 'Interrupts', sig: 'noInterrupts()', doc: 'Holds back interrupt handlers until interrupts().' },
   interrupts: { ret: 'void', group: 'Interrupts', sig: 'interrupts()', doc: 'Re-enables interrupt handlers.' },
+
+  // ---- FreeRTOS: tasks
+  xTaskCreate: { ret: 'i32', gen: true, ref: [5], ptr: [3], group: 'Tasks', sig: 'xTaskCreate(function, "name", stackBytes, parameter, priority, &handle)',
+    doc: 'Starts a task: a function of the form void name(void *parameter) that runs next to loop() and never returns. It loops for ever with a vTaskDelay() in the loop, or ends with vTaskDelete(NULL). 2048 bytes of stack are enough for most tasks, 4096 for one that uses WiFi. The priority runs from 0 to 24, and loop() has 1: a task with a higher one runs whenever it does not wait. parameter and &handle can be NULL. Returns pdPASS.' },
+  xTaskCreatePinnedToCore: { ret: 'i32', gen: true, ref: [5], ptr: [3], group: 'Tasks', sig: 'xTaskCreatePinnedToCore(function, "name", stackBytes, parameter, priority, &handle, core)',
+    doc: 'Like xTaskCreate(), for one core only: 0 or 1 on the ESP32 and S3, where loop() runs on core 1. The C3, C5 and C6 have core 0 alone. A task that is not pinned runs on whichever core is free.' },
+  vTaskDelete: { ret: 'void', gen: true, group: 'Tasks', sig: 'vTaskDelete(handle)', doc: 'Ends a task. vTaskDelete(NULL) ends the task that calls it, which is how a task function finishes: simply returning from it crashes the chip.' },
+  vTaskDelay: { ret: 'void', gen: true, group: 'Tasks', sig: 'vTaskDelay(ticks)', doc: 'Lets the task wait and the others run. One tick is a millisecond here, so vTaskDelay(500), vTaskDelay(500 / portTICK_PERIOD_MS) and vTaskDelay(pdMS_TO_TICKS(500)) are the same. delay() does the same thing.' },
+  vTaskDelayUntil: { ret: 'void', gen: true, ref: [0], group: 'Tasks', sig: 'vTaskDelayUntil(&lastWake, ticks)', doc: 'Waits until ticks after the moment in lastWake and notes the new moment there, so a loop keeps an exact period however long its work takes. Start with TickType_t lastWake = xTaskGetTickCount();' },
+  xTaskDelayUntil: { ret: 'i32', gen: true, ref: [0], group: 'Tasks', quiet: true },
+  pdMS_TO_TICKS: { ret: 'u32', group: 'Tasks', sig: 'pdMS_TO_TICKS(ms)', doc: 'Milliseconds as ticks. On the ESP32 a tick is one millisecond.' },
+  pdTICKS_TO_MS: { ret: 'u32', group: 'Tasks', quiet: true },
+  xTaskGetTickCount: { ret: 'u32', group: 'Tasks', sig: 'xTaskGetTickCount()', doc: 'Ticks since the board started, the same number as millis().' },
+  xTaskGetTickCountFromISR: { ret: 'u32', group: 'Tasks', quiet: true },
+  vTaskSuspend: { ret: 'void', gen: true, group: 'Tasks', sig: 'vTaskSuspend(handle)', doc: 'Stops a task until vTaskResume(). NULL is the task that calls.' },
+  vTaskResume: { ret: 'void', gen: true, group: 'Tasks', sig: 'vTaskResume(handle)', doc: 'Lets a suspended task run again.' },
+  xTaskResumeFromISR: { ret: 'i32', group: 'Tasks', quiet: true },
+  uxTaskPriorityGet: { ret: 'u32', group: 'Tasks', sig: 'uxTaskPriorityGet(handle)', doc: 'The priority of a task. NULL is the task that calls.' },
+  vTaskPrioritySet: { ret: 'void', gen: true, group: 'Tasks', sig: 'vTaskPrioritySet(handle, priority)', doc: 'Changes the priority of a task.' },
+  xTaskGetCurrentTaskHandle: { ret: 'unknown', group: 'Tasks', sig: 'xTaskGetCurrentTaskHandle()', doc: 'The handle of the task that calls.' },
+  pcTaskGetName: { ret: 'String', group: 'Tasks', sig: 'pcTaskGetName(handle)', doc: 'The name a task was created with. loop() runs in "loopTask".' },
+  pcTaskGetTaskName: { ret: 'String', group: 'Tasks', quiet: true },
+  xTaskGetHandle: { ret: 'unknown', group: 'Tasks', quiet: true },
+  eTaskGetState: { ret: 'i32', group: 'Tasks', sig: 'eTaskGetState(handle)', doc: 'eRunning, eReady, eBlocked (it waits), eSuspended or eDeleted.' },
+  uxTaskGetNumberOfTasks: { ret: 'u32', group: 'Tasks', quiet: true },
+  uxTaskGetStackHighWaterMark: { ret: 'u32', group: 'Tasks', sig: 'uxTaskGetStackHighWaterMark(handle)', doc: 'How many bytes of its stack a task has never used. The simulator estimates it from how deep the calls of the task went.' },
+  xPortGetCoreID: { ret: 'i32', group: 'Tasks', sig: 'xPortGetCoreID()', doc: 'The core the calling task runs on: 0 or 1.' },
+  xPortInIsrContext: { ret: 'i32', group: 'Tasks', quiet: true },
+  taskYIELD: { ret: 'void', gen: true, group: 'Tasks', sig: 'taskYIELD()', doc: 'Lets the other tasks of the same priority run now instead of at the end of the tick.' },
+  portYIELD: { ret: 'void', gen: true, group: 'Tasks', quiet: true },
+  portYIELD_FROM_ISR: { ret: 'void', group: 'Tasks', sig: 'portYIELD_FROM_ISR(woken)', doc: 'At the end of an interrupt handler: switches to the task the handler woke, if that one ranks higher. The simulator does that in any case.' },
+  portENTER_CRITICAL: { ret: 'void', group: 'Tasks', sig: 'portENTER_CRITICAL(&mux)', doc: 'Holds back interrupts and task switches until portEXIT_CRITICAL(&mux), to read or change a variable that a handler uses too. Declare portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED; Inside a handler the names end in _ISR.' },
+  portEXIT_CRITICAL: { ret: 'void', group: 'Tasks', quiet: true },
+  portENTER_CRITICAL_ISR: { ret: 'void', group: 'Tasks', quiet: true },
+  portEXIT_CRITICAL_ISR: { ret: 'void', group: 'Tasks', quiet: true },
+  portENTER_CRITICAL_SAFE: { ret: 'void', group: 'Tasks', quiet: true },
+  portEXIT_CRITICAL_SAFE: { ret: 'void', group: 'Tasks', quiet: true },
+  taskENTER_CRITICAL: { ret: 'void', group: 'Tasks', quiet: true },
+  taskEXIT_CRITICAL: { ret: 'void', group: 'Tasks', quiet: true },
+
+  // ---- FreeRTOS: queues
+  xQueueCreate: { ret: 'unknown', group: 'Queues', sig: 'xQueueCreate(length, sizeof(item))', doc: 'Makes a queue that holds up to length items of one size: numbers, structs or char arrays. It returns a QueueHandle_t. A queue carries values from one task to another, or from an interrupt handler to a task.' },
+  xQueueSend: { ret: 'i32', gen: true, ref: [1], group: 'Queues', sig: 'xQueueSend(queue, &item, ticksToWait)', doc: 'Puts a copy of item at the end of the queue. While the queue is full the task waits, at most ticksToWait (portMAX_DELAY: for ever, 0: not at all). Returns pdTRUE when the item went in.' },
+  xQueueSendToBack: { ret: 'i32', gen: true, ref: [1], group: 'Queues', quiet: true },
+  xQueueSendToFront: { ret: 'i32', gen: true, ref: [1], group: 'Queues', sig: 'xQueueSendToFront(queue, &item, ticksToWait)', doc: 'Like xQueueSend(), but the item goes to the front and is received next.' },
+  xQueueOverwrite: { ret: 'i32', gen: true, ref: [1], group: 'Queues', sig: 'xQueueOverwrite(queue, &item)', doc: 'For a queue of length 1 that holds the latest value: replaces what is in it.' },
+  xQueueReceive: { ret: 'i32', gen: true, ref: [1], group: 'Queues', sig: 'xQueueReceive(queue, &item, ticksToWait)', doc: 'Takes the oldest item out of the queue into item. While the queue is empty the task waits, at most ticksToWait, and uses no processor time meanwhile. Returns pdTRUE when it got one.' },
+  xQueuePeek: { ret: 'i32', gen: true, ref: [1], group: 'Queues', sig: 'xQueuePeek(queue, &item, ticksToWait)', doc: 'Like xQueueReceive(), but the item stays in the queue.' },
+  xQueueSendFromISR: { ret: 'i32', ref: [1, 2], group: 'Queues', sig: 'xQueueSendFromISR(queue, &item, &woken)', doc: 'xQueueSend() for interrupt handlers: it never waits. woken is a BaseType_t that becomes pdTRUE when a task with a higher priority was woken; it can be NULL.' },
+  xQueueSendToBackFromISR: { ret: 'i32', ref: [1, 2], group: 'Queues', quiet: true },
+  xQueueSendToFrontFromISR: { ret: 'i32', ref: [1, 2], group: 'Queues', quiet: true },
+  xQueueOverwriteFromISR: { ret: 'i32', ref: [1, 2], group: 'Queues', quiet: true },
+  xQueueReceiveFromISR: { ret: 'i32', ref: [1, 2], group: 'Queues', quiet: true },
+  uxQueueMessagesWaiting: { ret: 'u32', group: 'Queues', sig: 'uxQueueMessagesWaiting(queue)', doc: 'How many items are in the queue.' },
+  uxQueueMessagesWaitingFromISR: { ret: 'u32', group: 'Queues', quiet: true },
+  uxQueueSpacesAvailable: { ret: 'u32', group: 'Queues', sig: 'uxQueueSpacesAvailable(queue)', doc: 'How many more items fit.' },
+  xQueueIsQueueEmptyFromISR: { ret: 'i32', group: 'Queues', quiet: true },
+  xQueueIsQueueFullFromISR: { ret: 'i32', group: 'Queues', quiet: true },
+  xQueueReset: { ret: 'i32', group: 'Queues', sig: 'xQueueReset(queue)', doc: 'Empties the queue.' },
+  vQueueDelete: { ret: 'void', group: 'Queues', quiet: true },
+
+  // ---- FreeRTOS: semaphores
+  xSemaphoreCreateBinary: { ret: 'unknown', group: 'Semaphores', sig: 'xSemaphoreCreateBinary()', doc: 'A signal from one place to another: someone gives it, a task takes it and waits until then. It starts empty. Returns a SemaphoreHandle_t.' },
+  xSemaphoreCreateCounting: { ret: 'unknown', group: 'Semaphores', sig: 'xSemaphoreCreateCounting(max, initial)', doc: 'A semaphore that can be given up to max times before it is taken.' },
+  xSemaphoreCreateMutex: { ret: 'unknown', group: 'Semaphores', sig: 'xSemaphoreCreateMutex()', doc: 'A lock for something several tasks use, such as Serial or a display: take it, do the work, give it back. Only the task that took it can give it back, and while a higher task waits for it, the one that holds it runs with that priority.' },
+  xSemaphoreCreateRecursiveMutex: { ret: 'unknown', group: 'Semaphores', quiet: true },
+  xSemaphoreTake: { ret: 'i32', gen: true, group: 'Semaphores', sig: 'xSemaphoreTake(semaphore, ticksToWait)', doc: 'Takes the semaphore or the mutex. While there is nothing to take the task waits, at most ticksToWait (portMAX_DELAY: for ever). Returns pdTRUE when it got it.' },
+  xSemaphoreGive: { ret: 'i32', gen: true, group: 'Semaphores', sig: 'xSemaphoreGive(semaphore)', doc: 'Gives the semaphore, or gives a mutex back. The task that waits for it with the highest priority goes on.' },
+  xSemaphoreTakeRecursive: { ret: 'i32', gen: true, group: 'Semaphores', quiet: true },
+  xSemaphoreGiveRecursive: { ret: 'i32', gen: true, group: 'Semaphores', quiet: true },
+  xSemaphoreGiveFromISR: { ret: 'i32', ref: [1], group: 'Semaphores', sig: 'xSemaphoreGiveFromISR(semaphore, &woken)', doc: 'xSemaphoreGive() for interrupt handlers: the usual way for a handler to wake a task that does the real work. woken can be NULL. Not for a mutex.' },
+  xSemaphoreTakeFromISR: { ret: 'i32', ref: [1], group: 'Semaphores', quiet: true },
+  uxSemaphoreGetCount: { ret: 'u32', group: 'Semaphores', sig: 'uxSemaphoreGetCount(semaphore)', doc: 'How often the semaphore can be taken right now. For a mutex: 1 when it is free.' },
+  xSemaphoreGetMutexHolder: { ret: 'unknown', group: 'Semaphores', quiet: true },
+  vSemaphoreDelete: { ret: 'void', group: 'Semaphores', quiet: true },
+
+  // ---- FreeRTOS: task notifications
+  xTaskNotifyGive: { ret: 'i32', gen: true, group: 'Task notifications', sig: 'xTaskNotifyGive(handle)', doc: 'Wakes one task directly, without a semaphore in between: every task has a counter of its own, and this adds one to it.' },
+  ulTaskNotifyTake: { ret: 'u32', gen: true, group: 'Task notifications', sig: 'ulTaskNotifyTake(clearOnExit, ticksToWait)', doc: 'Waits until the calling task has been notified and returns its counter, or 0 when the time ran out. With pdTRUE the counter goes back to 0, with pdFALSE it goes down by one.' },
+  xTaskNotify: { ret: 'i32', gen: true, group: 'Task notifications', sig: 'xTaskNotify(handle, value, action)', doc: 'Notifies a task with a 32-bit value. action is eSetBits, eIncrement, eSetValueWithOverwrite, eSetValueWithoutOverwrite or eNoAction.' },
+  xTaskNotifyWait: { ret: 'i32', gen: true, ref: [2], group: 'Task notifications', sig: 'xTaskNotifyWait(clearOnEntry, clearOnExit, &value, ticksToWait)', doc: 'Waits for xTaskNotify() and puts the value of the task into value. The first two arguments are the bits to clear before and after: 0 and 0xFFFFFFFF are the usual pair.' },
+  vTaskNotifyGiveFromISR: { ret: 'void', ref: [1], group: 'Task notifications', sig: 'vTaskNotifyGiveFromISR(handle, &woken)', doc: 'xTaskNotifyGive() for interrupt handlers.' },
+  xTaskNotifyFromISR: { ret: 'i32', ref: [3], group: 'Task notifications', sig: 'xTaskNotifyFromISR(handle, value, action, &woken)', doc: 'xTaskNotify() for interrupt handlers.' },
+  xTaskNotifyStateClear: { ret: 'i32', group: 'Task notifications', quiet: true },
+  ulTaskNotifyValueClear: { ret: 'u32', group: 'Task notifications', quiet: true },
+
+  // ---- FreeRTOS: software timers
+  xTimerCreate: { ret: 'unknown', group: 'Software timers', sig: 'xTimerCreate("name", periodTicks, autoReload, id, callback)', doc: 'Makes a timer that calls void callback(TimerHandle_t timer) after periodTicks: again and again with pdTRUE, once with pdFALSE. It runs from xTimerStart() on. id is a number of your choice that pvTimerGetTimerID() hands back, so one callback can serve several timers.' },
+  xTimerStart: { ret: 'i32', group: 'Software timers', sig: 'xTimerStart(timer, ticksToWait)', doc: 'Starts the timer. Its period begins now.' },
+  xTimerStop: { ret: 'i32', group: 'Software timers', sig: 'xTimerStop(timer, ticksToWait)', doc: 'Stops the timer.' },
+  xTimerReset: { ret: 'i32', group: 'Software timers', sig: 'xTimerReset(timer, ticksToWait)', doc: 'Starts the period again from now: the way to build a timeout that every event pushes back.' },
+  xTimerChangePeriod: { ret: 'i32', group: 'Software timers', sig: 'xTimerChangePeriod(timer, periodTicks, ticksToWait)', doc: 'Gives the timer a new period and starts it.' },
+  xTimerDelete: { ret: 'i32', group: 'Software timers', quiet: true },
+  xTimerIsTimerActive: { ret: 'i32', group: 'Software timers', sig: 'xTimerIsTimerActive(timer)', doc: 'pdTRUE while the timer runs.' },
+  pvTimerGetTimerID: { ret: 'unknown', group: 'Software timers', sig: 'pvTimerGetTimerID(timer)', doc: 'The id the timer was created with.' },
+  vTimerSetTimerID: { ret: 'void', group: 'Software timers', quiet: true },
+  pcTimerGetName: { ret: 'String', group: 'Software timers', quiet: true },
+  xTimerGetPeriod: { ret: 'u32', group: 'Software timers', quiet: true },
+  xTimerStartFromISR: { ret: 'i32', ref: [1], group: 'Software timers', quiet: true },
+  xTimerStopFromISR: { ret: 'i32', ref: [1], group: 'Software timers', quiet: true },
+  xTimerResetFromISR: { ret: 'i32', ref: [1], group: 'Software timers', quiet: true },
+  xTimerChangePeriodFromISR: { ret: 'i32', ref: [2], group: 'Software timers', quiet: true },
+
+  // ---- Hardware timers
+  timerBegin: { ret: 'unknown', group: 'Hardware timers', sig: 'timerBegin(frequency)',
+    doc: 'Starts one of the hardware timers of the chip counting at frequency hertz, from 1221 Hz to 40 MHz; timerBegin(1000000) counts microseconds. Returns a hw_timer_t *, or NULL. The ESP32 and S3 have four timers, the C3, C5 and C6 two. The form of core 2.x works as well: timerBegin(number, divider, true) counts 80 MHz divided by divider.' },
+  timerAttachInterrupt: { ret: 'void', group: 'Hardware timers', sig: 'timerAttachInterrupt(timer, handler)',
+    doc: 'Names the function that the alarm of the timer calls: void ARDUINO_ISR_ATTR handler(). It is an interrupt handler, so keep it tiny and hand the work to loop() or to a task. Core 2.x has a third argument, true.' },
+  timerAttachInterruptArg: { ret: 'void', ptr: [2], group: 'Hardware timers', quiet: true },
+  timerDetachInterrupt: { ret: 'void', group: 'Hardware timers', quiet: true },
+  timerAlarm: { ret: 'void', group: 'Hardware timers', sig: 'timerAlarm(timer, value, autoReload, reloadCount)',
+    doc: 'Calls the handler when the counter reaches value. With autoReload true the counter starts again at 0 each time, so the handler is called at a fixed rate, reloadCount times or for ever with 0. Core 2.x does the same with timerAlarmWrite(timer, value, autoReload) and timerAlarmEnable(timer).' },
+  timerAlarmWrite: { ret: 'void', group: 'Hardware timers', quiet: true },
+  timerAlarmEnable: { ret: 'void', group: 'Hardware timers', quiet: true },
+  timerAlarmDisable: { ret: 'void', group: 'Hardware timers', quiet: true },
+  timerAlarmEnabled: { ret: 'bool', group: 'Hardware timers', quiet: true },
+  timerStart: { ret: 'void', group: 'Hardware timers', sig: 'timerStart(timer)', doc: 'Lets the counter run again after timerStop(timer).' },
+  timerStop: { ret: 'void', group: 'Hardware timers', quiet: true },
+  timerRestart: { ret: 'void', group: 'Hardware timers', sig: 'timerRestart(timer)', doc: 'Sets the counter back to 0.' },
+  timerStarted: { ret: 'bool', group: 'Hardware timers', quiet: true },
+  timerRead: { ret: 'i64', group: 'Hardware timers', sig: 'timerRead(timer)', doc: 'The counter. timerReadMicros(), timerReadMillis() and timerReadSeconds() give it as time.' },
+  timerWrite: { ret: 'void', group: 'Hardware timers', sig: 'timerWrite(timer, value)', doc: 'Sets the counter.' },
+  timerReadMicros: { ret: 'i64', group: 'Hardware timers', quiet: true },
+  timerReadMillis: { ret: 'i64', group: 'Hardware timers', quiet: true },
+  timerReadMilis: { ret: 'i64', group: 'Hardware timers', quiet: true },
+  timerReadSeconds: { ret: 'float', group: 'Hardware timers', quiet: true },
+  timerGetFrequency: { ret: 'u32', group: 'Hardware timers', quiet: true },
+  timerEnd: { ret: 'void', group: 'Hardware timers', sig: 'timerEnd(timer)', doc: 'Stops the timer and gives it back.' },
+
+  // ---- Task watchdog
+  esp_task_wdt_init: { ret: 'i32', group: 'Watchdog', sig: 'esp_task_wdt_init(seconds, panic)', doc: 'Sets the time of the task watchdog, 5 seconds at first. Core 3.x takes a struct in place of the two numbers: esp_task_wdt_config_t config; config.timeout_ms = 3000; config.trigger_panic = true; esp_task_wdt_init(&config);' },
+  esp_task_wdt_reconfigure: { ret: 'i32', group: 'Watchdog', quiet: true },
+  esp_task_wdt_deinit: { ret: 'i32', group: 'Watchdog', quiet: true },
+  esp_task_wdt_add: { ret: 'i32', group: 'Watchdog', sig: 'esp_task_wdt_add(handle)', doc: 'Puts a task under the watchdog: from now on it has to call esp_task_wdt_reset() within the time, or the chip restarts. NULL is the task that calls.' },
+  esp_task_wdt_delete: { ret: 'i32', group: 'Watchdog', quiet: true },
+  esp_task_wdt_reset: { ret: 'i32', group: 'Watchdog', sig: 'esp_task_wdt_reset()', doc: 'Tells the watchdog that the calling task is alive.' },
+  enableLoopWDT: { ret: 'void', group: 'Watchdog', sig: 'enableLoopWDT()', doc: 'Puts loop() under the watchdog: a round of loop() that takes longer than its time restarts the chip. feedLoopWDT() inside a long round tells it that all is well.' },
+  disableLoopWDT: { ret: 'void', group: 'Watchdog', quiet: true },
+  feedLoopWDT: { ret: 'void', group: 'Watchdog', quiet: true },
+  disableCore0WDT: { ret: 'void', group: 'Watchdog', sig: 'disableCore0WDT()', doc: 'Stops the watchdog from looking after the idle task of core 0, which a task that never waits keeps from running. enableCore0WDT() switches it on again.' },
+  enableCore0WDT: { ret: 'void', group: 'Watchdog', quiet: true },
+  disableCore1WDT: { ret: 'void', group: 'Watchdog', quiet: true },
+  enableCore1WDT: { ret: 'void', group: 'Watchdog', quiet: true },
 
   // ---- Math
   map: { ret: 'i32', group: 'Math', sig: 'map(x, inMin, inMax, outMin, outMax)',
@@ -285,6 +450,40 @@ const FUNCS = {
   esp_read_mac: { ret: 'i32', ref: [0], group: 'ESP-NOW', quiet: true },
   esp_err_to_name: { ret: 'String', group: 'ESP-NOW', sig: 'esp_err_to_name(code)', doc: 'The name of an error code, for example ESP_ERR_ESPNOW_NOT_FOUND.' },
 
+  // ---- The clock
+  configTime: { ret: 'void', group: 'Clock', sig: 'configTime(gmtOffsetSec, daylightOffsetSec, "pool.ntp.org")',
+    doc: 'Names up to three time servers and starts asking the first one: once the board is on the network of a WiFi router, the clock of the chip is set within a second or two and again every hour. The first number is the distance to UTC in seconds, 3600 for Central Europe; the second is added in summer. The chip does not know when summer is where you live: with a second number other than 0 it uses the dates of the USA. configTzTime() gets that right.' },
+  configTzTime: { ret: 'void', group: 'Clock', sig: 'configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org")',
+    doc: 'Like configTime(), with the time zone as a POSIX text: the name and the hours behind UTC (negative east of Greenwich), the name of the summer time, and when it starts and ends: M3.5.0 is the last Sunday of March, /3 means at three o\u2019clock. "UTC0" is plain UTC.' },
+  getLocalTime: { ret: 'bool', gen: true, ref: [0], group: 'Clock', sig: 'getLocalTime(&timeinfo, [timeoutMs])',
+    doc: 'Fills a struct tm with the local time. Returns false when the clock has not been set by a time server yet, after waiting up to five seconds for that. Declare struct tm timeinfo; and read timeinfo.tm_hour, tm_min, tm_sec, tm_mday, tm_mon (0 to 11), tm_year (years since 1900), tm_wday (0 is Sunday), tm_yday and tm_isdst.' },
+  time: { ret: 'i64', ref: [0], group: 'Clock', sig: 'time(NULL)  /  time(&now)',
+    doc: 'The clock of the chip in seconds since 1 January 1970, UTC. Until a time server has answered it counts from the moment the board got power, so the number is small. It runs on through ESP.restart() and through deep sleep.' },
+  localtime: { ret: 'unknown', ref: [0], group: 'Clock', sig: 'struct tm *t = localtime(&now);',
+    doc: 'Splits seconds since 1970 into the fields of a struct tm, in the time zone that was set. Read them with ->: t->tm_hour.' },
+  gmtime: { ret: 'unknown', ref: [0], group: 'Clock', sig: 'struct tm *t = gmtime(&now);', doc: 'The same in UTC.' },
+  localtime_r: { ret: 'unknown', ref: [0, 1], group: 'Clock', sig: 'localtime_r(&now, &timeinfo)', doc: 'Like localtime(), into a struct tm of your own.' },
+  gmtime_r: { ret: 'unknown', ref: [0, 1], group: 'Clock', quiet: true },
+  mktime: { ret: 'i64', ref: [0], group: 'Clock', sig: 'mktime(&timeinfo)',
+    doc: 'The other way round: seconds since 1970 for the local time in a struct tm. It also tidies the struct: 70 seconds become one minute and ten, and the day of the week is worked out. Set tm_isdst to -1 to let it decide whether summer time applies.' },
+  strftime: { ret: 'i32', ref: [3], group: 'Clock', sig: 'strftime(buffer, sizeof(buffer), "%d.%m.%Y %H:%M:%S", &timeinfo)',
+    doc: 'Writes a struct tm as text into a char array. %Y year, %m month, %d day, %H hour, %M minute, %S second, %A and %a the day of the week, %B and %b the month, %j day of the year, %I and %p the hour with AM or PM, %Z and %z the time zone, %F is %Y-%m-%d and %T is %H:%M:%S. Returns the length, or 0 when the text does not fit. Serial.println(&timeinfo, "%H:%M:%S") prints the same without a buffer.' },
+  difftime: { ret: 'float', group: 'Clock', sig: 'difftime(later, earlier)', doc: 'The seconds between two times.' },
+  gettimeofday: { ret: 'i32', ref: [0], group: 'Clock', sig: 'gettimeofday(&tv, NULL)', doc: 'The clock with its microseconds: fills a struct timeval with tv_sec, the seconds since 1970, and tv_usec.' },
+  settimeofday: { ret: 'i32', ref: [0], group: 'Clock', sig: 'settimeofday(&tv, NULL)', doc: 'Sets the clock of the chip by hand from a struct timeval, without a time server.' },
+  asctime: { ret: 'String', ref: [0], group: 'Clock', quiet: true }, ctime: { ret: 'String', ref: [0], group: 'Clock', quiet: true },
+  setenv: { ret: 'i32', group: 'Clock', sig: 'setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1)', doc: 'Sets the time zone by hand, in the same form as configTzTime(). Follow it with tzset().' },
+  tzset: { ret: 'void', group: 'Clock', sig: 'tzset()', doc: 'Makes the clock functions use the time zone that setenv("TZ", ...) named.' },
+  getenv: { ret: 'String', group: 'Clock', quiet: true },
+  sntp_set_sync_interval: { ret: 'void', group: 'Clock', sig: 'sntp_set_sync_interval(ms)', doc: 'How often the chip asks the time server again: every hour unless you say otherwise, and never more often than every 15 seconds.' },
+  sntp_get_sync_interval: { ret: 'u32', group: 'Clock', quiet: true },
+  sntp_get_sync_status: { ret: 'i32', group: 'Clock', sig: 'sntp_get_sync_status()', doc: 'SNTP_SYNC_STATUS_COMPLETED once after every answer of the time server, SNTP_SYNC_STATUS_IN_PROGRESS while a request is out, otherwise SNTP_SYNC_STATUS_RESET.' },
+  sntp_set_time_sync_notification_cb: { ret: 'void', group: 'Clock', sig: 'sntp_set_time_sync_notification_cb(onTime)', doc: 'Names a function that is called every time the clock was set: void onTime(struct timeval *tv).' },
+  sntp_setoperatingmode: { ret: 'void', group: 'Clock', quiet: true }, sntp_setservername: { ret: 'void', group: 'Clock', quiet: true }, sntp_init: { ret: 'void', group: 'Clock', quiet: true },
+  sntp_stop: { ret: 'void', group: 'Clock', quiet: true }, sntp_enabled: { ret: 'bool', group: 'Clock', quiet: true }, sntp_restart: { ret: 'bool', group: 'Clock', quiet: true },
+  esp_sntp_setoperatingmode: { ret: 'void', group: 'Clock', quiet: true }, esp_sntp_setservername: { ret: 'void', group: 'Clock', quiet: true }, esp_sntp_init: { ret: 'void', group: 'Clock', quiet: true },
+  esp_sntp_stop: { ret: 'void', group: 'Clock', quiet: true }, esp_sntp_enabled: { ret: 'bool', group: 'Clock', quiet: true }, esp_sntp_restart: { ret: 'bool', group: 'Clock', quiet: true },
+
   // ---- Chip
   temperatureRead: { ret: 'float', group: 'Chip', sig: 'temperatureRead()', doc: 'Temperature of the chip itself in °C. Not a room thermometer.' },
   getCpuFrequencyMhz: { ret: 'i32', group: 'Chip', sig: 'getCpuFrequencyMhz()', doc: 'CPU clock in MHz: 240 on the ESP32, S3 and C5, 160 on the C3 and C6.' },
@@ -319,6 +518,27 @@ const PRINT_METHODS = {
 
 // The same on a network connection, where a full buffer makes the call wait.
 const NET_PRINT = Object.fromEntries(Object.entries(PRINT_METHODS).map(([k, m]) => [k, { ...m, gen: true }]));
+
+// LittleFS and SPIFFS have the same functions; SPIFFS is listed briefly and points at LittleFS.
+const flashFsMethods = (fs, brief) => {
+  const m = {
+    begin: { ret: 'bool', gen: true, sig: `${fs}.begin([formatOnFail])`, doc: fs === 'SPIFFS'
+      ? 'Mounts the partition as SPIFFS. The functions are those of LittleFS, with two differences: there are no folders, so "/data/log.txt" is one file whose name has slashes in it, and a name has up to 31 characters. SPIFFS.begin(true) formats a partition that is new or holds LittleFS, which takes several seconds.'
+      : 'Mounts the file system. It returns false on a board whose flash was never formatted, as a new one is: LittleFS.begin(true) formats it when that happens. Check the result before using files.' },
+    open: { ret: { cls: 'File' }, sig: `File file = ${fs}.open("/log.txt", FILE_APPEND);`, doc: 'Opens a file. Without a second value, or with FILE_READ, for reading. FILE_WRITE makes the file and empties one that is there; FILE_APPEND makes it and adds to its end. The modes of C work too: "r+" reads and writes a file that exists, "w+" and "a+" also read. Check the result with if (!file). A third value of true makes the folders on the way to a new file.' },
+    exists: { ret: 'bool', sig: `${fs}.exists("/log.txt")`, doc: 'True when there is a file or a folder of this name.' },
+    remove: { ret: 'bool', sig: `${fs}.remove("/log.txt")`, doc: 'Deletes a file.' },
+    rename: { ret: 'bool', sig: `${fs}.rename("/old.txt", "/new.txt")`, doc: 'Gives a file another name, or moves it to another folder.' },
+    mkdir: { ret: 'bool', sig: `${fs}.mkdir("/data")`, doc: 'Makes a folder. A file in it is "/data/day1.csv".' },
+    rmdir: { ret: 'bool', sig: `${fs}.rmdir("/data")`, doc: 'Removes a folder that is empty.' },
+    totalBytes: { ret: 'u32', sig: `${fs}.totalBytes()`, doc: 'The size of the file system in bytes: about 1.4 MB with the usual partition table.' },
+    usedBytes: { ret: 'u32', sig: `${fs}.usedBytes()`, doc: 'How much of it is taken. Files take whole blocks, so this grows in steps.' },
+    format: { ret: 'bool', gen: true, sig: `${fs}.format()`, doc: 'Erases every file and makes the file system anew.' },
+    end: { ret: 'void', sig: `${fs}.end()`, doc: 'Unmounts the file system.' },
+  };
+  if (brief) for (const [k, row] of Object.entries(m)) if (k !== 'begin') m[k] = { ret: row.ret, ...(row.gen ? { gen: true } : {}), quiet: true };
+  return m;
+};
 
 const CLASSES = {
   HardwareSerial: {
@@ -399,7 +619,7 @@ const CLASSES = {
       getSleep: { ret: 'bool', quiet: true }, persistent: { ret: 'void', quiet: true }, enableSTA: { ret: 'bool', quiet: true }, enableAP: { ret: 'bool', quiet: true },
       onEvent: { ret: 'i32', sig: 'WiFi.onEvent(function)', doc: 'Names a function that is called when something happens on the WiFi: void onWiFi(WiFiEvent_t event). Events are ARDUINO_EVENT_WIFI_STA_CONNECTED, _STA_GOT_IP, _STA_DISCONNECTED, _AP_STACONNECTED, _AP_STADISCONNECTED and others. With a second parameter, WiFiEventInfo_t info, the function also gets details, such as info.wifi_sta_disconnected.reason.' },
       removeEvent: { ret: 'void', quiet: true },
-      hostByName: { ret: 'i32', gen: true, ref: [1], sig: 'WiFi.hostByName("name", address)', doc: 'Asks the name server of the network for the address of a name and puts it into an IPAddress variable. Returns 1 when the name is known. A router here knows the host names of the boards that joined it.' },
+      hostByName: { ret: 'i32', gen: true, ref: [1], sig: 'WiFi.hostByName("name", address)', doc: 'Asks the name server of the network for the address of a name and puts it into an IPAddress variable. Returns 1 when the name is known. A router here knows the host names of the boards that joined it, and with its uplink on it answers for every other name with a dot in it, such as pool.ntp.org, with an address of the time server and MQTT broker behind it.' },
       softAP: { ret: 'bool', sig: 'WiFi.softAP(ssid, [password, channel, hidden, maxStations])', doc: 'Opens a network of the board\'s own. Without a password it is open; a password needs at least 8 characters. The board sends a beacon ten times a second on its channel (1 unless you name another), answers scans, lets up to four stations join (ten at most) and hands them addresses from 192.168.4.2 on. Its own address is 192.168.4.1.' },
       softAPConfig: { ret: 'bool', sig: 'WiFi.softAPConfig(ip, gateway, subnet)', doc: 'Other addresses for the access point than 192.168.4.1.' },
       softAPdisconnect: { ret: 'bool', sig: 'WiFi.softAPdisconnect([wifiOff])', doc: 'Closes the access point. Its stations are told to leave.' },
@@ -598,7 +818,7 @@ const CLASSES = {
 
   Preferences: {
     title: 'Preferences', group: 'Flash storage', construct: 'Preferences prefs;', include: 'Preferences.h',
-    doc: 'Stores small values in the flash memory of the chip, under a name. They survive a reset and a power cut. In this simulator the flash is emptied when you load a project or reload the page.',
+    doc: 'Stores small values in the flash memory of the chip, under a name. They survive a reset and a power cut, and they are saved with the bench. A board that is new on the bench starts with an empty flash.',
     methods: {
       begin: { ret: 'bool', sig: 'prefs.begin("name", [readOnly])', doc: 'Opens a group of values. The name can have up to 15 characters.' },
       end: { ret: 'void', sig: 'prefs.end()', doc: 'Closes the group.' },
@@ -620,6 +840,45 @@ const CLASSES = {
     },
   },
 
+  EEPROMClass: {
+    title: 'EEPROM', group: 'Flash storage', construct: null, include: 'EEPROM.h',
+    doc: 'A block of bytes in the flash memory, addressed by number from 0. On an ESP32 the sketch works on a copy in the memory: begin() fetches it, write() and put() change it, and only commit() writes it into the flash. What was not committed is gone after a reset. The Inspect tab of the board shows the bytes. For named values Preferences is the easier library.',
+    methods: {
+      begin: { ret: 'bool', sig: 'EEPROM.begin(size)', doc: 'Fetches a block of this many bytes, up to 4096. Required: without it nothing is read or stored. Bytes that were never written read 255.' },
+      read: { ret: 'i32', sig: 'EEPROM.read(address)', doc: 'The byte at an address, 0 to 255.' },
+      write: { ret: 'void', sig: 'EEPROM.write(address, value)', doc: 'Sets one byte of the copy in the memory. Follow it with commit().' },
+      commit: { ret: 'bool', sig: 'EEPROM.commit()', doc: 'Writes the changes into the flash. Call it after a group of writes, not after each one: the flash wears with every write.' },
+      put: { ret: 'unknown', ref: [1], sig: 'EEPROM.put(address, value)', doc: 'Stores a whole variable from the address on: an int or a float takes 4 bytes, a struct or an array its sizeof(). Not for a String: use writeString().' },
+      get: { ret: 'unknown', ref: [1], sig: 'EEPROM.get(address, variable)', doc: 'Fills a variable with the bytes stored from the address on. The type decides how many bytes are read, so it must be the one put() was given.' },
+      writeString: { ret: 'i32', sig: 'EEPROM.writeString(address, text)', doc: 'Stores a text and the zero byte that ends it. Returns its length.' },
+      readString: { ret: 'String', sig: 'EEPROM.readString(address)', doc: 'Reads a text up to its zero byte. Empty when there is none, as in flash that was never written.' },
+      readInt: { ret: 'i32', sig: 'EEPROM.readInt(address)', doc: 'Reads a 4-byte int. There is one such pair for every type: readByte, readChar, readUChar, readShort, readUShort, readUInt, readLong, readULong, readLong64, readULong64, readFloat, readDouble (8 bytes) and readBool.' },
+      writeInt: { ret: 'i32', sig: 'EEPROM.writeInt(address, value)', doc: 'Stores a 4-byte int and returns the number of bytes, 0 when it does not fit. writeByte, writeShort, writeFloat and the others work the same way.' },
+      end: { ret: 'void', sig: 'EEPROM.end()', doc: 'Commits and lets go of the copy in the memory.' },
+      readByte: { ret: 'i32', quiet: true }, writeByte: { ret: 'i32', quiet: true }, readChar: { ret: 'i32', quiet: true }, writeChar: { ret: 'i32', quiet: true },
+      readUChar: { ret: 'i32', quiet: true }, writeUChar: { ret: 'i32', quiet: true }, readShort: { ret: 'i32', quiet: true }, writeShort: { ret: 'i32', quiet: true },
+      readUShort: { ret: 'i32', quiet: true }, writeUShort: { ret: 'i32', quiet: true }, readUInt: { ret: 'u32', quiet: true }, writeUInt: { ret: 'i32', quiet: true },
+      readLong: { ret: 'i32', quiet: true }, writeLong: { ret: 'i32', quiet: true }, readULong: { ret: 'u32', quiet: true }, writeULong: { ret: 'i32', quiet: true },
+      readLong64: { ret: 'i64', quiet: true }, writeLong64: { ret: 'i32', quiet: true }, readULong64: { ret: 'u64', quiet: true }, writeULong64: { ret: 'i32', quiet: true },
+      readFloat: { ret: 'float', quiet: true }, writeFloat: { ret: 'i32', quiet: true }, readDouble: { ret: 'float', quiet: true }, writeDouble: { ret: 'i32', quiet: true },
+      readBool: { ret: 'bool', quiet: true }, writeBool: { ret: 'i32', quiet: true },
+      readBytes: { ret: 'i32', ref: [1], quiet: true }, writeBytes: { ret: 'i32', ref: [1], quiet: true },
+      update: { ret: 'void', quiet: true }, length: { ret: 'i32', quiet: true },
+    },
+  },
+
+  LittleFSFS: {
+    title: 'LittleFS', group: 'Flash storage', construct: null, include: 'LittleFS.h',
+    doc: 'Files in the flash memory of the board itself, about 1.4 MB of it, with no card and no wires. The name of a file starts with a slash: "/config.txt". The files stay through resets and new sketches; the Inspect tab of the board lists them and takes files from the computer, which is what the data upload of the Arduino IDE does. A file is the same File as on an SD card.',
+    methods: flashFsMethods('LittleFS', false),
+  },
+
+  SPIFFSFS: {
+    title: 'SPIFFS', group: 'Flash storage', construct: null, include: 'SPIFFS.h',
+    doc: 'The older file system for the same part of the flash. A board holds LittleFS or SPIFFS, not both at once.',
+    methods: flashFsMethods('SPIFFS', true),
+  },
+
   Ticker: {
     title: 'Ticker', group: 'Timers', construct: 'Ticker blinker;', include: 'Ticker.h',
     doc: 'Calls one of your functions again and again at a fixed interval, without loop() having to watch the clock. The function must be short and must not call delay().',
@@ -639,7 +898,7 @@ const CLASSES = {
     methods: {
       begin: { ret: 'i32', sig: 'udp.begin(port)', doc: 'Starts listening on a port, for example 4210. Returns 1.' },
       stop: { ret: 'void', sig: 'udp.stop()', doc: 'Stops listening.' },
-      beginPacket: { ret: 'i32', sig: 'udp.beginPacket(address, port)', doc: 'Starts a packet to an address, given as "192.168.4.1" or as an IPAddress. The broadcast address of the network (WiFi.broadcastIP(), or 255.255.255.255) reaches every device on it.' },
+      beginPacket: { ret: 'i32', gen: true, sig: 'udp.beginPacket(address, port)', doc: 'Starts a packet to an address, given as "192.168.4.1", as an IPAddress, or as a name the router can look up. The broadcast address of the network (WiFi.broadcastIP(), or 255.255.255.255) reaches every device on it.' },
       write: { ret: 'i32', ref: [0], sig: 'udp.write(buffer, length)  /  udp.write(byte)', doc: 'Adds bytes to the packet. udp.write((uint8_t *) &value, sizeof(value)) adds the bytes of a variable. A packet takes 1460 bytes.' },
       print: { ...PRINT_METHODS.print, sig: 'udp.print(value)', doc: 'Adds a value as text to the packet.' },
       println: { ...PRINT_METHODS.println, quiet: true }, printf: { ...PRINT_METHODS.printf, quiet: true },
@@ -692,7 +951,7 @@ const CLASSES = {
 
   HTTPClient: {
     title: 'HTTPClient', group: 'Web client', construct: 'HTTPClient http;', include: 'HTTPClient.h',
-    doc: 'Asks a web server for a page, the way a browser does: it opens a TCP connection, sends the request and reads the answer. Here the servers are the other boards on the bench. There is no internet behind the simulated networks, and no https.',
+    doc: 'Asks a web server for a page, the way a browser does: it opens a TCP connection, sends the request and reads the answer. Here the servers are the other boards on the bench. There are no web sites behind the routers, and no https.',
     methods: {
       begin: { ret: 'bool', sig: 'http.begin("http://192.168.4.1/value")', doc: 'Sets the address for the next request. http.begin(client, url) with a WiFiClient is accepted too.' },
       addHeader: { ret: 'void', sig: 'http.addHeader("Content-Type", "application/json")', doc: 'Adds a header line to the request.' },
@@ -706,6 +965,49 @@ const CLASSES = {
       setTimeout: { ret: 'void', sig: 'http.setTimeout(ms)', doc: 'How long to wait for the answer. Default 5000 ms.' },
       setConnectTimeout: { ret: 'void', quiet: true }, setReuse: { ret: 'void', quiet: true }, setUserAgent: { ret: 'void', quiet: true },
       end: { ret: 'void', sig: 'http.end()', doc: 'Finishes the request and frees the connection.' },
+    },
+  },
+
+  NTPClient: {
+    title: 'NTPClient', group: 'Time from the network', construct: 'WiFiUDP ntpUDP;  NTPClient timeClient(ntpUDP, "pool.ntp.org", 3600, 60000);', include: 'NTPClient.h',
+    doc: 'Asks a time server for the time over UDP, by hand: the library writes the 48 bytes of the request itself and reads the seconds out of the answer. It knows a fixed offset in seconds and no summer time, and it does not set the clock of the chip: configTime() and getLocalTime() do both. The time server answers behind a WiFi router whose uplink is on, under any name.',
+    methods: {
+      begin: { ret: 'void', sig: 'timeClient.begin()', doc: 'Opens the UDP port the answers come back to.' },
+      update: { ret: 'bool', gen: true, sig: 'timeClient.update()', doc: 'Asks the server when the last answer is older than the update interval (a minute unless you say otherwise), and waits up to a second for the answer. Call it in loop(). True when a new answer came.' },
+      forceUpdate: { ret: 'bool', gen: true, sig: 'timeClient.forceUpdate()', doc: 'Asks right now.' },
+      isTimeSet: { ret: 'bool', sig: 'timeClient.isTimeSet()', doc: 'True once an answer has arrived.' },
+      getEpochTime: { ret: 'u32', sig: 'timeClient.getEpochTime()', doc: 'Seconds since 1 January 1970, with the offset added.' },
+      getFormattedTime: { ret: 'String', sig: 'timeClient.getFormattedTime()', doc: 'The time of day as "14:05:09".' },
+      getHours: { ret: 'i32', sig: 'timeClient.getHours()', doc: 'The hour, 0 to 23. getMinutes() and getSeconds() are the rest.' },
+      getMinutes: { ret: 'i32', quiet: true }, getSeconds: { ret: 'i32', quiet: true },
+      getDay: { ret: 'i32', sig: 'timeClient.getDay()', doc: 'The day of the week, 0 for Sunday.' },
+      setTimeOffset: { ret: 'void', sig: 'timeClient.setTimeOffset(seconds)', doc: 'The distance to UTC in seconds: 3600 for Central Europe in winter.' },
+      setUpdateInterval: { ret: 'void', sig: 'timeClient.setUpdateInterval(ms)', doc: 'How old an answer may get before update() asks again.' },
+      setPoolServerName: { ret: 'void', quiet: true }, setRandomPort: { ret: 'void', quiet: true },
+      end: { ret: 'void', sig: 'timeClient.end()', doc: 'Closes the UDP port.' },
+    },
+  },
+
+  PubSubClient: {
+    title: 'PubSubClient', group: 'MQTT', construct: 'WiFiClient espClient;  PubSubClient client(espClient);', include: 'PubSubClient.h',
+    doc: 'MQTT: boards publish short messages on topics such as bench/temperature, and a broker hands each one to everybody who subscribed to its topic. The broker is behind a WiFi router whose uplink is on, at port 1883 under any name (broker.hivemq.com, test.mosquitto.org …); it is one broker for the whole bench, and nothing leaves the page. The MQTT view of the Network tab lists what passes it and can publish a message itself. The library sends real MQTT packets over a WiFiClient. It publishes with QoS 0 and keeps everything in one buffer of 256 bytes.',
+    methods: {
+      setServer: { ret: 'void', sig: 'client.setServer("broker.hivemq.com", 1883)', doc: 'Names the broker. An IPAddress works as well.' },
+      setCallback: { ret: 'void', sig: 'client.setCallback(onMessage)', doc: 'Names the function that gets the messages of the subscribed topics: void onMessage(char *topic, byte *payload, unsigned int length). The payload is bytes without an end mark: use length, for example for (unsigned int i = 0; i < length; i++) text += (char) payload[i];' },
+      connect: { ret: 'bool', gen: true, sig: 'client.connect("my-board")  /  connect(id, user, password)  /  connect(id, willTopic, willQos, willRetain, willMessage)', doc: 'Opens the TCP connection and logs in under a client id, which has to be different for every board: a second client with the same id throws the first one out. Waits for the answer of the broker. The will is a message the broker publishes for the board when the connection breaks without a goodbye. Returns false when it failed; client.state() says why.' },
+      connected: { ret: 'bool', sig: 'client.connected()', doc: 'True while the connection to the broker stands. The usual loop() starts with: if (!client.connected()) reconnect();' },
+      loop: { ret: 'bool', gen: true, sig: 'client.loop()', doc: 'Takes in one message and calls the callback for it, and sends the keep-alive ping when it is due. Call it in every pass of loop(): a broker that hears nothing for one and a half keep-alive times (15 s unless changed) closes the connection.' },
+      publish: { ret: 'bool', gen: true, ref: [1], sig: 'client.publish("bench/temperature", "21.5")  /  publish(topic, text, retained)  /  publish(topic, bytes, length, [retained])', doc: 'Sends a message on a topic. With retained true the broker keeps it and hands it to everybody who subscribes later. Returns false when the board is not connected or when topic and payload do not fit the buffer.' },
+      subscribe: { ret: 'bool', gen: true, sig: 'client.subscribe("bench/#")  /  subscribe(topic, 1)', doc: 'Asks the broker for the messages of a topic. + stands for one level, # for all the rest: bench/+/state, bench/#. Subscribe after every connect(): the broker forgets the subscriptions of a client that went away.' },
+      unsubscribe: { ret: 'bool', gen: true, sig: 'client.unsubscribe("bench/#")', doc: 'Stops the messages of a topic.' },
+      state: { ret: 'i32', sig: 'client.state()', doc: 'MQTT_CONNECTED (0), or why not: MQTT_CONNECTION_TIMEOUT (-4), MQTT_CONNECTION_LOST (-3), MQTT_CONNECT_FAILED (-2, no TCP connection), MQTT_DISCONNECTED (-1), or a refusal of the broker from 1 to 5.' },
+      disconnect: { ret: 'void', gen: true, sig: 'client.disconnect()', doc: 'Says goodbye to the broker and closes the connection. The will is not published.' },
+      setKeepAlive: { ret: 'void', sig: 'client.setKeepAlive(seconds)', doc: 'How long the connection may be silent before the client pings the broker. Default 15. Set it before connect().' },
+      setSocketTimeout: { ret: 'void', sig: 'client.setSocketTimeout(seconds)', doc: 'How long connect() waits for the answer of the broker. Default 15.' },
+      setBufferSize: { ret: 'bool', sig: 'client.setBufferSize(512)', doc: 'The size of the one buffer for incoming and outgoing messages. Topic, payload and a few bytes of header have to fit; a longer incoming message is dropped without a word, a longer outgoing one makes publish() return false.' },
+      getBufferSize: { ret: 'i32', quiet: true }, setClient: { ret: 'void', quiet: true },
+      beginPublish: { ret: 'bool', sig: 'client.beginPublish(topic, length, retained)', doc: 'Starts a message that is written in pieces with client.write() or client.print() and finished with client.endPublish(). It may be longer than the buffer.' },
+      write: { ret: 'i32', ref: [0], quiet: true }, print: { ...PRINT_METHODS.print, quiet: true }, endPublish: { ret: 'i32', gen: true, quiet: true }, publish_P: { ret: 'bool', gen: true, ref: [1], quiet: true },
     },
   },
 
@@ -805,6 +1107,60 @@ Object.assign(CLASSES, {
       readAltitude: { ret: 'float', sig: 'bme.readAltitude(1013.25)', doc: 'Height in metres, worked out from the pressure here and the pressure at sea level in hPa that you pass.' },
       seaLevelForAltitude: { ret: 'float', sig: 'bme.seaLevelForAltitude(altitude, pressure)', doc: 'The other way round: the pressure at sea level for a known height.' },
       sensorID: { ret: 'i32', quiet: true }, takeForcedMeasurement: { ret: 'bool', quiet: true },
+    },
+  },
+
+  PCF8574: {
+    title: 'PCF8574', group: 'PCF8574 I/O expander', construct: 'PCF8574 pcf(0x20);', include: 'PCF8574.h',
+    doc: 'Eight more pins on the I2C bus. A pin that is written LOW is pulled to GND and can light an LED that comes from VDD through its resistor. A pin that is written HIGH is let go and only held up weakly: that is the state in which it is read, with a button to GND on it.',
+    methods: {
+      begin: { ret: 'bool', sig: 'pcf.begin()', doc: 'Starts the bus and lets go of all eight pins; with a number, pcf.begin(0x0F), it writes that byte instead. Returns false when no chip answers at the address.' },
+      isConnected: { ret: 'bool', sig: 'pcf.isConnected()', doc: 'True when a chip answers at the address.' },
+      read8: { ret: 'i32', sig: 'byte pins = pcf.read8();', doc: 'The levels on all eight pins as one byte, P0 in bit 0. Reading also lets go of the INT pin.' },
+      read: { ret: 'i32', sig: 'pcf.read(3)', doc: 'The level on one pin, HIGH or LOW. The pin has to be written HIGH to be read: written LOW it holds itself down.' },
+      write8: { ret: 'void', sig: 'pcf.write8(0xF0)', doc: 'Writes all eight pins at once: a 0 pulls a pin to GND, a 1 lets it go.' },
+      write: { ret: 'void', sig: 'pcf.write(0, LOW)', doc: 'Writes one pin and leaves the others as they were written last.' },
+      toggle: { ret: 'void', sig: 'pcf.toggle(0)', doc: 'Turns one written pin round.' },
+      toggleMask: { ret: 'void', sig: 'pcf.toggleMask(0x0F)', doc: 'Turns round every pin that has a 1 in the mask.' },
+      value: { ret: 'i32', sig: 'pcf.value()', doc: 'The byte that was read last, without asking the chip again.' },
+      valueOut: { ret: 'i32', sig: 'pcf.valueOut()', doc: 'The byte that was written last. The chip itself cannot be asked for it.' },
+      shiftRight: { ret: 'void', sig: 'pcf.shiftRight(1)', doc: 'Moves the written byte towards P0 and writes it.' },
+      shiftLeft: { ret: 'void', sig: 'pcf.shiftLeft(1)', doc: 'Moves the written byte towards P7 and writes it.' },
+      rotateRight: { ret: 'i32', sig: 'pcf.rotateRight(1)', doc: 'As shiftRight(), but what falls out at P0 comes back in at P7.' },
+      rotateLeft: { ret: 'i32', sig: 'pcf.rotateLeft(1)', doc: 'As shiftLeft(), but what falls out at P7 comes back in at P0.' },
+      reverse: { ret: 'void', quiet: true },
+      setButtonMask: { ret: 'void', sig: 'pcf.setButtonMask(0xF0)', doc: 'Says which pins have buttons on them, for readButton8().' },
+      getButtonMask: { ret: 'i32', quiet: true },
+      readButton8: { ret: 'i32', sig: 'pcf.readButton8()', doc: 'Lets go of the button pins, reads the port and writes back what was there before.' },
+      readButton: { ret: 'i32', sig: 'pcf.readButton(4)', doc: 'The same for one pin: lets it go, reads it, writes it back.' },
+      lastError: { ret: 'i32', sig: 'pcf.lastError()', doc: 'PCF8574_OK, PCF8574_PIN_ERROR for a pin that is not 0 to 7, or PCF8574_I2C_ERROR when the chip did not answer. Asking clears it.' },
+      setAddress: { ret: 'bool', quiet: true }, getAddress: { ret: 'i32', quiet: true },
+      pinMode: { ret: 'void', sig: 'pcf.pinMode(P0, OUTPUT)', doc: 'The other common library has the calls of the core. An INPUT is a pin that is let go; an OUTPUT starts LOW. Call it before begin().' },
+      digitalWrite: { ret: 'bool', sig: 'pcf.digitalWrite(P0, LOW)', doc: 'The same as write().' },
+      digitalRead: { ret: 'i32', sig: 'pcf.digitalRead(P4)', doc: 'The same as read().' },
+      digitalReadAll: { ret: 'i32', quiet: true }, digitalWriteAll: { ret: 'bool', quiet: true },
+    },
+  },
+
+  Adafruit_ADS1115: {
+    title: 'Adafruit_ADS1115', group: 'ADS1115 converter', construct: 'Adafruit_ADS1115 ads;', include: 'Adafruit_ADS1X15.h',
+    doc: 'A converter with four inputs and sixteen bits on the I2C bus. It measures one input against GND, or two inputs against each other, and it has an amplifier in front for small voltages.',
+    methods: {
+      begin: { ret: 'bool', sig: 'ads.begin()', doc: 'Starts the bus and looks for the chip at 0x48, or at the address you pass: ads.begin(0x49). Returns false when it is not there.' },
+      setGain: { ret: 'void', sig: 'ads.setGain(GAIN_ONE)', doc: 'The largest voltage that is still told apart: GAIN_TWOTHIRDS 6.144 V (what the library starts with), GAIN_ONE 4.096 V, GAIN_TWO 2.048 V, GAIN_FOUR 1.024 V, GAIN_EIGHT 0.512 V, GAIN_SIXTEEN 0.256 V. A smaller range has finer steps. No input may go above the supply of the chip, whatever the range.' },
+      getGain: { ret: 'i32', quiet: true },
+      setDataRate: { ret: 'void', sig: 'ads.setDataRate(RATE_ADS1115_128SPS)', doc: 'How many conversions a second, from RATE_ADS1115_8SPS to RATE_ADS1115_860SPS. One reading takes that long.' },
+      getDataRate: { ret: 'i32', quiet: true },
+      readADC_SingleEnded: { ret: 'i32', sig: 'int16_t counts = ads.readADC_SingleEnded(0);', doc: 'Measures input A0 to A3 against GND. 32767 is the full range of the gain; half of the sixteen bits are for negative voltages, which an input against GND does not have.' },
+      readADC_Differential_0_1: { ret: 'i32', sig: 'ads.readADC_Differential_0_1()', doc: 'Measures A0 against A1: positive when A0 is the higher one, negative when it is the lower one.' },
+      readADC_Differential_0_3: { ret: 'i32', sig: 'ads.readADC_Differential_0_3()', doc: 'A0 against A3.' },
+      readADC_Differential_1_3: { ret: 'i32', sig: 'ads.readADC_Differential_1_3()', doc: 'A1 against A3.' },
+      readADC_Differential_2_3: { ret: 'i32', sig: 'ads.readADC_Differential_2_3()', doc: 'A2 against A3.' },
+      computeVolts: { ret: 'float', sig: 'float volts = ads.computeVolts(counts);', doc: 'What a reading is in volts, for the gain that is set.' },
+      startADCReading: { ret: 'void', sig: 'ads.startADCReading(ADS1X15_REG_CONFIG_MUX_SINGLE_0, true)', doc: 'Starts a conversion and comes back at once. With true the chip goes on converting by itself.' },
+      conversionComplete: { ret: 'bool', sig: 'ads.conversionComplete()', doc: 'True when the conversion that was started is done.' },
+      getLastConversionResults: { ret: 'i32', sig: 'ads.getLastConversionResults()', doc: 'The result of the conversion that was done last.' },
+      startComparator_SingleEnded: { ret: 'void', quiet: true },
     },
   },
 
@@ -1092,7 +1448,7 @@ Object.assign(CLASSES, {
 
   File: {
     title: 'File', group: 'SD card', construct: 'File file = SD.open("/log.txt");', include: 'SD.h', truthy: true,
-    doc: 'A file that SD.open() has opened, or a folder. It prints like Serial and reads like Serial. What was written is safely on the card once close() has been called.',
+    doc: 'A file that SD.open() has opened, or a folder. LittleFS.open() and SPIFFS.open() hand out the same for a file in the flash of the board. It prints like Serial and reads like Serial. What was written is safely on the card once close() has been called.',
     methods: {
       ...Object.fromEntries(Object.entries(PRINT_METHODS).map(([k, m]) => [k, { ...m, sig: 'file.' + m.sig, doc: m.doc.replace('Sends one raw byte, or a whole string.', 'Writes one raw byte, a string, or with write(buffer, length) the bytes of an array.') }])),
       available: { ret: 'i32', sig: 'file.available()', doc: 'How many bytes are left to read. while (file.available()) reads a file to its end.' },
@@ -1117,6 +1473,83 @@ Object.assign(CLASSES, {
   },
 });
 
+// TinyGPS++ keeps what it has read in objects of its own: gps.location, gps.time and so on.
+// Each is a class here, so that the compiler knows gps.location.lat() is a float. `inside`
+// says that a class only exists as a part of another one: the Reference lists its functions
+// there, and a sketch cannot make one.
+// The three functions that every one of them has are explained once, with the location.
+const gpsValue = (name, what, methods) => ({
+  title: name, group: 'GPS receiver', construct: null, inside: 'TinyGPSPlus',
+  doc: '',
+  methods: {
+    isValid: { ret: 'bool', quiet: what !== 'location', sig: `gps.${what}.isValid()`, doc: 'True once a sentence has given this value. It stays true when the fix is lost: age() tells how old the value is. Every value has the three functions isValid(), isUpdated() and age(): gps.time.isValid(), gps.altitude.age() and so on.' },
+    isUpdated: { ret: 'bool', quiet: what !== 'location', sig: `gps.${what}.isUpdated()`, doc: 'True when a sentence has given the value again since the sketch last read it, changed or not.' },
+    age: { ret: 'u32', quiet: what !== 'location', sig: `gps.${what}.age()`, doc: 'Milliseconds since the value last came in. More than 1500 means that the receiver has stopped sending it.' },
+    ...methods,
+  },
+});
+
+Object.assign(CLASSES, {
+  TinyGPSPlus: {
+    title: 'TinyGPS++', group: 'GPS receiver', construct: 'TinyGPSPlus gps;', include: 'TinyGPS++.h',
+    fields: {
+      location: { cls: 'TinyGPSLocation' }, date: { cls: 'TinyGPSDate' }, time: { cls: 'TinyGPSTime' }, speed: { cls: 'TinyGPSSpeed' },
+      course: { cls: 'TinyGPSCourse' }, altitude: { cls: 'TinyGPSAltitude' }, satellites: { cls: 'TinyGPSInteger' }, hdop: { cls: 'TinyGPSHDOP' },
+    },
+    doc: 'Picks position, time, speed and height out of the text a GPS receiver sends. The receiver talks on a serial port, 9600 baud for a NEO-6M: start it with Serial2.begin(9600, SERIAL_8N1, rxPin, txPin) and hand every character to gps.encode(). The values are then in gps.location, gps.date, gps.time, gps.speed, gps.course, gps.altitude, gps.satellites and gps.hdop.',
+    methods: {
+      encode: { ret: 'bool', sig: 'gps.encode(Serial2.read())', doc: 'Takes one character from the receiver. True when it completed a sentence with a correct checksum: the moment to look at the values. Usual form: while (Serial2.available()) gps.encode(Serial2.read());' },
+      charsProcessed: { ret: 'u32', sig: 'gps.charsProcessed()', doc: 'How many characters encode() has been given. Still 0 after a few seconds means that nothing arrives: check the wire from TX of the module to the RX pin, and the baud rate.' },
+      sentencesWithFix: { ret: 'u32', sig: 'gps.sentencesWithFix()', doc: 'How many sentences said that the receiver has a fix.' },
+      failedChecksum: { ret: 'u32', sig: 'gps.failedChecksum()', doc: 'How many sentences arrived damaged. It counts up fast when the baud rate is wrong.' },
+      passedChecksum: { ret: 'u32', sig: 'gps.passedChecksum()', doc: 'How many sentences arrived whole.' },
+      distanceBetween: { ret: 'float', sig: 'TinyGPSPlus::distanceBetween(lat1, lng1, lat2, lng2)', doc: 'The distance between two places in metres, along the surface of the earth.' },
+      courseTo: { ret: 'float', sig: 'TinyGPSPlus::courseTo(lat1, lng1, lat2, lng2)', doc: 'The direction from the first place to the second, in degrees: 0 is north, 90 east.' },
+      cardinal: { ret: 'String', sig: 'TinyGPSPlus::cardinal(degrees)', doc: 'A direction as a point of the compass: "N", "NNE", "NE" and so on.' },
+    },
+  },
+  TinyGPSLocation: gpsValue('TinyGPSLocation', 'location', {
+    lat: { ret: 'float', sig: 'gps.location.lat()', doc: 'Latitude in degrees, negative south of the equator. Print it with six decimals, Serial.print(gps.location.lat(), 6): the sixth is about 10 cm.' },
+    lng: { ret: 'float', sig: 'gps.location.lng()', doc: 'Longitude in degrees, negative west of Greenwich.' },
+  }),
+  TinyGPSDate: gpsValue('TinyGPSDate', 'date', {
+    year: { ret: 'i32', sig: 'gps.date.year()', doc: 'The year, for example 2027. The date is in UTC.' },
+    month: { ret: 'i32', sig: 'gps.date.month()', doc: '1 to 12.' },
+    day: { ret: 'i32', sig: 'gps.date.day()', doc: '1 to 31.' },
+    value: { ret: 'u32', sig: 'gps.date.value()', doc: 'The date as the receiver writes it, ddmmyy as one number.' },
+  }),
+  TinyGPSTime: gpsValue('TinyGPSTime', 'time', {
+    hour: { ret: 'i32', sig: 'gps.time.hour()', doc: '0 to 23, in UTC: the time of Greenwich without summer time. Add the hours of your time zone yourself.' },
+    minute: { ret: 'i32', sig: 'gps.time.minute()', doc: '0 to 59.' },
+    second: { ret: 'i32', sig: 'gps.time.second()', doc: '0 to 59.' },
+    centisecond: { ret: 'i32', sig: 'gps.time.centisecond()', doc: 'Hundredths of a second. A receiver that reports once a second always says 0.' },
+    value: { ret: 'u32', sig: 'gps.time.value()', doc: 'The time as one number, hhmmsscc.' },
+  }),
+  TinyGPSSpeed: gpsValue('TinyGPSSpeed', 'speed', {
+    kmph: { ret: 'float', sig: 'gps.speed.kmph()', doc: 'Speed over the ground in kilometres an hour.' },
+    mps: { ret: 'float', sig: 'gps.speed.mps()', doc: 'In metres a second.' },
+    knots: { ret: 'float', sig: 'gps.speed.knots()', doc: 'In knots, which is what the receiver sends.' },
+    mph: { ret: 'float', sig: 'gps.speed.mph()', doc: 'In miles an hour.' },
+    value: { ret: 'i32', quiet: true },
+  }),
+  TinyGPSCourse: gpsValue('TinyGPSCourse', 'course', {
+    deg: { ret: 'float', sig: 'gps.course.deg()', doc: 'The direction of travel in degrees from north. A receiver that stands still does not know it and says 0.' },
+    value: { ret: 'i32', quiet: true },
+  }),
+  TinyGPSAltitude: gpsValue('TinyGPSAltitude', 'altitude', {
+    meters: { ret: 'float', sig: 'gps.altitude.meters()', doc: 'Height above sea level in metres.' },
+    feet: { ret: 'float', sig: 'gps.altitude.feet()', doc: 'In feet.' },
+    kilometers: { ret: 'float', quiet: true }, miles: { ret: 'float', quiet: true }, value: { ret: 'i32', quiet: true },
+  }),
+  TinyGPSInteger: gpsValue('TinyGPSInteger', 'satellites', {
+    value: { ret: 'u32', sig: 'gps.satellites.value()', doc: 'How many satellites the receiver uses for the position. Four are the least for a fix.' },
+  }),
+  TinyGPSHDOP: gpsValue('TinyGPSHDOP', 'hdop', {
+    hdop: { ret: 'float', sig: 'gps.hdop.hdop()', doc: 'How well the satellites are spread over the sky: about 1 is good, above 5 the position is rough. 99.99 without a fix.' },
+    value: { ret: 'i32', sig: 'gps.hdop.value()', doc: 'The same in hundredths, as a whole number.' },
+  }),
+});
+
 // Global objects that exist without a declaration.
 const OBJECTS = {
   Serial: 'HardwareSerial',
@@ -1127,6 +1560,7 @@ const OBJECTS = {
   WiFi: 'WiFiClass',
   ESP: 'EspClass',
   SD: 'SDClass',
+  EEPROM: 'EEPROMClass', LittleFS: 'LittleFSFS', SPIFFS: 'SPIFFSFS',
   IrReceiver: 'IRrecv', IrSender: 'IRsend',
 };
 

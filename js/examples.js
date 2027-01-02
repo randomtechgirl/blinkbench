@@ -106,6 +106,7 @@ const EXAMPLE_GROUPS = [
   { id: 'display', name: 'Displays' },
   { id: 'power', name: 'Motors and power' },
   { id: 'time', name: 'Time and memory' },
+  { id: 'tasks', name: 'Tasks and timers' },
   { id: 'net', name: 'WiFi' },
   { id: 'boards', name: 'Several boards' },
 ];
@@ -669,6 +670,91 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
+    id: 'expander', group: 'input', title: 'Eight more pins with a PCF8574',
+    about: 'An I/O expander on the I2C bus runs a light over four LEDs, reads a button and says with its INT pin when to look.',
+    // The LEDs stand right of the chip. Each gets its current from the + rail and has a
+    // resistor that bridges the gap of the breadboard; P0 to P3 come to those from the lower
+    // side of the chip. The button hangs on P4, on the upper side.
+    build: (b) => {
+      b.board().plug('pcf8574', 'u1', 'f2');
+      for (let i = 0; i < 4; i++) {
+        const col = 13 + 2 * i;
+        b.plug('led', 'led' + (i + 1), 'a' + col, { props: { color: ['red', 'yellow', 'green', 'red'][i] } })
+          .plug('resistor', 'r' + (i + 1), 'd' + (col + 1), { rot: 90, props: { ohms: 220 } })
+          .wire('bb:b' + col, 'bb:tp' + col, 'red')
+          .wire('bb:j' + (5 + i), 'bb:g' + (col + 1), 'yellow');
+      }
+      return b.plug('button', 'sw1', 'e23')
+        .wire('esp:3V3', 'bb:bp1', 'red').wire('esp:GND2', 'bb:bn1', 'black')
+        .wire('bb:tp28', 'bb:bp28', 'red').wire('bb:tn29', 'bb:bn29', 'black')
+        .wire('bb:a2', 'bb:tp2', 'red').wire('bb:j9', 'bb:bn9', 'black')
+        .wire('bb:j2', 'bb:bn2', 'black').wire('bb:j3', 'bb:bn3', 'black').wire('bb:j4', 'bb:bn4', 'black')
+        .wire('esp:D21', 'bb:b3', 'blue').wire('esp:D22', 'bb:c4', 'orange').wire('esp:D19', 'bb:d5', 'green')
+        .wire('bb:c9', 'bb:c23', 'white').wire('bb:c25', 'bb:tn25', 'black');
+    },
+    code: `// A PCF8574 gives eight more pins for the two wires of the I2C bus.
+// Four of them light LEDs here, and one reads the button.
+//
+// A pin of this chip is not like a GPIO. LOW pulls it to GND, and that lights an LED
+// which comes from 3V3 through its resistor. HIGH only lets the pin go, and that is
+// also the state in which a button to GND is read.
+
+#include <Wire.h>
+#include <PCF8574.h>
+
+PCF8574 pcf(0x20);                    // A0, A1 and A2 are on GND
+
+const int INT_PIN = 19;               // the chip pulls it LOW when one of its pins has changed
+const int BUTTON = 4;                 // P4
+
+volatile bool pinChanged = false;
+int lit = 0;                          // which of the four LEDs is on
+int step = 1;
+
+void onChange() {
+  pinChanged = true;
+}
+
+// One LED on: its bit LOW and the other three HIGH. The upper four bits stay HIGH,
+// so that the pin of the button is let go and can be read.
+void show(int led) {
+  pcf.write8(0xFF & ~(1 << led));
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(INT_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(INT_PIN), onChange, FALLING);
+
+  if (!pcf.begin()) {
+    Serial.println("PCF8574 not found");
+  }
+  show(lit);
+}
+
+void loop() {
+  if (pinChanged) {
+    pinChanged = false;
+    // Reading lets go of the INT pin. LOW means the button is held down.
+    if (pcf.read(BUTTON) == LOW) {
+      step = -step;
+      if (step > 0) {
+        Serial.println("The light runs to the right");
+      } else {
+        Serial.println("The light runs to the left");
+      }
+    }
+  }
+
+  lit = (lit + step + 4) % 4;
+  show(lit);
+  delay(200);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
     id: 'debug', group: 'basics', title: 'A bug for the debugger',
     about: 'Should flash the LED on every third press, and does not. Something to try breakpoints and stepping on.',
     build: (b) => ledAndButton(b),
@@ -1108,6 +1194,148 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
+    id: 'strip', group: 'light', title: 'A comet on an LED strip',
+    about: 'A light runs back and forth along a strip of sixteen addressable LEDs and leaves a trail that fades.',
+    build: (b) => b.place('strip', 'strip1', -110, -96)
+      .wire('strip1:DIN', 'esp:D13', 'green', [[-64, 150]])
+      .wire('strip1:GND', 'esp:GND1', 'black', [[-108, 180]])
+      .wire('strip1:VCC', 'esp:VIN', 'red', [[-86, 190]]),
+    code: `// A comet on a strip of 16 addressable LEDs: a bright head that runs back
+// and forth, and a trail behind it that fades out.
+
+#include <Adafruit_NeoPixel.h>
+
+const int DATA_PIN = 13;
+const int NUM_LEDS = 16;      // the same number as the strip on the bench has
+
+Adafruit_NeoPixel strip(NUM_LEDS, DATA_PIN, NEO_GRB + NEO_KHZ800);
+
+int level[NUM_LEDS];          // how bright each LED is, 0 to 255
+int head = 0;
+int step = 1;
+
+void setup() {
+  strip.begin();
+  strip.setBrightness(80);    // 0 to 255
+  strip.show();               // all LEDs off
+}
+
+void loop() {
+  // Every LED loses some of its light, then the head gets all of it.
+  for (int i = 0; i < NUM_LEDS; i++) {
+    level[i] = level[i] * 6 / 10;
+  }
+  level[head] = 255;
+
+  for (int i = 0; i < NUM_LEDS; i++) {
+    strip.setPixelColor(i, strip.Color(level[i], level[i] / 4, 0));
+  }
+  strip.show();               // send the colours to the LEDs
+
+  head += step;
+  if (head == 0 || head == NUM_LEDS - 1) step = -step;   // turn around at both ends
+  delay(45);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'neomatrix', group: 'light', title: 'A rainbow on an LED panel',
+    about: 'Sixty-four addressable LEDs in a square: a rainbow moves across them along the diagonal.',
+    build: (b) => b.place('neomatrix', 'panel1', -236, 236)
+      .wire('panel1:DIN', 'esp:D13', 'green')
+      .wire('panel1:GND', 'esp:GND1', 'black', [[-200, 296], [-70, 300]])
+      .wire('panel1:VCC', 'esp:VIN', 'red', [[-190, 316], [-60, 322]]),
+    code: `// A rainbow that moves across a panel of 8 x 8 addressable LEDs.
+// To the sketch the panel is a strip of 64 LEDs. led() works out which
+// of them sits in a given column and row.
+
+#include <Adafruit_NeoPixel.h>
+
+const int DATA_PIN = 13;
+const int SIZE = 8;
+
+Adafruit_NeoPixel panel(SIZE * SIZE, DATA_PIN, NEO_GRB + NEO_KHZ800);
+
+unsigned int firstHue = 0;
+
+// The panel on the bench counts row by row, from the top left.
+// Set it to "Zigzag" and every second row runs the other way:
+//   return y % 2 ? y * SIZE + SIZE - 1 - x : y * SIZE + x;
+int led(int x, int y) {
+  return y * SIZE + x;
+}
+
+void setup() {
+  panel.begin();
+  panel.setBrightness(25);    // 64 LEDs at full power are too much for a USB port
+  panel.show();
+}
+
+void loop() {
+  for (int y = 0; y < SIZE; y++) {
+    for (int x = 0; x < SIZE; x++) {
+      // LEDs on the same diagonal share a colour.
+      unsigned int hue = firstHue + (x + y) * 4000;
+      panel.setPixelColor(led(x, y), panel.ColorHSV(hue, 255, 255));
+    }
+  }
+  panel.show();
+
+  firstHue += 700;            // move the colours on
+  delay(30);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'clap', group: 'light', title: 'A clap switch',
+    about: 'A sound sensor module turns the on-board LED on and off with every loud noise. Hold the mouse on the microphone to clap.',
+    build: (b) => b.board().plug('mic', 'mic1', 'a10')
+      .wire('bb:e10', 'esp:D34', 'green', OVER)
+      .wire('bb:e11', 'esp:GND2', 'black')
+      .wire('esp:3V3', 'bb:e12', 'red')
+      .wire('bb:e13', 'esp:D4', 'yellow'),
+    code: `// A clap switch: every loud noise turns the on-board LED on or off.
+// Hold the mouse on the microphone of the module to clap, or move the
+// "Sound level" slider above the bench past the threshold.
+
+const int LOUD_PIN = 4;       // DO: HIGH while it is louder than the threshold
+const int LEVEL_PIN = 34;     // AO: how loud it is, as a voltage
+
+bool lampOn = false;
+bool wasLoud = false;
+unsigned long lastPrint = 0;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LOUD_PIN, INPUT);
+  pinMode(LED_BUILTIN, OUTPUT);
+}
+
+void loop() {
+  bool loud = digitalRead(LOUD_PIN) == HIGH;
+  if (loud && !wasLoud) {     // a noise has just begun
+    lampOn = !lampOn;
+    digitalWrite(LED_BUILTIN, lampOn ? HIGH : LOW);
+  }
+  wasLoud = loud;
+
+  // The loudness five times a second: the Plotter tab draws it.
+  if (millis() - lastPrint >= 200) {
+    lastPrint = millis();
+    Serial.print("level:");
+    Serial.println(analogRead(LEVEL_PIN));
+  }
+  delay(5);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
     id: 'shift', group: 'light', title: 'Eight LEDs on three pins',
     about: 'A 74HC595 shift register takes eight bits in on one wire and puts them on eight outputs: a light that runs back and forth.',
     // The LEDs stand in a row right of the chip. Each has a resistor that bridges the gap of
@@ -1214,6 +1442,149 @@ void loop() {
   Serial.println(lightOn ? "  -> lamp on" : "");
 
   delay(300);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'ntc', group: 'sense', title: 'A thermometer from a thermistor',
+    about: 'A 10 kΩ NTC in a voltage divider, and the formula that turns its resistance into degrees.',
+    build: (b) => b.board()
+      .plug('ntc', 'rt1', 'a10').plug('resistor', 'r1', 'c11', { props: { ohms: 10000 } })
+      .wire('esp:3V3', 'bb:e10', 'red')
+      .wire('bb:d11', 'esp:D34', 'green', OVER)
+      .wire('bb:b15', 'bb:tn15', 'black')
+      .wire('esp:GND2', 'bb:tn1', 'black'),
+    code: `// A thermometer made of a thermistor and a resistor.
+// Move the temperature slider of the thermistor and watch the numbers follow.
+
+const int NTC_PIN = 34;
+
+const float R_FIXED = 10000.0;   // the resistor between the pin and GND
+const float R_25 = 10000.0;      // the thermistor at 25 degrees
+const float BETA = 3950.0;       // how steeply it changes, from its data sheet
+
+void setup() {
+  Serial.begin(115200);
+}
+
+void loop() {
+  // The thermistor is on the 3V3 side, so the voltage rises as it gets warmer.
+  float volts = analogReadMilliVolts(NTC_PIN) / 1000.0;
+
+  if (volts < 0.01) {
+    Serial.println("no voltage at the pin: check the wiring");
+  } else {
+    float ohms = R_FIXED * (3.3 - volts) / volts;
+    float kelvin = 1.0 / (1.0 / 298.15 + log(ohms / R_25) / BETA);
+
+    Serial.print(volts, 2);
+    Serial.print(" V   ");
+    Serial.print(ohms / 1000.0, 1);
+    Serial.print(" kOhm   ");
+    Serial.print(kelvin - 273.15, 1);
+    Serial.println(" C");
+  }
+
+  delay(500);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'soil', group: 'sense', title: 'Does the plant need water?',
+    about: 'A soil moisture sensor as a percentage, and the on-board LED as a reminder to water.',
+    build: (b) => b.board().plug('soil', 'soil1', 'a10')
+      .wire('esp:GND2', 'bb:c10', 'black')
+      .wire('esp:3V3', 'bb:e11', 'red')
+      .wire('bb:d12', 'esp:D34', 'green', OVER),
+    code: `// A soil moisture sensor. The on-board LED lights up when the soil is too dry.
+// Move the moisture slider of the sensor to water the plant, or to let it dry out.
+
+const int SOIL_PIN = 34;
+const int LED_PIN = 2;
+
+// What analogRead() gives in dry air and in a glass of water.
+// No two sensors are alike: measure both with yours and put the numbers here.
+const int DRY = 3190;
+const int WET = 1160;
+
+const int THIRSTY = 30;   // below this many percent the LED goes on
+const int FINE = 40;      // above this many percent it goes off again
+
+bool thirsty = false;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+}
+
+void loop() {
+  int raw = analogRead(SOIL_PIN);       // high when dry, low when wet
+  int percent = constrain(map(raw, DRY, WET, 0, 100), 0, 100);
+
+  if (percent < THIRSTY) {
+    thirsty = true;
+  } else if (percent > FINE) {
+    thirsty = false;
+  }
+  digitalWrite(LED_PIN, thirsty);
+
+  Serial.print("reading ");
+  Serial.print(raw);
+  Serial.print("   moisture ");
+  Serial.print(percent);
+  Serial.println(thirsty ? " %   -> water me" : " %");
+
+  delay(1000);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'reed', group: 'sense', title: 'A door contact',
+    about: 'A reed switch and a magnet tell whether a door is open, and count how often it was opened.',
+    build: (b) => b.board().plug('reed', 'sw1', 'a10', { props: { pos: 1 } })
+      .wire('bb:e10', 'esp:D15', 'blue')
+      .wire('bb:e14', 'esp:GND2', 'black'),
+    code: `// A door contact: the reed switch sits on the frame, the magnet on the door.
+// Click the switch to move the magnet away (door open) and back (door closed).
+
+const int REED_PIN = 15;
+const int LED_PIN = 2;
+
+bool doorOpen = false;
+int openings = 0;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(REED_PIN, INPUT_PULLUP);   // HIGH while the blades are apart
+  pinMode(LED_PIN, OUTPUT);
+}
+
+void loop() {
+  bool apart = digitalRead(REED_PIN) == HIGH;
+
+  if (apart != doorOpen) {
+    delay(20);                        // the blades bounce: look again when they rest
+    apart = digitalRead(REED_PIN) == HIGH;
+  }
+
+  if (apart != doorOpen) {
+    doorOpen = apart;
+    digitalWrite(LED_PIN, doorOpen);
+    if (doorOpen) {
+      openings++;
+      Serial.print("door open, for the ");
+      Serial.print(openings);
+      Serial.println(". time");
+    } else {
+      Serial.println("door closed");
+    }
+  }
 }
 `,
   },
@@ -1555,6 +1926,128 @@ void loop() {
   Serial.println(" m above sea level");
 
   delay(2000);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'gps', group: 'sense', title: 'Where am I? A GPS receiver',
+    about: 'A NEO-6M sends its position once a second over a serial wire, and TinyGPS++ reads it.',
+    build: (b) => b.board().plug('gps', 'gps1', 'a10')
+      .wire('esp:3V3', 'bb:e10', 'red')
+      .wire('bb:d12', 'esp:RX2', 'green')
+      .wire('bb:e13', 'esp:GND2', 'black'),
+    code: `// Position, height and time from a NEO-6M GPS receiver.
+// Select the receiver to say where it is, or to take away its view of the sky.
+
+#include <TinyGPS++.h>
+
+const int RX_PIN = 16;    // RX2: here the TX pin of the receiver comes in
+const int TX_PIN = 17;    // TX2: not wired, the receiver needs nothing from us
+
+TinyGPSPlus gps;
+unsigned long lastPrint = 0;
+
+void setup() {
+  Serial.begin(115200);
+  // A NEO-6M talks at 9600 baud.
+  Serial2.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
+  Serial.println("Waiting for the receiver...");
+}
+
+void loop() {
+  // Hand every character to the library. It puts the sentences together.
+  while (Serial2.available() > 0) {
+    gps.encode(Serial2.read());
+  }
+
+  if (millis() - lastPrint < 1000) return;
+  lastPrint = millis();
+
+  if (gps.charsProcessed() < 10) {
+    Serial.println("Nothing from the receiver yet: check the wire from TX to RX2.");
+    return;
+  }
+
+  // No older than two seconds: the receiver still has its fix.
+  if (gps.location.isValid() && gps.location.age() < 2000) {
+    Serial.print(gps.location.lat(), 6);
+    Serial.print(", ");
+    Serial.print(gps.location.lng(), 6);
+    Serial.print("   ");
+    Serial.print(gps.altitude.meters(), 1);
+    Serial.print(" m   ");
+    Serial.print(gps.speed.kmph(), 1);
+    Serial.print(" km/h   ");
+    Serial.print(gps.satellites.value());
+    Serial.print(" satellites   ");
+  } else {
+    Serial.print("No fix yet   ");
+  }
+
+  // The time comes with the first fix, and it is UTC.
+  if (gps.time.isValid() && gps.date.year() > 2000) {
+    Serial.printf("%04d-%02d-%02d %02d:%02d:%02d UTC",
+      gps.date.year(), gps.date.month(), gps.date.day(),
+      gps.time.hour(), gps.time.minute(), gps.time.second());
+  }
+  Serial.println();
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'adc16', group: 'sense', title: 'Sixteen bits with an ADS1115',
+    about: 'An ADS1115 and analogRead() measure the same potentiometer: one tells 32768 steps apart, the other 4096 and not the two ends.',
+    build: (b) => b.board().plug('ads1115', 'adc1', 'a10')
+      .plug('pot', 'pot1', 'h21')
+      .wire('esp:3V3', 'bb:bp1', 'red').wire('esp:GND2', 'bb:bn1', 'black')
+      .wire('bb:e10', 'bb:bp10', 'red').wire('bb:e11', 'bb:bn11', 'black')
+      .wire('bb:d12', 'esp:D22', 'yellow').wire('bb:c13', 'esp:D21', 'blue')
+      .wire('bb:j21', 'bb:bn21', 'black').wire('bb:j23', 'bb:bp23', 'red')
+      .wire('bb:i22', 'bb:e16', 'green')
+      .wire('bb:b16', 'esp:D34', 'green', [[486, 62], ...OVER]),
+    code: `// An ADS1115 measures the voltage of a potentiometer with sixteen bits, and GPIO34
+// measures the same voltage with analogRead().
+// Turn the knob of the potentiometer to both ends and compare: the ESP32 does not tell
+// the lowest and the highest tenth of a volt apart, the ADS1115 does.
+
+#include <Wire.h>
+#include <Adafruit_ADS1X15.h>
+
+Adafruit_ADS1115 ads;
+
+const int ADC_PIN = 34;
+
+void setup() {
+  Serial.begin(115200);
+
+  // ADDR is left empty, which makes the address 0x48.
+  if (!ads.begin()) {
+    Serial.println("ADS1115 not found");
+    while (true) { delay(1000); }
+  }
+
+  // What the numbers stand for: 32767 is 4.096 V, so one step is 0.125 mV.
+  // The input itself has to stay below the supply of the chip, which is 3.3 V here.
+  ads.setGain(GAIN_ONE);
+}
+
+void loop() {
+  int16_t counts = ads.readADC_SingleEnded(0);      // A0 against GND
+  float volts = ads.computeVolts(counts);
+
+  Serial.print("ADS1115: ");
+  Serial.print(counts);
+  Serial.print(" = ");
+  Serial.print(volts, 4);
+  Serial.print(" V     analogRead: ");
+  Serial.print(analogReadMilliVolts(ADC_PIN) / 1000.0, 2);
+  Serial.println(" V");
+
+  delay(500);
 }
 `,
   },
@@ -2675,6 +3168,111 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
+    id: 'eeprom', group: 'time', title: 'Settings in the EEPROM',
+    about: 'A struct with the blink rate is stored with EEPROM.put() and commit(), and read back at every start.',
+    build: (b) => b,
+    code: `// How fast the LED blinks is a setting, and settings should survive a reset.
+// Type a number of milliseconds into the serial monitor, then press EN on the board.
+
+#include <EEPROM.h>
+
+struct Settings {
+  uint32_t magic;        // tells a stored struct from flash that was never written
+  uint16_t blinkMs;
+  uint32_t starts;
+};
+
+const uint32_t MAGIC = 0xB11C0001;
+const int LED_PIN = 2;
+
+Settings settings;
+
+void save() {
+  EEPROM.put(0, settings);       // into the copy in the memory ...
+  EEPROM.commit();               // ... and from there into the flash
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+
+  EEPROM.begin(64);              // 64 bytes are plenty for the struct
+  EEPROM.get(0, settings);
+  if (settings.magic != MAGIC) { // erased flash reads 0xFF everywhere
+    Serial.println("Nothing stored yet: starting with the defaults");
+    settings.magic = MAGIC;
+    settings.blinkMs = 500;
+    settings.starts = 0;
+  }
+  settings.starts++;
+  save();
+
+  Serial.printf("Start number %u, blinking every %u ms\\n", settings.starts, settings.blinkMs);
+  Serial.println("Type a number from 50 to 2000 to change that.");
+}
+
+void loop() {
+  if (Serial.available()) {
+    int ms = Serial.parseInt();
+    if (ms >= 50 && ms <= 2000) {
+      settings.blinkMs = ms;
+      save();
+      Serial.printf("Stored %d ms. It is still there after a reset.\\n", ms);
+    }
+  }
+  digitalWrite(LED_PIN, HIGH);
+  delay(settings.blinkMs / 2);
+  digitalWrite(LED_PIN, LOW);
+  delay(settings.blinkMs / 2);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'littlefs', group: 'time', title: 'A file in the flash of the board',
+    about: 'LittleFS keeps files in the flash memory: every start adds a line to one and prints them all.',
+    build: (b) => b,
+    code: `// A notebook in the flash of the board, with no card and no wires.
+// Every start adds a line to a file. Press EN on the board a few times, then
+// select the board: the Inspect tab lists the file.
+
+#include <LittleFS.h>
+
+const char *NOTES = "/starts.txt";
+
+void setup() {
+  Serial.begin(115200);
+
+  // true: format the flash when it has no file system yet, as on a new board
+  if (!LittleFS.begin(true)) {
+    Serial.println("LittleFS could not be mounted");
+    return;
+  }
+
+  File file = LittleFS.open(NOTES, FILE_APPEND);
+  if (file) {
+    file.printf("started, chip at %.1f C\\n", temperatureRead());
+    file.close();                // only now the line is safely in the flash
+  }
+
+  Serial.println("--- /starts.txt ---");
+  file = LittleFS.open(NOTES);   // without a mode: for reading
+  while (file.available()) {
+    Serial.write(file.read());
+  }
+  file.close();
+
+  Serial.printf("%u of %u bytes are taken\\n", LittleFS.usedBytes(), LittleFS.totalBytes());
+}
+
+void loop() {
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
     id: 'ticker', group: 'time', title: 'Two rhythms with Ticker',
     about: 'A Ticker blinks one LED while loop() blinks another with delay().',
     build: (b) => ledOnD4(b).wire('bb:e13', 'esp:GND2', 'black'),
@@ -2901,6 +3499,227 @@ void loop() {
 
   /* ------------------------------------------------------------ */
   {
+    id: 'tasks', group: 'tasks', title: 'Two tasks, two LEDs',
+    about: 'xTaskCreate() starts two tasks that each blink an LED at their own pace, next to loop().',
+    build: (b) => ledOnD4(b).wire('bb:e13', 'esp:GND2', 'black'),
+    code: `// Two tasks blink two LEDs, each in its own rhythm, and loop() reports.
+// Select the board while it runs: the Inspect tab lists the tasks.
+
+const int FAST_LED = 2;     // the blue LED on the board
+const int SLOW_LED = 4;     // the LED on the breadboard
+
+TaskHandle_t fastTask = NULL;
+
+// One function serves both tasks: the pin comes in as the parameter.
+void blinkFast(void *parameter) {
+  int pin = (int) parameter;
+  pinMode(pin, OUTPUT);
+  for (;;) {                               // a task never returns
+    digitalWrite(pin, !digitalRead(pin));
+    vTaskDelay(pdMS_TO_TICKS(150));        // waits, and lets the others run
+  }
+}
+
+void blinkSlow(void *parameter) {
+  int pin = (int) parameter;
+  pinMode(pin, OUTPUT);
+  for (;;) {
+    digitalWrite(pin, HIGH);
+    vTaskDelay(pdMS_TO_TICKS(700));
+    digitalWrite(pin, LOW);
+    vTaskDelay(pdMS_TO_TICKS(700));
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  //          function   name    stack  parameter          priority  handle
+  xTaskCreate(blinkFast, "fast", 2048, (void *) FAST_LED, 1,        &fastTask);
+  xTaskCreate(blinkSlow, "slow", 2048, (void *) SLOW_LED, 1,        NULL);
+}
+
+void loop() {
+  Serial.print("loop() runs in ");
+  Serial.print(pcTaskGetName(NULL));
+  Serial.print(" on core ");
+  Serial.print(xPortGetCoreID());
+  Serial.print(", the fast task has ");
+  Serial.print(uxTaskGetStackHighWaterMark(fastTask));
+  Serial.println(" bytes of stack to spare");
+  delay(2000);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'taskqueue', group: 'tasks', title: 'A queue from one task to another',
+    about: 'One task measures a potentiometer, a queue carries the readings, a second task dims the LED with them.',
+    build: (b) => ledOnD4(b).wire('bb:e13', 'esp:GND2', 'black')
+      .place('pot', 'pot1', -170, 150)
+      .wire('pot1:W', 'esp:D34', 'green')
+      .wire('pot1:1', 'esp:GND1', 'black')
+      .wire('pot1:3', 'esp:3V3', 'red', [[-70, 330], [50, 402], [190, 398], [256, 344]]),
+    code: `// A task measures, a queue carries, a task acts.
+// Turn the potentiometer: the LED follows, and the readings appear below.
+
+const int POT_PIN = 34;
+const int LED_PIN = 4;
+
+struct Reading {
+  int raw;                  // 0 ... 4095
+  unsigned long at;         // millis() of the measurement
+};
+
+QueueHandle_t readings;
+
+// Measures ten times a second and puts each reading into the queue.
+void measure(void *parameter) {
+  Reading r;
+  for (;;) {
+    r.raw = analogRead(POT_PIN);
+    r.at = millis();
+    if (xQueueSend(readings, &r, 0) != pdTRUE) {
+      Serial.println("The queue is full: a reading was dropped.");
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+// Sleeps until a reading arrives. It uses no processor time while it waits.
+void dim(void *parameter) {
+  Reading r;
+  int shown = -100;
+  for (;;) {
+    if (xQueueReceive(readings, &r, portMAX_DELAY) == pdTRUE) {
+      analogWrite(LED_PIN, map(r.raw, 0, 4095, 0, 255));
+      if (abs(r.raw - shown) > 40) {
+        shown = r.raw;
+        Serial.print("raw=");
+        Serial.print(r.raw);
+        Serial.print(" measured at ");
+        Serial.print(r.at);
+        Serial.print(" ms, used at ");
+        Serial.println(millis());
+      }
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  readings = xQueueCreate(8, sizeof(Reading));     // room for eight readings
+  xTaskCreate(measure, "measure", 2048, NULL, 1, NULL);
+  xTaskCreate(dim, "dim", 2048, NULL, 2, NULL);
+}
+
+void loop() {
+  delay(1000);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'semaphore', group: 'tasks', title: 'An interrupt wakes a task',
+    about: 'The button interrupt only gives a semaphore. A task that waits for it does the work.',
+    build: (b) => ledAndButton(b),
+    code: `// The interrupt handler does next to nothing: it gives a semaphore.
+// A task waits for that semaphore and does the real work, at task level,
+// where Serial and delays are allowed. Press the button.
+
+const int LED_PIN = 4;
+const int BUTTON_PIN = 15;
+
+SemaphoreHandle_t pressed;
+
+void IRAM_ATTR onButton() {
+  BaseType_t woken = pdFALSE;
+  xSemaphoreGiveFromISR(pressed, &woken);
+  if (woken) portYIELD_FROM_ISR();
+}
+
+void handlePresses(void *parameter) {
+  int count = 0;
+  for (;;) {
+    xSemaphoreTake(pressed, portMAX_DELAY);          // sleeps until the handler gives it
+    vTaskDelay(pdMS_TO_TICKS(30));                   // the contact bounces: wait until it rests
+    xSemaphoreTake(pressed, 0);                      // and forget what the bouncing gave
+    if (digitalRead(BUTTON_PIN) == LOW) {            // still down: a press, not a release
+      count++;
+      digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+      Serial.print("Press ");
+      Serial.print(count);
+      Serial.print(" at ");
+      Serial.print(millis());
+      Serial.println(" ms");
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pressed = xSemaphoreCreateBinary();
+  xTaskCreate(handlePresses, "presses", 2048, NULL, 2, NULL);
+  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), onButton, FALLING);
+}
+
+void loop() {
+  delay(1000);          // loop() has nothing to do here
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'hwtimer', group: 'tasks', title: 'A hardware timer keeps the beat',
+    about: 'A timer of the chip calls a handler four times a second, exactly, whatever loop() is doing.',
+    build: (b) => ledOnD4(b).wire('bb:e13', 'esp:GND2', 'black'),
+    code: `// A hardware timer counts microseconds and calls onTimer() every 250 ms.
+// The handler toggles the LED and counts; loop() is slow and does not matter.
+// This is the form of the ESP32 core 3.x. Core 2.x writes
+//   timer = timerBegin(0, 80, true);  timerAttachInterrupt(timer, &onTimer, true);
+//   timerAlarmWrite(timer, 250000, true);  timerAlarmEnable(timer);
+
+const int LED_PIN = 4;
+
+hw_timer_t *timer = NULL;
+portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t beats = 0;
+
+void ARDUINO_ISR_ATTR onTimer() {
+  portENTER_CRITICAL_ISR(&timerMux);
+  beats++;
+  portEXIT_CRITICAL_ISR(&timerMux);
+  digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  timer = timerBegin(1000000);               // one count for every microsecond
+  timerAttachInterrupt(timer, &onTimer);
+  timerAlarm(timer, 250000, true, 0);        // every 250000 counts, again and again
+}
+
+void loop() {
+  portENTER_CRITICAL(&timerMux);             // read the counter without the handler cutting in
+  uint32_t seen = beats;
+  portEXIT_CRITICAL(&timerMux);
+
+  Serial.print(seen);
+  Serial.print(" beats after ");
+  Serial.print(millis());
+  Serial.println(" ms");
+  delay(1700);                               // a long, odd pause: the beat stays even
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
     id: 'webled', group: 'net', title: 'An LED switched from a web page',
     about: 'A WebServer on the board with two links. Open it in the Network tab.',
     build: (b) => ledOnD4(b).wire('bb:e13', 'esp:GND2', 'black').router(),
@@ -3065,6 +3884,141 @@ void loop() {
     lastRead = millis();
     temperature = dht.readTemperature();
     humidity = dht.readHumidity();
+  }
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'ntp', group: 'net', title: 'The time from a time server',
+    about: 'configTzTime() asks a time server behind the router, and getLocalTime() reads the clock of the chip. Switch the uplink of the router off and the clock stays at 1970.',
+    build: (b) => b.router(),
+    code: `// The clock of the chip, set by a time server behind the router.
+// Until the first answer arrives it counts from the year 1970.
+
+#include <WiFi.h>
+#include <time.h>
+
+const char* WIFI_NAME = "Workbench";      // the router on the bench
+const char* WIFI_PASSWORD = "soldering";
+
+// Central European Time: one hour ahead of UTC, two in summer, which lasts
+// from the last Sunday of March to the last Sunday of October.
+const char* TIME_ZONE = "CET-1CEST,M3.5.0,M10.5.0/3";
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_BUILTIN, OUTPUT);
+
+  WiFi.begin(WIFI_NAME, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(250);
+  }
+  configTzTime(TIME_ZONE, "pool.ntp.org");    // from here on the chip asks every hour
+}
+
+void loop() {
+  struct tm now;
+  if (!getLocalTime(&now)) {                  // waits up to five seconds for the first answer
+    Serial.println("The clock is not set yet");
+    return;
+  }
+
+  Serial.println(&now, "%A, %d %B %Y  %H:%M:%S");
+
+  if (now.tm_sec == 0) {
+    char line[40];
+    strftime(line, sizeof(line), "Week %V, day %j of the year", &now);
+    Serial.println(line);
+    Serial.print("Seconds since 1970: ");
+    Serial.println(time(NULL));
+  }
+
+  digitalWrite(LED_BUILTIN, now.tm_sec % 2);  // the LED ticks with the seconds
+  delay(1000);
+}
+`,
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'mqtt', group: 'net', title: 'An LED switched over MQTT',
+    about: 'The board subscribes to bench/led at the MQTT broker behind the router. Publish "on" or "off" there from the MQTT view of the Network tab.',
+    build: (b) => ledOnD4(b).wire('bb:e13', 'esp:GND2', 'black').router(),
+    code: `// The board connects to an MQTT broker and listens on the topic bench/led.
+// Open the Network tab below the bench, choose MQTT, and publish "on" or "off"
+// on bench/led. Every five seconds the board reports how long it has been running.
+
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+const char* WIFI_NAME = "Workbench";      // the router on the bench
+const char* WIFI_PASSWORD = "soldering";
+const char* BROKER = "test.mosquitto.org";  // behind the router every name leads to the broker of this page
+
+const int LED_PIN = 4;
+
+WiFiClient wifi;
+PubSubClient client(wifi);
+unsigned long lastReport = 0;
+
+// Called by client.loop() for every message on a subscribed topic.
+void onMessage(char* topic, byte* payload, unsigned int length) {
+  String text;
+  for (unsigned int i = 0; i < length; i++) {
+    text += (char) payload[i];
+  }
+  Serial.print(topic);
+  Serial.print(": ");
+  Serial.println(text);
+
+  if (text == "on") {
+    digitalWrite(LED_PIN, HIGH);
+  } else if (text == "off") {
+    digitalWrite(LED_PIN, LOW);
+  }
+  // retained: the broker keeps it for everybody who subscribes later
+  client.publish("bench/led/state", digitalRead(LED_PIN) ? "on" : "off", true);
+}
+
+void connectToBroker() {
+  while (!client.connected()) {
+    Serial.print("Connecting to the broker... ");
+    if (client.connect("bench-lamp")) {       // the client id: every board needs its own
+      Serial.println("connected");
+      client.subscribe("bench/led");
+    } else {
+      Serial.print("failed, state ");
+      Serial.println(client.state());
+      delay(2000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+
+  WiFi.begin(WIFI_NAME, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(250);
+  }
+
+  client.setServer(BROKER, 1883);
+  client.setCallback(onMessage);
+}
+
+void loop() {
+  if (!client.connected()) {
+    connectToBroker();
+  }
+  client.loop();                              // takes in messages and keeps the connection alive
+
+  if (millis() - lastReport >= 5000) {
+    lastReport = millis();
+    String text = String(millis() / 1000) + " s";
+    client.publish("bench/uptime", text.c_str());
   }
 }
 `,
@@ -3681,6 +4635,138 @@ void loop() {
     Serial.println(http.errorToString(code));
   }
   http.end();
+}
+`,
+    },
+  },
+
+  /* ------------------------------------------------------------ */
+  {
+    id: 'mqttpair', group: 'boards', title: 'A sensor publishes, a second board listens',
+    about: 'ESP1 publishes the readings of a DHT22 at the MQTT broker behind the router. ESP2 subscribes to them and switches its LED when it gets warm. The MQTT view of the Network tab lists every message.',
+    build: (b) => b.second('esp32', 600, 0).router(-330, 200).place('dht22', 'dht1', 330, 330)
+      .wire('dht1:VCC', 'esp:3V3', 'red')
+      .wire('dht1:DATA', 'esp:D4', 'green', [[296, 318]])
+      .wire('dht1:GND', 'esp:GND2', 'black', [[390, 364], [290, 352]]),
+    code: `// ESP1: publishes temperature and humidity every two seconds.
+// Select the DHT22 and change its temperature: above 25 degrees the LED of ESP2 goes on.
+// The will is what the broker says for this board when it disappears without a goodbye.
+
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <DHT.h>
+
+const char* WIFI_NAME = "Workbench";      // the router on the bench
+const char* WIFI_PASSWORD = "soldering";
+const char* BROKER = "test.mosquitto.org";  // behind the router every name leads to the broker of this page
+
+DHT dht(4, DHT22);
+WiFiClient wifi;
+PubSubClient client(wifi);
+unsigned long lastRead = 0;
+
+void connectToBroker() {
+  while (!client.connected()) {
+    // id, will topic, will QoS, will retained, will message
+    if (client.connect("bench-sensor", "bench/climate/status", 0, true, "offline")) {
+      client.publish("bench/climate/status", "online", true);
+    } else {
+      Serial.print("No broker, state ");
+      Serial.println(client.state());
+      delay(2000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  dht.begin();
+
+  WiFi.begin(WIFI_NAME, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(250);
+  }
+  client.setServer(BROKER, 1883);
+}
+
+void loop() {
+  if (!client.connected()) {
+    connectToBroker();
+  }
+  client.loop();
+
+  if (millis() - lastRead >= 2000) {
+    lastRead = millis();
+    float celsius = dht.readTemperature();
+    float humidity = dht.readHumidity();
+    if (isnan(celsius) || isnan(humidity)) {
+      return;
+    }
+    client.publish("bench/climate/temperature", String(celsius, 1).c_str(), true);
+    client.publish("bench/climate/humidity", String(humidity, 0).c_str(), true);
+    Serial.print("Published ");
+    Serial.print(celsius, 1);
+    Serial.println(" C");
+  }
+}
+`,
+    sketches: {
+      esp2: `// ESP2: subscribes to everything under bench/climate and switches its LED
+// when the temperature is above 25 degrees.
+
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+const char* WIFI_NAME = "Workbench";
+const char* WIFI_PASSWORD = "soldering";
+const char* BROKER = "test.mosquitto.org";
+
+WiFiClient wifi;
+PubSubClient client(wifi);
+
+void onMessage(char* topic, byte* payload, unsigned int length) {
+  String text;
+  for (unsigned int i = 0; i < length; i++) {
+    text += (char) payload[i];
+  }
+  Serial.print(topic);
+  Serial.print(" = ");
+  Serial.println(text);
+
+  if (String(topic) == "bench/climate/temperature") {
+    digitalWrite(LED_BUILTIN, text.toFloat() > 25.0 ? HIGH : LOW);
+  }
+}
+
+void connectToBroker() {
+  while (!client.connected()) {
+    if (client.connect("bench-display")) {
+      client.subscribe("bench/climate/#");    // # stands for every topic below
+    } else {
+      Serial.print("No broker, state ");
+      Serial.println(client.state());
+      delay(2000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_BUILTIN, OUTPUT);
+
+  WiFi.begin(WIFI_NAME, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(250);
+  }
+  client.setServer(BROKER, 1883);
+  client.setCallback(onMessage);
+}
+
+void loop() {
+  if (!client.connected()) {
+    connectToBroker();
+  }
+  client.loop();
 }
 `,
     },

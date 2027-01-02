@@ -1,5 +1,5 @@
 // net.js
-// The Network tab. Three views of the simulated network:
+// The Network tab. Four views of the simulated network:
 //   Browser   a small browser on the computer that hangs on every router by cable and
 //             joins the network of a board over WiFi. A request travels as TCP packets to
 //             the sketch that listens at that address (Simulator.http), and the answer is
@@ -8,6 +8,8 @@
 //             packet sniffer lists them
 //   Air       the radios on the bench, how far apart they are and how well they hear
 //             each other
+//   MQTT      the messages that pass the broker behind the routers (inet.js), its clients,
+//             and a form that publishes a message by hand
 // Nothing here ever touches the real network:
 //  - the answer is taken apart and rebuilt from a list of harmless elements and
 //    attributes, so scripts, frames, images and anything else with an address of its own
@@ -21,6 +23,7 @@
 const { RATES, KIND_NAME, REASON_TEXT, describe: describeFrame, isGroup } = PG.wifi;
 const { describe: describePacket, toText } = PG.ip;
 const { addressText } = PG.nrf24;
+const { topicMatches, validFilter, payloadText } = PG.inet;
 const { SCALES } = PG.sim;
 const HOME = 'http://192.168.4.1/';        // the address a board gives its own network
 
@@ -201,7 +204,7 @@ class NetPanel {
     this.refresh = null;        // { at, url } for <meta http-equiv="refresh">
     this.logKey = '';
     this.typed = false;         // the user has put an address of their own into the field
-    this.mode = 'browser';      // browser | packets | air
+    this.mode = 'browser';      // browser | packets | air | mqtt
     this.capAir = null;         // the capture list that is on screen belongs to this run of the air
     this.capSeq = 0;            // the last captured frame that has a row
     this.capPaused = null;      // while paused: the number of the last frame that is shown
@@ -209,6 +212,11 @@ class NetPanel {
     this.capSel = null;         // the frame whose details are open
     this.airKey = '';
     this.airAt = 0;
+    this.mqLog = null;          // the list of messages on screen belongs to this broker
+    this.mqSeq = 0;             // the last entry of its log that has a row
+    this.mqTopic = '';          // the topic filter typed above the list
+    this.mqAll = true;          // also list who connected, subscribed and left
+    this.mqKey = '';
 
     const bar = el('div', 'viz-bar net-bar');
     const tabs = el('div', 'net-tabs');
@@ -217,7 +225,8 @@ class NetPanel {
     this.tabs = {};
     for (const [id, text, title] of [['browser', 'Browser', 'A browser on the computer that is connected to the networks on the bench'],
       ['packets', 'Packets', 'Every WiFi frame and nRF24L01 packet that was in the air, as a packet sniffer lists them'],
-      ['air', 'Air', 'The radios on the bench, the distance between them and how well they hear each other']]) {
+      ['air', 'Air', 'The radios on the bench, the distance between them and how well they hear each other'],
+      ['mqtt', 'MQTT', 'The messages that pass the MQTT broker behind the routers, and a form to publish one']]) {
       const b = el('button', 'btn small', text);
       b.type = 'button';
       b.title = title;
@@ -307,7 +316,24 @@ class NetPanel {
     this.airRead = el('span', 'viz-read net-where');
     this.airBar.append(scaleLabel, this.airRead);
 
-    bar.append(this.browserBar, this.packetBar, this.airBar);
+    /* ---- MQTT controls ---- */
+    this.mqBar = el('div', 'net-tools');
+    this.mqFilter = el('input', 'net-filter');
+    this.mqFilter.type = 'text';
+    this.mqFilter.spellcheck = false;
+    this.mqFilter.autocomplete = 'off';
+    this.mqFilter.placeholder = 'Subscribe: bench/#, +/temperature …';
+    this.mqFilter.title = 'Lists only the messages of these topics, the way a subscription picks them: + stands for one level, # for all the rest. Empty lists everything.';
+    this.mqFilter.setAttribute('aria-label', 'Topics to list');
+    this.mqFilter.addEventListener('input', () => { this.mqTopic = this.mqFilter.value.trim(); this.mqSeq = 0; this.mqRows.textContent = ''; this.update(true); });
+    this.mqRead = el('span', 'viz-read net-where');
+    this.mqBar.append(
+      this.mqFilter,
+      check('Clients', 'Also list who connected, subscribed and left', () => this.mqAll, (v) => { this.mqAll = v; this.mqSeq = 0; this.mqRows.textContent = ''; this.update(true); }),
+      this.mqRead,
+    );
+
+    bar.append(this.browserBar, this.packetBar, this.airBar, this.mqBar);
 
     /* ---- browser ---- */
     this.browser = el('div', 'net-body');
@@ -352,7 +378,54 @@ class NetPanel {
     /* ---- air ---- */
     this.air = el('div', 'net-air');
 
-    root.append(bar, this.browser, this.packets, this.air);
+    /* ---- MQTT ---- */
+    this.mqtt = el('div', 'net-mq');
+    const mqMain = el('div', 'net-cap');
+    this.mqList = el('div', 'net-cap-list');
+    const mqTable = el('table', 'net-frames net-msgs');
+    const mqHead = el('tr');
+    for (const [text, cls] of [['Time', 't'], ['Client', 'a'], ['Topic', 'p'], ['Message', 'i'], ['', 'k'], ['Sent to', 'n']]) mqHead.appendChild(el('th', cls, text));
+    const mqThead = el('thead');
+    mqThead.appendChild(mqHead);
+    this.mqRows = el('tbody');
+    mqTable.append(mqThead, this.mqRows);
+    this.mqNone = el('p', 'net-none');
+    this.mqList.append(mqTable, this.mqNone);
+    this.mqSide = el('div', 'net-detail net-mq-side');
+    mqMain.append(this.mqList, this.mqSide);
+    const pub = el('form', 'net-mq-form');
+    const field = (cls, label, placeholder) => {
+      const i = el('input', cls);
+      i.type = 'text';
+      i.spellcheck = false;
+      i.autocomplete = 'off';
+      i.placeholder = placeholder;
+      i.setAttribute('aria-label', label);
+      return i;
+    };
+    this.mqPubTopic = field('net-filter net-mq-topic', 'Topic', 'Topic: bench/led');
+    this.mqPubText = field('net-filter net-mq-text', 'Message', 'Message: on');
+    this.mqRetain = el('input');
+    this.mqRetain.type = 'checkbox';
+    const keep = el('label', 'net-check');
+    keep.title = 'The broker keeps the message and hands it to everybody who subscribes to the topic later. An empty retained message removes the one that is kept.';
+    keep.append(this.mqRetain, el('span', '', 'Retain'));
+    const send = el('button', 'btn small primary', 'Publish');
+    send.type = 'submit';
+    this.mqSaid = el('span', 'net-mq-said');
+    this.mqSaid.setAttribute('role', 'status');
+    pub.append(this.mqPubTopic, this.mqPubText, keep, send, this.mqSaid);
+    pub.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const topic = this.mqPubTopic.value.trim();
+      const err = sim.mqttPublish(topic, this.mqPubText.value, this.mqRetain.checked);
+      this.mqSaid.textContent = this.mqSaid.title = err || `Published on ${topic}`;
+      this.mqSaid.classList.toggle('bad', !!err);
+      this.update(true);
+    });
+    this.mqtt.append(mqMain, pub);
+
+    root.append(bar, this.browser, this.packets, this.air, this.mqtt);
 
     this.root.addEventListener('click', (e) => this.onClick(e));
     this.root.addEventListener('keydown', (e) => {
@@ -371,6 +444,7 @@ class NetPanel {
     this.browserBar.hidden = this.browser.hidden = mode !== 'browser';
     this.packetBar.hidden = this.packets.hidden = mode !== 'packets';
     this.airBar.hidden = this.air.hidden = mode !== 'air';
+    this.mqBar.hidden = this.mqtt.hidden = mode !== 'mqtt';
     this.airKey = '';
     this.update(true);
   }
@@ -382,7 +456,7 @@ class NetPanel {
       el('b', '', 'A browser on the networks of the bench'),
       el('p', '', 'This is the browser of a computer next to the bench. It is connected by cable to every WiFi router on the bench, and it joins the network a board opens with WiFi.softAP() the way a phone would. When a sketch runs a WebServer, type the address of the board above and press Go: the request travels there as TCP packets, and the answer appears here as a page. Links and forms on it work.'),
       el('p', '', 'A board that joined a router is at an address such as http://192.168.1.100/, and the router also knows it by its host name. A board with its own network is at http://192.168.4.1/. The Packets view lists every frame on the way; the Air view shows how well the radios hear each other.'),
-      el('p', '', 'Nothing leaves this page: there is no real network behind this tab.'),
+      el('p', '', 'Nothing leaves this page: there is no real network behind this tab, and no web sites. Behind a router with its uplink on, a simulated time server and an MQTT broker answer the boards; the MQTT view lists what passes the broker.'),
     );
   }
 
@@ -690,7 +764,11 @@ class NetPanel {
         sec('UDP', [['Source port', String(u.sport)], ['Destination port', String(u.dport)], ['Length', `${u.size} bytes of data`]]);
         if (a && a.dhcp) sec('DHCP', [['Message', a.dhcp], ['Client', who(a.mac)], ['Address', a.ip || a.want || ''], ['Server', a.server || ''], ['Subnet mask', a.mask || ''], ['Router', a.gw || ''], ['Name server', a.dns && a.dns !== '0.0.0.0' ? a.dns : ''], ['Host name', a.name || ''], ['Lease', a.lease ? `${a.lease} s` : '']]);
         else if (a && a.dns) sec('DNS', [['Message', a.dns], ['Name', a.name], ['Address', a.ip || (a.dns === 'answer' ? 'no such name' : '')]]);
-        else payload = u.data;
+        else {
+          payload = u.data;
+          const ntp = u.sport === PG.inet.NTP_PORT || u.dport === PG.inet.NTP_PORT ? PG.inet.ntpFields(u.data) : null;
+          if (ntp) sec('NTP', ntp);
+        }
       } else if (p.proto === 'tcp') {
         const t = p.tcp;
         const names = { S: 'SYN', A: 'ACK', F: 'FIN', R: 'RST', P: 'PSH' };
@@ -702,6 +780,8 @@ class NetPanel {
           t.mss ? ['Largest segment', `${t.mss} bytes`] : null,
           ['Data', `${t.data.length} bytes`]]);
         if (t.data.length) payload = t.data;
+        const mq = t.data.length && (t.sport === PG.inet.MQTT_PORT || t.dport === PG.inet.MQTT_PORT) ? PG.inet.mqttInfo(t.data) : null;
+        if (mq) sec('MQTT', mq.split('; ').map((line, i) => [i ? `${i + 1}.` : 'Packet', line]));
       }
     }
     const frag = document.createDocumentFragment();
@@ -729,6 +809,80 @@ class NetPanel {
     }
     this.detail.replaceChildren(frag);
     this.detail.scrollTop = 0;
+  }
+
+  /* ---- the broker ---- */
+
+  mqRow(e, label) {
+    const tr = el('tr', `mq-${e.kind}`);
+    const lost = { closed: 'closed the connection', lost: 'the connection broke', timeout: 'was silent for longer than one and a half keep-alive times and is taken for gone', 'taken over': 'another client connected with the same id',
+      garbled: 'sent something that is not MQTT', refused: 'was refused', slow: 'did not take its messages fast enough', disconnect: 'said goodbye' };
+    let topic = '', text = '', flag = '', to = '';
+    if (e.kind === 'publish') {
+      topic = e.topic;
+      text = payloadText(e.payload);
+      flag = [e.retain ? 'retained' : '', e.will ? 'will' : '', e.qos ? `QoS ${e.qos}` : ''].filter(Boolean).join(', ');
+      to = String(e.to);
+      if (!e.payload.length) text = e.retain ? '(empty: removes the kept message)' : '(empty)';
+    } else if (e.kind === 'connect') text = `connected${e.keep ? `, keep-alive ${e.keep} s` : ', no keep-alive'}${e.will ? `, will on ${e.will}` : ''}${e.clean ? '' : ', session kept'}`;
+    else if (e.kind === 'disconnect') text = `gone: ${lost[e.why] || e.why}`;
+    else if (e.kind === 'subscribe') { topic = e.topic; text = `subscribed${e.qos ? `, QoS ${e.qos}` : ''}`; }
+    else if (e.kind === 'unsubscribe') { topic = e.topic; text = 'unsubscribed'; }
+    const who = el('td', 'a', e.client);
+    if (label) who.title = label;
+    tr.append(el('td', 't', (e.t / 1e6).toFixed(3)), who, el('td', 'p', topic), el('td', 'i', text), el('td', 'k', flag), el('td', 'n', to));
+    return tr;
+  }
+
+  updateMqtt() {
+    const sim = this.sim, m = sim.mqtt();
+    const filter = this.mqTopic, ok = !filter || validFilter(filter);
+    this.mqFilter.classList.toggle('bad', !ok);
+    // a new run has a new broker: what was said about a message sent to the old one goes
+    if (this.mqLog !== m.log) { this.mqLog = m.log; this.mqRows.textContent = ''; this.mqSeq = 0; this.mqQuiet(); }
+    const labels = new Map(m.clients.filter((c) => c.label).map((c) => [c.id, c.label]));
+    const stick = this.mqList.scrollTop + this.mqList.clientHeight >= this.mqList.scrollHeight - 12;
+    let added = 0;
+    const frag = document.createDocumentFragment();
+    for (const e of m.log) {
+      if (e.n <= this.mqSeq) continue;
+      this.mqSeq = e.n;
+      if (e.kind === 'publish' ? filter && !(ok && topicMatches(filter, e.topic)) : !this.mqAll || !!filter) continue;
+      frag.appendChild(this.mqRow(e, labels.get(e.client)));
+      added++;
+    }
+    this.mqRows.appendChild(frag);
+    while (this.mqRows.children.length > 600) this.mqRows.firstChild.remove();
+    if (added && stick) this.mqList.scrollTop = this.mqList.scrollHeight;
+    const none = this.mqRows.children.length === 0;
+    this.mqNone.hidden = !none;
+    if (none) {
+      const text = !ok ? 'That is not a topic filter. + stands for one whole level and # for all the rest, at the end: bench/+/state, bench/#.'
+        : m.log.length ? 'No message on these topics yet.'
+          : sim.state === 'stopped' ? 'The broker starts with the simulation. Press Compile.'
+            : 'Nothing has passed the broker yet. It is behind every WiFi router whose uplink is on, at port 1883 under any host name: a sketch reaches it with PubSubClient, client.setServer("broker.hivemq.com", 1883). The form below publishes a message by hand.';
+      if (this.mqNone.textContent !== text) this.mqNone.textContent = text;
+    }
+    const online = m.clients.filter((c) => c.online);
+    const read = `${online.length} client${online.length === 1 ? '' : 's'} · ${m.retained.length} kept message${m.retained.length === 1 ? '' : 's'}`;
+    if (this.mqRead.textContent !== read) this.mqRead.textContent = read;
+    // who is connected and what the broker keeps
+    const key = JSON.stringify([m.clients.map((c) => [c.id, c.online, c.label, c.subs, c.will, c.keep]), m.retained.map((r) => [r.topic, r.payload.length, payloadText(r.payload, 60)])]);
+    if (key === this.mqKey) return;
+    this.mqKey = key;
+    const box = (title, rows, empty, cls) => {
+      const sec = el('section', cls);
+      sec.appendChild(el('h5', '', title));
+      if (!rows.length) sec.appendChild(el('p', 'dim', empty));
+      const dl = el('dl');
+      for (const [k, v] of rows) dl.append(el('dt', '', k), el('dd', '', v));
+      if (rows.length) sec.appendChild(dl);
+      return sec;
+    };
+    this.mqSide.replaceChildren(
+      box('Clients', m.clients.map((c) => [c.id, `${c.online ? c.label || 'connected' : 'away, session kept'}${c.subs.length ? `\nsubscribed to ${c.subs.join(', ')}` : '\nno subscriptions'}${c.will ? `\nwill on ${c.will}` : ''}`]), 'Nobody is connected.'),
+      box('Kept messages', m.retained.map((r) => [r.topic, payloadText(r.payload, 60)]), 'None. A message published as retained is kept here and handed to everybody who subscribes later.', 'net-mq-kept'),
+    );
   }
 
   /* ---- the air ---- */
@@ -879,10 +1033,18 @@ class NetPanel {
     if (visible && this.refresh && !this.cur && sim.state === 'running' && performance.now() >= this.refresh.at) this.go(this.refresh.url);
     if (visible && this.mode === 'packets') this.updateCapture();
     if (visible && this.mode === 'air') this.updateAir();
+    if (visible && this.mode === 'mqtt') this.updateMqtt();
+  }
+
+  // Takes away the line that says how the last Publish of the form went.
+  mqQuiet() {
+    this.mqSaid.textContent = this.mqSaid.title = '';
+    this.mqSaid.classList.remove('bad');
   }
 
   // A new sketch is on the board: forget the page of the old one.
   reset() {
+    this.mqQuiet();
     this.cur = null;
     this.shown = null;
     this.refresh = null;

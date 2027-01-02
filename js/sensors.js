@@ -348,6 +348,111 @@ class Bme280 extends Chip {
 }
 
 /* ------------------------------------------------------------------ */
+/* PCF8574: eight pins that are outputs and inputs at once            */
+/* ------------------------------------------------------------------ */
+
+// The chip has no registers. Every byte written is the port, and every byte read is the
+// levels on its eight pins. A pin written 1 is let go and held up by a trickle of current,
+// which is also how it is used as an input; a pin written 0 is pulled to GND. The part
+// (parts.js) makes the circuit of `out` and says with settle() what the pins have then.
+class Pcf8574 {
+  constructor(part) { this.part = part; this.kind = 'pcf8574'; this.changed = null; this.reset(); }
+  reset() {
+    this.out = 0xFF;            // what was written last; after power-up every pin is let go
+    this.pins = 0xFF;           // the levels on the pins, as the circuit has them
+    this.seen = 0xFF;           // the levels at the last read or write: INT compares with these
+    this.fresh = true;          // a write is moving the pins: `seen` takes what they settle at
+    this.int = false;           // INT is pulled LOW
+  }
+  // several bytes in one go are the port one after the other: the last one stays
+  write(bytes) {
+    if (!bytes.length) return;
+    this.out = bytes[bytes.length - 1] & 255;
+    this.fresh = true;
+    this.int = false;
+    if (this.changed) this.changed();
+  }
+  read(n) {
+    this.seen = this.pins;
+    if (this.int) { this.int = false; if (this.changed) this.changed(); }
+    return new Uint8Array(n).fill(this.pins);
+  }
+  // The levels the circuit has on the pins now. INT goes LOW when they differ from what
+  // was seen last, and is let go when they are back there. True when INT has changed.
+  settle(pins) {
+    this.pins = pins & 255;
+    if (this.fresh) { this.fresh = false; this.seen = this.pins; }
+    const int = this.pins !== this.seen;
+    if (int === this.int) return false;
+    this.int = int;
+    return true;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* ADS1115: four inputs, sixteen bits                                 */
+/* ------------------------------------------------------------------ */
+
+// Four registers of sixteen bits, picked by the first byte written: the conversion (0),
+// the configuration (1) and the two thresholds of the comparator (2 and 3), which are kept
+// and do nothing here. The part (parts.js) fills in `volts`, what the circuit has on A0 to
+// A3 against GND, and `vdd`.
+const ADS_RANGE = [6.144, 4.096, 2.048, 1.024, 0.512, 0.256, 0.256, 0.256];      // volts for full scale, by the gain bits
+const ADS_RATE = [8, 16, 32, 64, 128, 250, 475, 860];                            // conversions a second, by the rate bits
+const ADS_MUX = [[0, 1], [0, 3], [1, 3], [2, 3], [0, -1], [1, -1], [2, -1], [3, -1]];   // the two inputs that are compared; -1 is GND
+
+class Ads1115 {
+  constructor(part) { this.part = part; this.kind = 'ads1115'; this.volts = [0, 0, 0, 0]; this.vdd = 3.3; this.reset(); }
+  reset() {
+    this.ptr = 0;
+    this.config = 0x0583;       // A0 against A1, 2.048 V, one conversion at a time, 128 a second; the top bit is worked out
+    this.lo = 0x8000; this.hi = 0x7FFF;
+    this.value = 0;             // the conversion register
+    this.busyUntil = -1;        // a conversion is on its way and is done at this bench time
+    this.since = 0;
+  }
+  get mux() { return (this.config >> 12) & 7; }
+  get range() { return ADS_RANGE[(this.config >> 9) & 7]; }
+  get rate() { return ADS_RATE[(this.config >> 5) & 7]; }
+  get single() { return !!(this.config & 0x0100); }
+  // what the chip makes of its inputs at this moment: they cannot leave the supply by more
+  // than the 0.3 V of the protection diodes
+  sample() {
+    const [p, n] = ADS_MUX[this.mux];
+    const pin = (i) => (i < 0 ? 0 : clamp(this.volts[i], -0.3, this.vdd + 0.3));
+    const counts = ((pin(p) - pin(n)) / this.range) * 32768 + noise(0.8);
+    return Math.round(clamp(counts, -32768, 32767)) & 0xFFFF;
+  }
+  // a conversion that has had its time puts its result into the register
+  finish(t) {
+    if (this.busyUntil >= 0 && t >= this.busyUntil) { this.busyUntil = -1; this.value = this.sample(); }
+    else if (!this.single && t >= this.since + 1e6 / this.rate) this.value = this.sample();
+  }
+  busy(t) { this.finish(t); return this.single ? this.busyUntil >= 0 : t < this.since + 1e6 / this.rate; }
+  write(bytes, t) {
+    if (!bytes.length) return;
+    this.ptr = bytes[0] & 3;
+    if (bytes.length < 3) return;
+    const v = ((bytes[1] << 8) | bytes[2]) & 0xFFFF;
+    if (this.ptr === 1) {
+      this.finish(t);
+      this.config = v & 0x7FFF;
+      this.since = t;
+      // one conversion, asked for with the top bit; the chip needs a moment to wake up first
+      if (this.single) this.busyUntil = v & 0x8000 ? t + 1e6 / this.rate + 25 : -1;
+    } else if (this.ptr === 2) this.lo = v;
+    else if (this.ptr === 3) this.hi = v;
+  }
+  read(n, t) {
+    this.finish(t);
+    const v = this.ptr === 0 ? this.value : this.ptr === 1 ? this.config | (this.busy(t) ? 0 : 0x8000) : this.ptr === 2 ? this.lo : this.hi;
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) out[i] = i % 2 ? v & 255 : (v >> 8) & 255;
+    return out;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* DS18B20: a thermometer on one wire                                 */
 /* ------------------------------------------------------------------ */
 
@@ -795,5 +900,5 @@ const irCode = {
   },
 };
 
-PG.sensors = { irCode, Mpu6050, Ds3231, Bme280, Ds18b20, MifareTag, tagOn, tagOf, TAG_BLOCKS, crc8, newClock, gravity, fields, stampOf, clockText, altitude, Y2K, ACCEL_LSB, GYRO_LSB, CAL, tFine, pressureOf, humidityOf };
+PG.sensors = { irCode, Mpu6050, Ds3231, Bme280, Pcf8574, Ads1115, ADS_RANGE, ADS_RATE, ADS_MUX, Ds18b20, MifareTag, tagOn, tagOf, TAG_BLOCKS, crc8, newClock, gravity, fields, stampOf, clockText, altitude, Y2K, ACCEL_LSB, GYRO_LSB, CAL, tFine, pressureOf, humidityOf };
 })(globalThis.PG = globalThis.PG || {});

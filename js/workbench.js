@@ -17,7 +17,7 @@
 (function (PG) {
 'use strict';
 
-const { DEFS, PITCH, pinPos, partBounds, rotate, defaultProps, designators, pinById, isBoardPart } = PG.parts;
+const { DEFS, PITCH, pinPos, partBounds, rotate, toLocal, pinKey, defaultProps, designators, pinById, isBoardPart } = PG.parts;
 const { ART, SVG_DEFS } = PG.art;
 
 const NS = 'http://www.w3.org/2000/svg';
@@ -116,6 +116,8 @@ class Workbench {
     this.turn = null;          // the part that is being turned by hand, or settles after it
     this.boardCount = 0;       // how many ESP32 boards the bench holds
     this.focusId = null;       // the board whose sketch is in the editor
+    this.row = null;           // where the parts that were added by a click line up: see freeSpot()
+    this.net = null;           // what is joined to the picked pin or the selected wire: see findNet()
 
     svg.innerHTML = `
       <defs>${SVG_DEFS}
@@ -144,6 +146,13 @@ class Workbench {
     el.addEventListener('pointerleave', () => { if (!this.gesture) this.hover(null); });
     el.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     el.addEventListener('contextmenu', (e) => { e.preventDefault(); this.cancelWiring(); });
+    // a double click on a part that is selected by itself: the page may have something to open for it (a note: its text)
+    el.addEventListener('dblclick', (e) => {
+      if (!this.opts.onOpen || this.wiring || this.selWire || this.selParts.size !== 1) return;
+      const under = this.partUnder(e);
+      const part = under && this.part(under.id);
+      if (part && this.selParts.has(part.id)) this.opts.onOpen(part);
+    });
     // a press on the wheel must not start the browser's auto-scroll
     el.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
   }
@@ -183,6 +192,83 @@ class Workbench {
     const b = DEFS[type].box;
     if (this.is3d && !DEFS[type].isBoard) return this.footprint(type);
     return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* A picture of the bench                                           */
+  /* ---------------------------------------------------------------- */
+
+  // What the bench shows, as a canvas `scale` times the size it has on the page, without
+  // selection frames, handles and pin markers. Resolves to the canvas; rejects when the
+  // browser cannot draw it.
+  picture(scale = 2) {
+    if (this.is3d) {
+      const cv = this.v3.picture(scale);
+      return cv ? Promise.resolve(cv) : Promise.reject(new Error('no picture'));
+    }
+    const r = this.svg.getBoundingClientRect();
+    const w = Math.round(r.width), h = Math.round(r.height);
+    if (w < 2 || h < 2) return Promise.reject(new Error('no size'));
+    scale = Math.min(scale, 4096 / Math.max(w, h));
+    // The drawing gets its colours and type from the style sheet of the page, which a
+    // picture does not have: every element of the copy is given what the page worked out
+    // for it. (Reading the rules themselves is not allowed for a page opened from a folder.)
+    const PROPS = ['display', 'visibility', 'opacity', 'color', 'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'paint-order', 'font-family', 'font-size', 'font-weight', 'font-style', 'text-anchor', 'dominant-baseline', 'letter-spacing', 'filter', 'image-rendering', 'stop-color', 'stop-opacity'];
+    const SKIP = '.l-overlay, .l-pins, .wire-hit, title';
+    // a reference into the drawing must not point back at the page
+    const local = (v) => v.replace(/url\((["']?)[^"')]*#([^"')]+)\1\)/g, 'url(#$2)');
+    const selected = [...this.svg.querySelectorAll('.wire.selected')];
+    for (const g of selected) g.classList.remove('selected');
+    const joined = [...this.svg.querySelectorAll('.wire.net')];
+    for (const g of joined) g.classList.remove('net');
+    const copy = this.svg.cloneNode(true);
+    // defs: inside <defs> nothing is drawn where it stands, so whether it is displayed says nothing
+    const dress = (live, twin, defs) => {
+      if (live.matches(SKIP)) { twin.remove(); return; }
+      defs = defs || live.localName === 'defs';
+      const cs = getComputedStyle(live);
+      if (!defs && cs.display === 'none') { twin.remove(); return; }
+      const own = twin.getAttribute('style');
+      twin.setAttribute('style', (own ? own.replace(/;?\s*$/, ';') : '') + PROPS.filter((k) => !defs || k !== 'display').map((k) => `${k}:${local(cs.getPropertyValue(k))}`).join(';'));
+      twin.removeAttribute('class');
+      const a = [...live.children], b = [...twin.children];
+      for (let i = 0; i < a.length; i++) dress(a[i], b[i], defs);
+    };
+    const bg = getComputedStyle(this.svg).backgroundColor;
+    try {
+      const a = [...this.svg.children], b = [...copy.children];
+      for (let i = 0; i < a.length; i++) dress(a[i], b[i]);
+    } finally {
+      for (const g of selected) g.classList.add('selected');
+      for (const g of joined) g.classList.add('net');
+    }
+    const cs = getComputedStyle(this.svg);
+    copy.removeAttribute('class');
+    copy.removeAttribute('id');
+    copy.setAttribute('xmlns', NS);
+    copy.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+    copy.setAttribute('width', Math.round(w * scale));
+    copy.setAttribute('height', Math.round(h * scale));
+    copy.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    copy.setAttribute('style', `color:${cs.color};font-family:${cs.fontFamily.replace(/"/g, "'")};font-size:${cs.fontSize}`);
+    const xml = new XMLSerializer().serializeToString(copy);
+    return new Promise((done, fail) => {
+      const img = new Image();
+      const draw = () => {
+        const cv = document.createElement('canvas');
+        cv.width = Math.round(w * scale); cv.height = Math.round(h * scale);
+        const g = cv.getContext('2d');
+        g.fillStyle = bg;
+        g.fillRect(0, 0, cv.width, cv.height);
+        g.drawImage(img, 0, 0, cv.width, cv.height);
+        done(cv);
+      };
+      // the pictures inside the drawing (what the displays show) have to be decoded too before it is drawn
+      img.onload = () => { (img.decode ? img.decode().catch(() => {}) : Promise.resolve()).then(draw).catch(fail); };
+      img.onerror = () => fail(new Error('the drawing could not be read back'));
+      // a data address, not a blob: some browsers lock a canvas that a blob was drawn on
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+    });
   }
 
   /* ---------------------------------------------------------------- */
@@ -262,6 +348,7 @@ class Workbench {
     if (this.selWire && !model.wires.some((w) => w.id === this.selWire)) this.selWire = null;
     this.wiring = null;
     this.turn = null;
+    this.row = null;
     this.renderAll();
   }
 
@@ -302,7 +389,9 @@ class Workbench {
     let g = this.partEls.get(p.id);
     if (!g) {
       g = el('g', { class: 'part part-' + p.type, 'data-id': p.id });
-      (def.isBoard ? this.L.boards : this.L.parts).appendChild(g);
+      // paper lies under everything else, as it does on the 3D bench
+      if (def.note) this.L.boards.insertBefore(g, [...this.L.boards.children].find((c) => !c.classList.contains('part-note')) || null);
+      else (def.isBoard ? this.L.boards : this.L.parts).appendChild(g);
       this.partEls.set(p.id, g);
     }
     g.setAttribute('transform', this.partTransform(p));
@@ -388,7 +477,7 @@ class Workbench {
       const d = cablePath(pts);
       const a = pts[0], b = pts[pts.length - 1];
       const hex = COLOR_HEX[w.color] || COLOR_HEX.green;
-      html += `<g class="wire${this.selWire === w.id ? ' selected' : ''}" data-id="${w.id}">
+      html += `<g class="wire${this.selWire === w.id ? ' selected' : ''}${this.net && this.net.wires.has(w.id) ? ' net' : ''}" data-id="${w.id}">
         <path class="wire-out" d="${d}"/>
         <path class="wire-body" d="${d}" stroke="${hex}"/>
         <path class="wire-shine" d="${d}"/>
@@ -407,6 +496,9 @@ class Workbench {
 
   renderOverlay() {
     let html = '';
+    this.markNet();
+    // the breadboard strips that belong to the net of the picked pin or the selected wire
+    for (const st of this.net ? this.net.strips : []) html += this.stripRect(st.part, st.pin, ' net');
     // selection frames
     for (const id of this.selParts) {
       const p = this.part(id);
@@ -452,19 +544,98 @@ class Workbench {
     this.redraw();
   }
 
+  // A frame around the holes of a breadboard that are joined to the given one.
+  stripRect(part, pinId, cls = '') {
+    const def = DEFS[part.type];
+    const group = def.canon(pinId);
+    const pins = def.pins.filter((p) => def.canon(p.id) === group);
+    const xs = pins.map((p) => p.x), ys = pins.map((p) => p.y);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    return `<g transform="${this.partTransform(part)}"><rect class="strip${cls}" x="${x0 - 8}" y="${y0 - 8}" width="${x1 - x0 + 16}" height="${y1 - y0 + 16}" rx="8"/></g>`;
+  }
+
   // Shows which breadboard holes are joined to the hovered one.
   setStrip(part, pinId) {
     this.stripInfo = part && DEFS[part.type].isBoard ? { part: part.id, pin: pinId } : null;
-    let html = null;
-    if (part && DEFS[part.type].isBoard) {
-      const def = DEFS[part.type];
-      const group = def.canon(pinId);
-      const pins = def.pins.filter((p) => def.canon(p.id) === group);
-      const xs = pins.map((p) => p.x), ys = pins.map((p) => p.y);
-      const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
-      html = `<g transform="${this.partTransform(part)}"><rect class="strip" x="${x0 - 8}" y="${y0 - 8}" width="${x1 - x0 + 16}" height="${y1 - y0 + 16}" rx="8"/></g>`;
-    }
+    const html = part && DEFS[part.type].isBoard ? this.stripRect(part, pinId) : null;
     if (html !== this.strip) { this.strip = html; this.renderOverlay(); }
+  }
+
+  // Everything that is joined by metal to the picked pin or to the selected wire: the wires,
+  // the strips of the breadboards and the pins that sit in them or at the end of a wire, but
+  // nothing that is reached only through a part. It is read off the bench as it lies there,
+  // so it is the same whether a sketch runs or not.
+  //   { pins: [{ part, pin }]      pins of parts, the starting one included
+  //     strips: [{ part, pin }]    one hole of every breadboard strip, with the breadboard itself
+  //     wires: Set of wire ids,  from: the pin or wire it was asked for }
+  findNet() {
+    const wire = this.selWire && this.wire(this.selWire);
+    const start = wire ? wire.from : this.selPin;
+    const first = start && this.part(start.part);
+    if (!first || !pinById(first, start.pin)) { this.netKey = ''; return null; }
+    // the same bench and the same start give the same net: this is asked for with every move of the pointer
+    let sig = `${start.part}:${start.pin}:${wire ? wire.id : ''}`;
+    for (const p of this.model.parts) sig += `|${p.id},${p.x},${p.y},${p.rot || 0}`;
+    for (const w of this.model.wires) sig += `|${w.id},${w.from.part}:${w.from.pin},${w.to.part}:${w.to.pin}`;
+    if (sig === this.netKey) return this.net;
+    this.netKey = sig;
+    const parent = new Map();
+    const find = (k) => {
+      let r = k;
+      while (parent.has(r)) r = parent.get(r);
+      while (k !== r) { const n = parent.get(k); parent.set(k, r); k = n; }
+      return r;
+    };
+    const join = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb); };
+    const parts = this.model.parts;
+    const breadboards = parts.filter((p) => DEFS[p.type].isBoard);
+    for (const p of parts) {
+      const def = DEFS[p.type];
+      for (const [a, b] of def.links) join(pinKey(p, a), pinKey(p, b));
+      if (def.isBoard) continue;
+      for (const bb of breadboards) {
+        for (const pin of def.pins) {
+          const w = pinPos(p, pin), l = toLocal(bb, w.x, w.y);
+          const hole = DEFS[bb.type].holeAt(l.x, l.y);
+          if (hole) join(pinKey(p, pin.id), pinKey(bb, hole));
+        }
+      }
+    }
+    const ends = new Map();       // wire id -> the key of one of its ends
+    for (const w of this.model.wires) {
+      const a = this.part(w.from.part), b = this.part(w.to.part);
+      if (!a || !b) continue;
+      join(pinKey(a, w.from.pin), pinKey(b, w.to.pin));
+      ends.set(w.id, pinKey(a, w.from.pin));
+    }
+    const root = find(pinKey(first, start.pin));
+    const net = { pins: [], strips: [], wires: new Set(), from: wire ? { wire: wire.id } : { part: start.part, pin: start.pin } };
+    for (const [id, key] of ends) if (find(key) === root) net.wires.add(id);
+    for (const p of parts) {
+      const def = DEFS[p.type];
+      const seen = new Set();
+      for (const pin of def.pins) {
+        const key = pinKey(p, pin.id);
+        if (seen.has(key) && def.isBoard) continue;
+        seen.add(key);
+        if (find(key) !== root) continue;
+        if (def.isBoard) net.strips.push({ part: p, pin: pin.id });
+        else net.pins.push({ part: p.id, pin: pin.id });
+      }
+    }
+    return net;
+  }
+
+  // Works the net out again and marks its pins and wires in the flat drawing.
+  markNet() {
+    const net = this.net = this.findNet();
+    for (const c of this.svg.querySelectorAll('.pin.net')) c.classList.remove('net');
+    for (const [id, rec] of this.wireEls) rec.g.classList.toggle('net', !!net && net.wires.has(id));
+    if (!net) return;
+    for (const ref of net.pins) {
+      const c = this.pinEl(ref.part, ref.pin);
+      if (c) c.classList.add('net');
+    }
   }
 
   markPin() {
@@ -633,6 +804,83 @@ class Workbench {
     return this.toWorld(r.left + r.width / 2, r.top + r.height / 2);
   }
 
+  // True if a point of the bench can be seen, clear of the bars that lie over its edges
+  // (or, with `bars` false, anywhere in the view at all).
+  inView(x, y, bars = true) {
+    const r = this.surface.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return true;
+    let c;
+    if (this.is3d) {
+      c = this.v3.project({ x, y: this.v3.surfaceHeight(x, y), z: y });
+      if (c.z >= 1) return false;
+    } else c = this.toClient(x, y);
+    if (!bars) return c.x >= r.left && c.x <= r.right && c.y >= r.top && c.y <= r.bottom;
+    const side = Math.min(40, r.width / 6);
+    return c.x >= r.left + side && c.x <= r.right - side && c.y >= r.top + Math.min(64, r.height / 5) && c.y <= r.bottom - Math.min(76, r.height / 4);
+  }
+
+  // True if a box on the bench is in the view as a whole: its middle clear of the bars, and
+  // no corner cut off by the edge.
+  boxShown(b) {
+    return this.inView(b.x + b.w / 2, b.y + b.h / 2)
+      && [[b.x, b.y], [b.x + b.w, b.y], [b.x, b.y + b.h], [b.x + b.w, b.y + b.h]].every(([x, y]) => this.inView(x, y, false));
+  }
+
+  // A place for a part that comes without one, from a click in the shelf or from the search:
+  // where it lies on no other part and can be seen. The first goes as near the middle of the
+  // view as there is room; the ones after it line up to its right, level with it, and start
+  // a new row below when the row runs out of the view. `part` holds the wished place.
+  freeSpot(part) {
+    const GAP = PITCH;
+    const zero = partBounds({ ...part, x: 0, y: 0 });
+    const others = this.model.parts.map(partBounds);
+    const boxAt = (x, y) => ({ x: x + zero.x, y: y + zero.y, w: zero.w, h: zero.h });
+    const free = (x, y) => {
+      const b = boxAt(x, y);
+      return !others.some((o) => b.x < o.x + o.w + GAP && b.x + b.w + GAP > o.x && b.y < o.y + o.h + GAP && b.y + b.h + GAP > o.y);
+    };
+    const seen = (x, y) => this.boxShown(boxAt(x, y));
+    const take = (x, y, row) => {
+      const b = boxAt(x, y);
+      this.row = row
+        ? { ...row, last: part.id, bottom: Math.max(row.bottom, b.y + b.h) }
+        : { left: b.x, top: b.y, bottom: b.y + b.h, last: part.id };
+      return { x, y };
+    };
+
+    // next to the part that was added last, while that one is still where it can be seen
+    const row = this.row, last = row && this.part(row.last);
+    if (last) {
+      const lb = partBounds(last);
+      // the row follows its last part when that one was moved by hand
+      const moved = Math.abs(lb.y - row.top) > 0.5;
+      const top = moved ? lb.y : row.top, left = moved ? lb.x : row.left, bottom = moved ? lb.y + lb.h : row.bottom;
+      let x = snap(lb.x + lb.w + GAP * 2 - zero.x + PITCH / 2 - 0.01), y = snap(top - zero.y);
+      if (free(x, y) && seen(x, y)) return take(x, y, { left, top, bottom });
+      x = snap(left - zero.x); y = snap(bottom + GAP * 2 - zero.y + PITCH / 2 - 0.01);
+      if (free(x, y) && seen(x, y)) { const b = boxAt(x, y); return take(x, y, { left, top: b.y, bottom: b.y }); }
+    }
+
+    // otherwise the free place nearest the middle of the view, in rings around it
+    if (free(part.x, part.y)) return take(part.x, part.y);
+    const STEP = PITCH * 2;
+    let hidden = null;
+    for (let ring = 1; ring <= 60; ring++) {
+      const found = [];
+      for (let i = -ring; i <= ring; i++) {
+        for (const [dx, dy] of [[i, -ring], [i, ring], [-ring, i], [ring, i]]) {
+          const x = part.x + dx * STEP, y = part.y + dy * STEP;
+          if (!free(x, y)) continue;
+          if (seen(x, y)) found.push({ x, y, d: Math.hypot(dx, dy) - (dx > 0 ? 0.25 : 0) - (dy >= 0 ? 0.1 : 0) });
+          else if (!hidden) hidden = { x, y };
+        }
+      }
+      if (found.length) { found.sort((p, q) => p.d - q.d); return take(found[0].x, found[0].y); }
+    }
+    const fall = hidden || { x: part.x, y: part.y };
+    return take(fall.x, fall.y);
+  }
+
   addPart(type, at) {
     const def = DEFS[type];
     const c = at || this.viewCentre();
@@ -648,9 +896,9 @@ class Workbench {
       part.x = snap(right + PITCH * 4 - def.box.x);
       part.y = others[0].y;
     } else if (!at) {
-      // do not stack new parts exactly on top of each other
-      let guard = 0;
-      while (guard++ < 12 && this.model.parts.some((p) => p.x === part.x && p.y === part.y)) { part.x += PITCH * 2; part.y += PITCH * 2; }
+      // a part that was not put anywhere by hand gets a free place of its own
+      const spot = this.freeSpot(part);
+      part.x = spot.x; part.y = spot.y;
     }
     this.model.parts.push(part);
     if (this.opts.onAdd) this.opts.onAdd(part, null);
@@ -871,6 +1119,42 @@ class Workbench {
     this.renderAll();
     this.select({ parts: [...map.values()] });
     this.commit();
+  }
+
+  // The selected parts and the wires that run between them, as a copy: what Copy takes.
+  copySelection() {
+    const parts = [...this.selParts].map((id) => this.part(id)).filter((p) => p && !DEFS[p.type].fixed);
+    if (!parts.length) return null;
+    const ids = new Set(parts.map((p) => p.id));
+    const wires = this.model.wires.filter((w) => ids.has(w.from.part) && ids.has(w.to.part));
+    return JSON.parse(JSON.stringify({ parts, wires }));
+  }
+
+  // Puts copied parts and their wires on the bench, moved by (dx, dy), under ids of their
+  // own, and selects them. added(copy, original) is told about every part as it arrives.
+  // The caller commits.
+  paste(data, dx, dy, added) {
+    const map = new Map();
+    for (const p of data.parts) {
+      const copy = JSON.parse(JSON.stringify(p));
+      copy.id = this.partId(p.type);
+      copy.x += dx; copy.y += dy;
+      this.model.parts.push(copy);
+      map.set(p.id, copy.id);
+      if (this.opts.onAdd) this.opts.onAdd(copy, null);
+      if (added) added(copy, p);
+    }
+    for (const w of data.wires) {
+      if (!map.has(w.from.part) || !map.has(w.to.part)) continue;
+      const copy = JSON.parse(JSON.stringify(w));
+      copy.id = this.newId('w');
+      copy.from.part = map.get(w.from.part); copy.to.part = map.get(w.to.part);
+      copy.points = (copy.points || []).map((pt) => ({ x: pt.x + dx, y: pt.y + dy }));
+      this.model.wires.push(copy);
+    }
+    this.renderAll();
+    this.select({ parts: [...map.values()] });
+    return map;
   }
 
   nudge(dx, dy) {
@@ -1501,6 +1785,11 @@ class Workbench {
       case 'boot': hold('boot'); break;
       case 'touch': hold('touching'); break;
       case 'shake': hold('shaking'); break;
+      case 'clap':
+        // a noise at the sound sensor for as long as the mouse is down on its microphone
+        hold('clap');
+        if (phase === 'down' && !this.selParts.has(part.id)) this.select({ parts: [part.id] });
+        break;
       case 'tag':
         // a card held to the RFID reader for as long as the mouse is down
         hold('held');
@@ -1513,8 +1802,17 @@ class Workbench {
         if (phase !== 'move' && this.opts.onProps) this.opts.onProps(part);
         break;
       case 'toggle':
+        if (phase === 'down' && !this.selParts.has(part.id)) this.select({ parts: [part.id] });
         if (phase === 'up' && !moved) {
           this.setProp(part, 'pos', Number(part.props.pos) ? 0 : 1);
+          if (this.opts.onProps) this.opts.onProps(part);
+        }
+        break;
+      case 'mode':
+        // the dial of the multimeter: one click further is the next thing it measures
+        if (phase === 'up' && !moved) {
+          const modes = Object.keys(DEFS[part.type].props.mode.options);
+          this.setProp(part, 'mode', modes[(modes.indexOf(part.props.mode) + 1) % modes.length]);
           if (this.opts.onProps) this.opts.onProps(part);
         }
         break;

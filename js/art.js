@@ -283,6 +283,39 @@ function devkitCArt(b) {
 // the colours of an LED: of its Colour setting, or those of the IR LED
 const ledColors = (part) => (part.type === 'irled' ? IR_LED : LED_COLORS[part.props.color] || LED_COLORS.red);
 
+// The LEDs of a ring, a strip or a matrix of WS2812s, in the order of the data wire: each
+// spot is [x, y] or [x, y, degrees it is turned by]. glows go under the LEDs, px on top.
+function pixelArt(spots, size) {
+  let px = '', glows = '';
+  for (const [sx, sy, deg] of spots) {
+    const x = sx.toFixed(1), y = sy.toFixed(1);
+    glows += `<circle class="pg" cx="${x}" cy="${y}" r="${size + 3}" fill="#000" filter="url(#fGlowS)" opacity="0"/>`;
+    px += `<g${deg ? ` transform="rotate(${deg.toFixed(1)} ${x} ${y})"` : ''}><rect x="${(sx - size / 2).toFixed(1)}" y="${(sy - size / 2).toFixed(1)}" width="${size}" height="${size}" rx="1.2" fill="#f1f3f5" stroke="#8d949c" stroke-width="0.6"/><circle class="px" cx="${x}" cy="${y}" r="${(size * 0.33).toFixed(1)}" fill="#2a2d31"/></g>`;
+  }
+  return { px, glows };
+}
+
+// Gives every LED the colour the sketch sent last. s.stamp says when that has changed.
+function pixelUpdate(part, g, s) {
+  if (g._stamp === s.stamp) return;
+  g._stamp = s.stamp;
+  const px = g.querySelectorAll('.px'), pg = g.querySelectorAll('.pg');
+  for (let i = 0; i < px.length; i++) {
+    const c = s.colors && i < s.colors.length ? s.colors[i] : 0;
+    const r = (c >> 16) & 255, gr = (c >> 8) & 255, b = c & 255;
+    const m = Math.max(r, gr, b);
+    if (!m) { px[i].setAttribute('fill', '#2a2d31'); pg[i].setAttribute('opacity', 0); continue; }
+    // LEDs look bright long before the number reaches 255
+    const lvl = Math.pow(m / 255, 0.45);
+    const col = `rgb(${Math.round((r / m) * 255)},${Math.round((gr / m) * 255)},${Math.round((b / m) * 255)})`;
+    // the die itself is darker while the LED is dim, so that a fade can be seen on it
+    const k = (0.4 + 0.6 * lvl) * 255 / m;
+    px[i].setAttribute('fill', `rgb(${Math.round(r * k)},${Math.round(gr * k)},${Math.round(b * k)})`);
+    pg[i].setAttribute('fill', col);
+    pg[i].setAttribute('opacity', (0.25 + lvl * 0.7).toFixed(2));
+  }
+}
+
 const ART = {
   esp32: {
     label: { x: 100, y: 248 },
@@ -571,6 +604,85 @@ const ART = {
     },
   },
 
+  // a bead of epoxy on two thin wires
+  ntc: {
+    label: { x: 30, y: -34 },
+    value: (part) => `${Number(part.props.temperature).toFixed(1)} °C`,
+    flow: 'M0,0 V-14 L6,-25 V-34 H14 V-25 L20,-14 V0',
+    render(part) {
+      const t = Number(part.props.temperature);
+      // warmer than the room shows as a red halo, colder as a blue one
+      const off = Math.max(-1, Math.min(1, (t - 25) / 70));
+      return `
+        <circle cx="10" cy="-33" r="16" fill="${off >= 0 ? '#ff6a3c' : '#6ab4ff'}" filter="url(#fGlow)" opacity="${(Math.abs(off) * 0.6).toFixed(2)}"/>
+        <path d="M0,0 V-14 L6,-25" ${LEG}/><path d="M20,0 V-14 L14,-25" ${LEG}/>
+        <path d="M10,-43.5 C16.2,-43.5 19.5,-39 19.5,-34.5 C19.5,-29 15,-24 12.5,-21.5 H7.5 C5,-24 0.5,-29 0.5,-34.5 C0.5,-39 3.8,-43.5 10,-43.5 Z" fill="#1d2023" stroke="#08090a" stroke-width="0.8"/>
+        <ellipse cx="6.4" cy="-37" rx="2.4" ry="3.6" fill="#fff" opacity="0.26"/>`;
+    },
+  },
+
+  // the probe of a capacitive soil moisture sensor: the blade goes into the soil up to the line
+  soil: {
+    label: { x: 60, y: -40 },
+    render(part) {
+      const P = DEFS.soil.pins;
+      const wet = Math.max(0, Math.min(1, Number(part.props.moisture) / 100));
+      return `
+        <g filter="url(#fShadow)"><path d="M-9,12 H49 a3,3 0 0 0 3,-3 V-184 L22,-212 a3,3 0 0 0 -4,0 L-12,-184 V9 a3,3 0 0 0 3,3 Z" fill="#17191c" stroke="#000" stroke-width="0.8"/></g>
+        <path d="M-6,-82 H17 V-200 L-6,-180 Z M23,-82 H46 V-180 L23,-200 Z" fill="#24272c"/>
+        <path d="M-12,-78 H52 V-184 L22,-212 a3,3 0 0 0 -4,0 L-12,-184 Z" fill="#3d8bff" opacity="${(wet * 0.42).toFixed(2)}"/>
+        <path d="M-12,-78 H52" stroke="#e9edf1" stroke-width="1.4"/>
+        <rect x="11" y="-50" width="18" height="15" rx="1" fill="#0c0d0f" stroke="#3a3e45" stroke-width="0.6"/>
+        ${smd([[-5, -48, 8, 4.6], [37, -48, 8, 4.6], [-5, -38, 8, 4.6], [37, -38, 8, 4.6]], '#b79a6a')}
+        <g fill="#e9edf1" font-size="5" font-weight="600" text-anchor="middle"><text x="20" y="-66">Capacitive Soil</text><text x="20" y="-59">Moisture Sensor v1.2</text></g>
+        ${padNames(P, ['GND', 'VCC', 'AOUT'], -11, '#e9edf1', 5)}
+        ${pads(P)}
+        <text class="value" x="20" y="-218" text-anchor="middle">${Math.round(wet * 100)} %</text>`;
+    },
+  },
+
+  // two springy blades in a glass tube, seen from above, and the magnet that closes them
+  reed: {
+    label: { x: 40, y: 20 },
+    render(part) {
+      const near = Number(part.props.pos) === 1;
+      return `
+        <path d="M0,0 H14 M66,0 H80" ${LEG}/>
+        <g data-act="toggle" class="act"><title>${near ? 'Click to take the magnet away' : 'Click to bring the magnet near'}</title>
+          <rect x="14" y="${near ? -1.3 : -2.9}" width="30" height="2.6" rx="0.8" fill="#8f969e"/>
+          <rect x="36" y="${near ? -1.3 : 0.3}" width="30" height="2.6" rx="0.8" fill="#aab1b9"/>
+          <rect x="11" y="-7.5" width="58" height="15" rx="7.5" fill="#bfe6cc" opacity="0.5" stroke="#6f9a80" stroke-width="0.9"/>
+          <rect x="16" y="-6" width="48" height="3.6" rx="1.8" fill="#fff" opacity="0.5"/>
+          <g transform="translate(0 ${near ? 0 : -28})" opacity="${near ? 1 : 0.45}">
+            <rect x="23" y="-24" width="17" height="11" fill="#d63a30"/><rect x="40" y="-24" width="17" height="11" fill="#2d6fd8"/>
+            <rect x="23" y="-24" width="34" height="11" rx="1.2" fill="none" stroke="#0006" stroke-width="0.8"/>
+            <g fill="#fff" font-size="7" font-weight="700" text-anchor="middle"><text x="31.5" y="-16">N</text><text x="48.5" y="-16">S</text></g>
+          </g>
+        </g>`;
+    },
+  },
+
+  // a ball in a metal can: it rests on the two contacts until the can is tipped over
+  tilt: {
+    label: { x: 30, y: -62 },
+    render(part) {
+      const over = Number(part.props.pos) === 1;
+      // tipped over, the legs are bent to the right just above the board and the can hangs beyond the bend
+      return `
+        <path d="M0,0 V-14 M20,0 V-14${over ? ' M0,-14 A24,24 0 0 1 28.2,-37.6 M20,-14 A4,4 0 0 1 24.7,-17.9' : ''}" ${LEG}/>
+        <g data-act="toggle" class="act"><title>${over ? 'Click to set it upright' : 'Click to tip it over'}</title>
+          <g transform="rotate(${over ? 100 : 0} 24 -14)">
+            <path d="M0,-14 V-20 M20,-14 V-20" ${LEG}/>
+            <path d="M-2,-26 H22 V-52 a12,10 0 0 0 -24,0 Z" fill="url(#gCan)" stroke="#7b828b" stroke-width="0.9"/>
+            <rect x="-2" y="-26" width="24" height="6" rx="1" fill="#23262b" stroke="#0b0c0d" stroke-width="0.6"/>
+            <rect x="3.5" y="-56" width="13" height="27" rx="6" fill="#121416" opacity="0.88"/>
+            <path d="M6,-30 V-34 M14,-30 V-34" stroke="${METAL}" stroke-width="1.6" stroke-linecap="round"/>
+            <circle cx="10" cy="${over ? -50.5 : -38.6}" r="4.8" fill="url(#gGold)" stroke="#7a5f1a" stroke-width="0.5"/>
+          </g>
+        </g>`;
+    },
+  },
+
   buzzer: {
     label: { x: 50, y: -30 },
     flow: 'M0,0 V-30 H40 V0',
@@ -700,37 +812,93 @@ const ART = {
     label: { x: 90, y: -82 },
     render(part) {
       const n = Number(part.props.pixels) || 12;
-      const size = n > 16 ? 6.5 : 9;
-      let px = '', glows = '';
+      const spots = [];
       for (let i = 0; i < n; i++) {
         const a = (i / n) * Math.PI * 2 - Math.PI / 2;
-        const x = 20 + Math.cos(a) * 51, y = -80 + Math.sin(a) * 51;
-        const deg = (a * 180) / Math.PI + 90;
-        glows += `<circle class="pg" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${size + 3}" fill="#000" filter="url(#fGlowS)" opacity="0"/>`;
-        px += `<g transform="rotate(${deg.toFixed(1)} ${x.toFixed(1)} ${y.toFixed(1)})"><rect x="${(x - size / 2).toFixed(1)}" y="${(y - size / 2).toFixed(1)}" width="${size}" height="${size}" rx="1.2" fill="#f1f3f5" stroke="#8d949c" stroke-width="0.6"/><circle class="px" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${(size * 0.33).toFixed(1)}" fill="#2a2d31"/></g>`;
+        spots.push([20 + Math.cos(a) * 51, -80 + Math.sin(a) * 51, (a * 180) / Math.PI + 90]);
       }
+      const { px, glows } = pixelArt(spots, n > 16 ? 6.5 : 9);
       return `
         <path d="M0,0 V-22 M20,0 V-22 M40,0 V-22" ${LEG}/>
         <g filter="url(#fShadow)"><path fill-rule="evenodd" d="M20,-142 a62,62 0 1 0 0.01,0 Z M20,-120 a40,40 0 1 1 -0.01,0 Z" fill="#15171a" stroke="#000"/></g>
         ${glows}${px}
         <g fill="#aeb5bd" font-size="5.4" font-weight="600" text-anchor="middle"><text x="0" y="-25">G</text><text x="20" y="-25">5V</text><text x="40" y="-25">DI</text></g>`;
     },
+    update: pixelUpdate,
+  },
+
+  /* ---- WS2812 strip: the LEDs of the ring in a straight line ---- */
+  strip: {
+    label: { x: 418, y: -30 },
+    render(part) {
+      const def = DEFS.strip, P = def.pins;
+      const { px, glows } = pixelArt(def.spots(part), def.ledSize(part));
+      return `
+        <path d="${P.map((p) => `M${p.x},0 V-22`).join(' ')}" ${LEG}/>
+        <g filter="url(#fShadow)"><rect x="-12" y="-46" width="424" height="28" rx="2.5" fill="#15171a" stroke="#000"/></g>
+        <path d="M58,-43 H382 M58,-21 H382" stroke="#b96a2f" stroke-width="1.5" opacity="0.6"/>
+        ${P.map((p) => `<rect x="${p.x - 4.5}" y="-27" width="9" height="7" rx="1" fill="url(#gGold)"/>`).join('')}
+        <path d="M50,-35.5 L55,-32 L50,-28.5 Z M385,-35.5 L390,-32 L385,-28.5 Z" fill="#aeb5bd"/>
+        ${glows}${px}
+        <g fill="#aeb5bd" font-size="5.4" font-weight="600" text-anchor="middle">${P.map((p, i) => `<text x="${p.x}" y="-31">${['G', '5V', 'DI', 'DO'][i]}</text>`).join('')}</g>`;
+    },
+    update: pixelUpdate,
+  },
+
+  /* ---- WS2812 matrix: sixty-four of them on a square panel ---- */
+  neomatrix: {
+    label: { x: 164, y: -110 },
+    render(part) {
+      const def = DEFS.neomatrix, P = def.pins;
+      const { px, glows } = pixelArt(def.spots(part), def.ledSize(part));
+      // a thin line from LED to LED shows the way the data takes
+      const way = def.spots(part).map(([x, y], i) => `${i ? 'L' : 'M'}${x},${y}`).join(' ');
+      return `
+        <path d="${P.map((p) => `M${p.x},0 V-26`).join(' ')}" ${LEG}/>
+        <g filter="url(#fShadow)"><rect x="-18" y="-198" width="176" height="176" rx="4" fill="#15171a" stroke="#000"/></g>
+        <path d="${way}" fill="none" stroke="#3b4048" stroke-width="1.1" stroke-linejoin="round"/>
+        ${glows}${px}
+        <g fill="#aeb5bd" font-size="5.4" font-weight="600" text-anchor="middle">${P.map((p, i) => `<text x="${p.x}" y="-25.5">${['G', '5V', 'DI', 'DO'][i]}</text>`).join('')}</g>`;
+    },
+    update: pixelUpdate,
+  },
+
+  /* ---- sound sensor module ---- */
+  mic: {
+    label: { x: 80, y: -56 },
+    render(part) {
+      const P = DEFS.mic.pins, q = part.props;
+      // the slot of the trimmer turns with the threshold, over three quarters of a turn
+      const turn = -135 + (Number(q.threshold) / 100) * 270;
+      return `
+        <g class="waves" opacity="0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M12,-123 A24,24 0 0 1 48,-123"/><path d="M5,-126 A32,32 0 0 1 55,-126"/>
+        </g>
+        <g filter="url(#fShadow)"><rect x="-14" y="-118" width="88" height="130" rx="5" fill="#a8282c" stroke="#7d1b1f"/></g>
+        ${holes([[56, -72]], 5)}
+        <rect x="-2" y="-86" width="30" height="26" rx="2" fill="#2a5db3" stroke="#1c3f7d" stroke-width="0.8"/>
+        <circle cx="13" cy="-73" r="8" fill="url(#gGold)" stroke="#8a6a1f" stroke-width="0.6"/>
+        <path class="slot" d="M13,-80 V-66" stroke="#5a4310" stroke-width="2" stroke-linecap="round" transform="rotate(${turn.toFixed(0)} 13 -73)"/>
+        <rect x="14" y="-52" width="32" height="18" rx="1.5" fill="#0a0b0d" stroke="#3d4047" stroke-width="0.8"/>
+        <text x="30" y="-40.6" text-anchor="middle" fill="#8f98a3" font-size="4.6" font-weight="600">LM393</text>
+        ${smd([[-8, -52, 8, 4.6], [-8, -42, 8, 4.6], [52, -52, 8, 4.6], [52, -42, 8, 4.6]], '#b79a6a')}
+        <rect class="pwr" x="-7" y="-28" width="8" height="5" rx="1" fill="#3a2a2a"/>
+        <rect class="out" x="59" y="-28" width="8" height="5" rx="1" fill="#24301f"/>
+        <g data-act="clap" class="act"><title>Hold to make a loud noise</title>
+          <circle cx="30" cy="-106" r="17" fill="url(#gCan)" stroke="#6f767f"/>
+          <circle cx="30" cy="-106" r="12.5" fill="#17181b"/>
+          <circle cx="30" cy="-106" r="12.5" fill="url(#pMesh)" opacity="0.5"/>
+          <circle class="ring" cx="30" cy="-106" r="20.5" fill="none" stroke="#ffb070" stroke-width="2.4" opacity="0"/>
+        </g>
+        ${padNames(P, ['AO', 'G', '+', 'DO'], -11, '#f3d3d4', 5.2)}
+        ${pads(P)}
+        <text class="value" x="30" y="-144" text-anchor="middle">sound ${Math.round(q.level)} %</text>`;
+    },
     update(part, g, s) {
-      if (g._stamp === s.stamp) return;
-      g._stamp = s.stamp;
-      const px = g.querySelectorAll('.px'), pg = g.querySelectorAll('.pg');
-      for (let i = 0; i < px.length; i++) {
-        const c = s.colors && i < s.colors.length ? s.colors[i] : 0;
-        const r = (c >> 16) & 255, gr = (c >> 8) & 255, b = c & 255;
-        const m = Math.max(r, gr, b);
-        if (!m) { px[i].setAttribute('fill', '#2a2d31'); pg[i].setAttribute('opacity', 0); continue; }
-        // LEDs look bright long before the number reaches 255
-        const lvl = Math.pow(m / 255, 0.45);
-        const col = `rgb(${Math.round((r / m) * 255)},${Math.round((gr / m) * 255)},${Math.round((b / m) * 255)})`;
-        px[i].setAttribute('fill', col);
-        pg[i].setAttribute('fill', col);
-        pg[i].setAttribute('opacity', (0.25 + lvl * 0.7).toFixed(2));
-      }
+      setAttr(g.querySelector('.pwr'), 'fill', s.powered ? '#ff5a48' : '#3a2a2a');
+      setAttr(g.querySelector('.out'), 'fill', s.out ? '#6dff7c' : '#24301f');
+      setAttr(g.querySelector('.ring'), 'opacity', s.clap ? 1 : 0);
+      setAttr(g.querySelector('.waves'), 'opacity', ((s.loud || 0) * 0.9).toFixed(2));
     },
   },
 
@@ -1352,6 +1520,20 @@ const ART = {
     },
   },
 
+  // a note: paper with a turned-up corner and the words on it, no name tag
+  note: {
+    render(part) {
+      const n = PG.parts.noteLayout(part);
+      const x0 = -n.w / 2, y0 = -n.h / 2, x1 = n.w / 2, y1 = n.h / 2, c = 13;
+      const shade = (hex, by) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(hex.slice(i, i + 2), 16) * by).toString(16).padStart(2, '0')).join('');
+      const rows = n.lines.map((line, i) => (line ? `<tspan x="${x0 + n.pad}" y="${(y0 + n.pad + n.size * 0.82 + i * n.step).toFixed(1)}">${esc(line)}</tspan>` : '')).join('');
+      return `
+        <g filter="url(#fShadow)"><path d="M${x0},${y0} H${x1} V${y1 - c} L${x1 - c},${y1} H${x0} Z" fill="${n.paper}" stroke="${shade(n.paper, 0.8)}" stroke-width="0.8" stroke-linejoin="round"/></g>
+        <path d="M${x1},${y1 - c} L${x1 - c},${y1} V${y1 - c} Z" fill="${shade(n.paper, 0.86)}" stroke="${shade(n.paper, 0.72)}" stroke-width="0.8" stroke-linejoin="round"/>
+        <text font-family="${n.font.replace(/"/g, "'")}" font-size="${n.size}" font-weight="400" fill="${n.ink}" xml:space="preserve">${rows}</text>`;
+    },
+  },
+
   router: {
     label: { x: 0, y: 52 },
     value: (part) => esc(String(part.props.ssid || '').slice(0, 18)),
@@ -1384,6 +1566,85 @@ const ART = {
       setAttr(g.querySelector('.led-lan'), 'fill', s.on ? '#ffb454' : '#2b3036');
     },
   },
+  /* ---- NEO-6M GPS receiver: the board, and its ceramic antenna on a short cable ---- */
+  gps: {
+    label: { x: 98, y: -70 },
+    render(part) {
+      const P = DEFS.gps.pins;
+      return `
+        <g filter="url(#fShadow)"><rect x="-10" y="-252" width="80" height="80" rx="3" fill="#d9d2c0" stroke="#a9a190"/></g>
+        <rect x="0" y="-242" width="60" height="60" rx="2" fill="url(#gCan)" stroke="#8d949c" stroke-width="0.8"/>
+        <circle cx="39" cy="-219" r="2.6" fill="#8d949c" stroke="#6f767f" stroke-width="0.6"/>
+        <g filter="url(#fShadow)"><rect x="-30" y="-150" width="120" height="162" rx="5" fill="#1c4fa0" stroke="#123a75"/></g>
+        ${holes([[-19, -139], [79, -139]])}
+        <path d="M30,-134 C30,-152 42,-156 30,-174" fill="none" stroke="#17181b" stroke-width="3.2" stroke-linecap="round"/>
+        <circle cx="30" cy="-134" r="5.5" fill="url(#gGold)"/><circle cx="30" cy="-134" r="2.2" fill="#3a3d43"/>
+        <rect x="0" y="-120" width="60" height="76" rx="2" fill="url(#gCan)" stroke="#7b828b" stroke-width="0.8"/>
+        <text x="30" y="-84" text-anchor="middle" fill="#565d66" font-size="9" font-weight="700">NEO-6M</text>
+        <text x="30" y="-73" text-anchor="middle" fill="#6b727b" font-size="6" font-weight="600">GPS</text>
+        <circle cx="76" cy="-66" r="9" fill="url(#gCan)" stroke="#7b828b" stroke-width="0.8"/>
+        <rect x="68" y="-108" width="16" height="12" rx="1" fill="#0a0b0d" stroke="#3d4047" stroke-width="0.6"/>
+        ${smd([[-22, -108, 8, 4.6], [-22, -94, 8, 4.6], [-22, -80, 8, 4.6], [70, -38, 8, 4.6]], '#b79a6a')}
+        <rect class="fix" x="-22" y="-56" width="8" height="5" rx="1" fill="#1f3a2a"/>
+        <circle class="fix-glow" cx="-18" cy="-53.5" r="9" fill="#5dff9c" filter="url(#fGlowS)" opacity="0"/>
+        ${padNames(P, P.map((x) => x.id), -11, '#cfdcf2', 5.2)}
+        ${pads(P)}
+        <text class="value" x="30" y="-258" text-anchor="middle">${esc(DEFS.gps.where(part))}</text>`;
+    },
+    update(part, g, s) {
+      if (g._lit === !!s.led) return;
+      g._lit = !!s.led;
+      setAttr(g.querySelector('.fix'), 'fill', s.led ? '#7dffae' : '#1f3a2a');
+      setAttr(g.querySelector('.fix-glow'), 'opacity', s.led ? 0.8 : 0);
+    },
+  },
+
+  /* ---- multimeter: a display, a dial for what it measures, and two test leads ---- */
+  meter: {
+    label: { x: 112, y: -150 },
+    flow: 'M0,0 V-14 C0,-40 22,-30 22,-54 V-66 H58 V-54 C58,-30 80,-40 80,-14 V0',
+    render(part) {
+      const mode = DEFS.meter.props.mode.options[part.props.mode] ? part.props.mode : 'volts';
+      const turn = { volts: -52, ohms: 0, amps: 52 }[mode];
+      const mark = (deg, name, on) => {
+        const a = (deg * Math.PI) / 180;
+        return `<text x="${(40 + Math.sin(a) * 47).toFixed(1)}" y="${(-132 - Math.cos(a) * 47).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" fill="${on ? '#ffd76a' : '#aeb5bd'}">${name}</text>`;
+      };
+      const lead = (x, jack, color) => `
+        <rect x="${jack - 5}" y="-74" width="10" height="24" rx="3" fill="${color}" stroke="#000" stroke-width="0.6"/>
+        <path d="M${jack},-50 C${jack},-30 ${x},-40 ${x},-24" fill="none" stroke="${color}" stroke-width="3.2" stroke-linecap="round"/>
+        <path d="M${x},0 V-12" ${LEG}/>
+        <rect x="${x - 3.6}" y="-32" width="7.2" height="22" rx="2.4" fill="${color}" stroke="#000" stroke-width="0.6"/>`;
+      return `
+        <g filter="url(#fShadow)"><rect x="-25" y="-262" width="130" height="220" rx="15" fill="#e0a21a" stroke="#a87507"/></g>
+        <rect x="-17" y="-254" width="114" height="204" rx="9" fill="#2b2f35" stroke="#15171a"/>
+        <rect x="-13" y="-246" width="106" height="50" rx="4" fill="#b9c4a6" stroke="#6f7a60"/>
+        <text class="m-note" x="-8" y="-235" font-size="7" font-weight="700" fill="#3c4434"></text>
+        <text class="m-num" x="70" y="-207" text-anchor="end" font-size="21" font-weight="700" fill="#1b1f18" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace"></text>
+        <text class="m-unit" x="89" y="-207" text-anchor="end" font-size="10" font-weight="700" fill="#1b1f18"></text>
+        ${mark(-52, 'V', mode === 'volts')}${mark(0, 'Ω', mode === 'ohms')}${mark(52, 'A', mode === 'amps')}
+        <g data-act="mode" class="act"><title>Click to change what it measures</title>
+          <circle cx="40" cy="-136" r="33" fill="#17191c" stroke="#000"/>
+          <g transform="rotate(${turn} 40 -136)">
+            <rect x="33" y="-167" width="14" height="62" rx="7" fill="#3a3f47" stroke="#0c0d0f" stroke-width="0.8"/>
+            <rect x="38.6" y="-164" width="2.8" height="17" rx="1.4" fill="#f4f5f6"/>
+          </g>
+        </g>
+        <circle cx="22" cy="-66" r="9" fill="#0c0d0f" stroke="#000"/><circle cx="58" cy="-66" r="9" fill="#0c0d0f" stroke="#000"/>
+        <g fill="#aeb5bd" font-size="5.6" font-weight="700" text-anchor="middle"><text x="22" y="-80">COM</text><text x="58" y="-80">VΩA</text></g>
+        ${lead(0, 22, '#17181b')}${lead(80, 58, '#d12c2c')}`;
+    },
+    update(part, g, s) {
+      const r = DEFS.meter.reading(part, s);
+      const key = r.text + '|' + r.unit + '|' + r.note;
+      if (g._read === key) return;
+      g._read = key;
+      g.querySelector('.m-num').textContent = r.text;
+      g.querySelector('.m-unit').textContent = r.unit;
+      g.querySelector('.m-note').textContent = r.note || (part.props.mode === 'ohms' ? '' : 'DC');
+    },
+  },
+
   /* ---- 74HC595: a DIP-16 across the gap of the breadboard, notch to the left ---- */
   hc595: {
     label: { x: 158, y: -27 },
@@ -1397,6 +1658,41 @@ const ART = {
         <circle cx="-3" cy="-20.6" r="2" fill="#0b0c0d" stroke="#34373d" stroke-width="0.6"/>
         <text x="72" y="-26.2" text-anchor="middle" fill="#cfd4da" font-size="10" font-weight="700">74HC595</text>
         <g fill="#7d858f" font-size="4.4" font-weight="600" text-anchor="middle">${P.map((p) => `<text x="${p.x}" y="${p.y ? -41 : -12.6}">${short[p.id] || p.id}</text>`).join('')}</g>`;
+    },
+  },
+
+  /* ---- PCF8574: the same case as the 74HC595, with other names on its legs ---- */
+  pcf8574: {
+    label: { x: 158, y: -27 },
+    render() {
+      const P = DEFS.pcf8574.pins;
+      return `
+        ${P.map((p) => `<rect x="${p.x - 3.2}" y="${p.y ? p.y - 1 : -13}" width="6.4" height="14" rx="1" fill="${METAL}" stroke="#7b828b" stroke-width="0.5"/>`).join('')}
+        <g filter="url(#fShadow)"><path d="M-9,-50 H149 V-10 H-9 V-24 A6,6 0 0 0 -9,-36 Z" fill="#1c1d20" stroke="#000" stroke-width="0.8"/></g>
+        <rect x="-7" y="-48.5" width="154" height="4.5" rx="2" fill="#fff" opacity="0.08"/>
+        <circle cx="-3" cy="-20.6" r="2" fill="#0b0c0d" stroke="#34373d" stroke-width="0.6"/>
+        <text x="72" y="-26.2" text-anchor="middle" fill="#cfd4da" font-size="10" font-weight="700">PCF8574</text>
+        <g fill="#7d858f" font-size="4.4" font-weight="600" text-anchor="middle">${P.map((p) => `<text x="${p.x}" y="${p.y ? -41 : -12.6}">${p.id}</text>`).join('')}</g>`;
+    },
+  },
+
+  /* ---- ADS1115 on its breakout board ---- */
+  ads1115: {
+    label: { x: 200, y: -34 },
+    render() {
+      const P = DEFS.ads1115.pins;
+      const lead = (y) => [0, 1, 2, 3, 4].map((i) => `<rect x="${80.6 + i * 4.4}" y="${y}" width="2.2" height="3" fill="${METAL}"/>`).join('');
+      return `
+        <g filter="url(#fShadow)"><rect x="-14" y="-74" width="208" height="86" rx="5" fill="#1b4f9c" stroke="#123a75"/></g>
+        ${holes([[-1, -61], [181, -61]])}
+        ${lead(-57.6)}${lead(-39.4)}
+        <rect x="78" y="-55" width="24" height="16" rx="1.2" fill="#0a0b0d" stroke="#3d4047" stroke-width="0.8"/>
+        <circle cx="81.6" cy="-51.4" r="1.2" fill="#3d4047"/>
+        ${smd([[50, -56, 8, 4.6], [50, -45, 8, 4.6], [122, -56, 8, 4.6], [122, -45, 8, 4.6], [140, -52, 4.6, 8], [34, -52, 4.6, 8]], '#b79a6a')}
+        <text x="90" y="-62.5" text-anchor="middle" fill="#cfdcf2" font-size="6.4" font-weight="700">ADS1115</text>
+        <text x="90" y="-26" text-anchor="middle" fill="#8ea6cf" font-size="5.2" font-weight="600">16-bit ADC · I2C</text>
+        ${padNames(P, P.map((x) => x.id), -11, '#cfdcf2', 5.2)}
+        ${pads(P)}`;
     },
   },
 
@@ -1657,10 +1953,11 @@ for (const b of BOARD_LIST) if (b.geo) ART[b.type] = devkitCArt(b);
 // Small picture of a part for the palette.
 function thumbnail(type) {
   const def = DEFS[type];
-  const b = def.box;
+  // a part that is much longer than high shows one end of itself (def.thumb)
+  const b = def.thumb || def.box;
   const part = { id: 'thumb', type, x: 0, y: 0, rot: 0, props: Object.fromEntries(Object.entries(def.props).map(([k, v]) => [k, v.def])) };
   const body = ART[type].render(part).replace(/filter="url\(#fShadow\)"/g, '');
-  return `<svg viewBox="${b.x - 4} ${b.y - 4} ${b.w + 8} ${b.h + 8}" aria-hidden="true">${body}</svg>`;
+  return `<svg viewBox="${b.x - 4} ${b.y - 4} ${b.w + 8} ${b.h + 8}" aria-hidden="true"${def.thumb ? ' style="overflow: hidden"' : ''}>${body}</svg>`;
 }
 
 ART.irled = ART.led;

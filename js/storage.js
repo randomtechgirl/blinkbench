@@ -22,6 +22,10 @@
 
 const KEY = 'esp32-playground:v1';        // local storage: the project. The old name stays, so saved work is still found
 const KEY_TIME = KEY + ':saved';          // local storage: when it was saved
+const KEY_NAMED = KEY + ':bench';         // local storage: the id of the saved bench that the project is, if it is one
+const KEY_LIST = KEY + ':benches';        // local storage: the saved benches, [{ id, name, time }]
+const KEY_BENCH = KEY + ':bench:';        // local storage: + id, one saved bench: a project like the one above
+const MAX_NAME = 60;                      // characters in the name of a saved bench
 const COOKIE = 'esp32pg';                 // cookies: esp32pg (how many pieces), esp32pg0, esp32pg1, …
 const PIECE = 2400;                       // characters per cookie
 const MAX_PIECES = 2;                     // keeps the Cookie header far below what servers accept
@@ -29,8 +33,10 @@ const YEAR = 365 * 24 * 3600;
 const LINK = '#bench=';                   // a share link: page address + '#bench=' + packed project
 const MAX_UNPACKED = 4e6;                 // bytes; no real project comes near, a link built to exhaust memory does
 
-// What happened on the last save, for the Share dialog.
-const state = { cookie: 'unknown', local: 'unknown', size: 0 };
+// What happened on the last save, for the Share dialog. bench: what became of the copy in
+// the saved bench that the project is: ok, full (the browser took no more), gone (it was
+// deleted meanwhile) or none (the project is no saved bench).
+const state = { cookie: 'unknown', local: 'unknown', bench: 'none', size: 0 };
 
 /* ------------------------------------------------------------------ */
 /* Text <-> compressed text                                           */
@@ -156,8 +162,9 @@ async function loadCookie() {
 async function saveCookie(project, time) {
   if (!readCookies()) { state.cookie = 'blocked'; return; }
   let packed = await pack(JSON.stringify({ t: time, p: project }));
-  // the files of an SD card are the first thing a cookie goes without
+  // the files of an SD card are the first thing a cookie goes without, then what the boards keep in their flash
   if (packed.length > PIECE * MAX_PIECES && project.cards) packed = await pack(JSON.stringify({ t: time, p: { ...project, cards: undefined } }));
+  if (packed.length > PIECE * MAX_PIECES && project.flash) packed = await pack(JSON.stringify({ t: time, p: { ...project, cards: undefined, flash: undefined } }));
   state.size = packed.length;
   const count = Math.ceil(packed.length / PIECE);
   if (count > MAX_PIECES) {
@@ -187,14 +194,127 @@ function loadLocal() {
   }
 }
 
-function saveLocal(project, time) {
+// bench: the id of the saved bench that this project is, which gets the same text; or null
+function saveLocal(project, time, bench) {
+  const text = JSON.stringify(project);
   try {
-    localStorage.setItem(KEY, JSON.stringify(project));
+    localStorage.setItem(KEY, text);
     localStorage.setItem(KEY_TIME, String(time));
+    if (bench) localStorage.setItem(KEY_NAMED, bench); else localStorage.removeItem(KEY_NAMED);
     state.local = 'ok';
   } catch (_) {
     state.local = 'blocked';
   }
+  state.bench = bench ? keepBench(bench, text, time) : 'none';
+  // a saved bench that was deleted meanwhile is no longer what the project is
+  if (state.bench === 'gone') { try { localStorage.removeItem(KEY_NAMED); } catch (_) { /* it stays until the next save */ } }
+}
+
+/* ------------------------------------------------------------------ */
+/* Saved benches                                                      */
+/* ------------------------------------------------------------------ */
+
+// Besides the project that is on the bench, local storage holds the benches that were
+// saved under a name: a list of them, and one entry for each with its project. A cookie
+// is far too small for that, so a browser that keeps no local storage has no saved benches.
+
+// The saved benches, newest first: [{ id, name, time }]. Never throws.
+function benches() {
+  let list = null;
+  try { list = JSON.parse(localStorage.getItem(KEY_LIST) || '[]'); } catch (_) { list = null; }
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  return list
+    .filter((b) => b && typeof b.id === 'string' && /^[a-z0-9]{1,24}$/.test(b.id) && typeof b.name === 'string' && !seen.has(b.id) && seen.add(b.id))
+    .map((b) => ({ id: b.id, name: cleanName(b.name) || 'Bench', time: Number(b.time) || 0 }))
+    .sort((a, b) => b.time - a.time);
+}
+
+const cleanName = (name) => String(name).replace(/\s+/g, ' ').trim().slice(0, MAX_NAME);
+
+// A name no other saved bench has: "Robot", then "Robot (2)", "Robot (3)" …
+function freeName(name, list, but) {
+  const taken = new Set(list.filter((b) => b.id !== but).map((b) => b.name.toLowerCase()));
+  const base = cleanName(name) || 'Bench';
+  let out = base;
+  for (let n = 2; taken.has(out.toLowerCase()); n++) out = `${base.slice(0, MAX_NAME - 6)} (${n})`;
+  return out;
+}
+
+// Writes the text of a project into a saved bench that exists. Returns ok, full or gone.
+function keepBench(id, text, time) {
+  const list = benches();
+  const entry = list.find((b) => b.id === id);
+  if (!entry) return 'gone';
+  try {
+    // its date is the date of its last change: saving the same again is none
+    if (localStorage.getItem(KEY_BENCH + id) === text) return 'ok';
+    localStorage.setItem(KEY_BENCH + id, text);
+    entry.time = time;
+    localStorage.setItem(KEY_LIST, JSON.stringify(list));
+    return 'ok';
+  } catch (_) {
+    return 'full';
+  }
+}
+
+// Saves a project as a new bench under a name. Returns its entry, or null when the
+// browser took no more: nothing is left behind then.
+function benchAdd(name, project) {
+  const list = benches();
+  const entry = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name: freeName(name, list), time: Date.now() };
+  try {
+    localStorage.setItem(KEY_BENCH + entry.id, JSON.stringify(project));
+    localStorage.setItem(KEY_LIST, JSON.stringify([entry, ...list]));
+    return entry;
+  } catch (_) {
+    try { localStorage.removeItem(KEY_BENCH + entry.id); } catch (e) { /* nothing was written */ }
+    return null;
+  }
+}
+
+// The project of a saved bench, or null. What comes out is not checked yet.
+function benchGet(id) {
+  if (!benches().some((b) => b.id === id)) return null;
+  try { return JSON.parse(localStorage.getItem(KEY_BENCH + id) || 'null'); } catch (_) { return null; }
+}
+
+// Returns the name the bench has now, or null when there is no such bench or the browser refused.
+function benchRename(id, name) {
+  const list = benches();
+  const entry = list.find((b) => b.id === id);
+  if (!entry) return null;
+  entry.name = freeName(name, list, id);
+  try { localStorage.setItem(KEY_LIST, JSON.stringify(list)); } catch (_) { return null; }
+  return entry.name;
+}
+
+function benchRemove(id) {
+  try {
+    localStorage.setItem(KEY_LIST, JSON.stringify(benches().filter((b) => b.id !== id)));
+    localStorage.removeItem(KEY_BENCH + id);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// The saved bench that the project found by load() is, or null.
+function benchCurrent() {
+  let id = null;
+  try { id = localStorage.getItem(KEY_NAMED); } catch (_) { return null; }
+  return id && benches().some((b) => b.id === id) ? id : null;
+}
+
+// The fingerprints of the firmware files that the saved benches name (see firmware.js: store).
+function benchFirmware() {
+  const out = new Set();
+  for (const b of benches()) {
+    const p = benchGet(b.id);
+    const fw = p && p.firmware && typeof p.firmware === 'object' ? p.firmware : {};
+    for (const f of Object.values(fw)) if (f && typeof f.hash === 'string') out.add(f.hash);
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -214,9 +334,11 @@ let queue = Promise.resolve();
 
 // Local storage is written at once (it must also work while the page is closing); the
 // cookie follows as soon as the project is compressed. Saves never overtake each other.
-function save(project) {
+// bench: the id of the saved bench that this project is, or nothing. state.bench says
+// how that went as soon as this returns.
+function save(project, bench) {
   const time = Date.now();
-  saveLocal(project, time);
+  saveLocal(project, time, bench || null);
   queue = queue.then(() => saveCookie(project, time)).catch(() => { state.cookie = 'blocked'; });
   return queue;
 }
@@ -234,5 +356,5 @@ function describe() {
   return 'The bench is saved in this browser after every change.';
 }
 
-PG.storage = { load, save, describe, state, link, hasLink, parse };
+PG.storage = { load, save, describe, state, link, hasLink, parse, benches, benchAdd, benchGet, benchRename, benchRemove, benchCurrent, benchFirmware, MAX_NAME };
 })(globalThis.PG = globalThis.PG || {});

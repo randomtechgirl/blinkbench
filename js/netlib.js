@@ -577,6 +577,9 @@ function writeBytes(v, len) {
   return bytesOf(v, len);
 }
 
+// Why a name has no address, for the Problems tab.
+const noName = (name) => `the name "${name}" could not be looked up. A WiFi router knows the boards that joined it by their host names, and with its uplink switched on it finds every other name out there, where a time server and an MQTT broker answer. The network a board opens itself has no name server: use addresses there.`;
+
 /* ------------------------------------------------------------------ */
 /* WiFiUDP                                                            */
 /* ------------------------------------------------------------------ */
@@ -606,9 +609,21 @@ class WiFiUDP {
   }
   stop() { if (this.port) { this.stack.udpClose(this.port); this.port = 0; } this.rx = []; this.cur = null; this.tx = null; }
 
-  beginPacket(ip, port) {
-    const to = cstr(ip);
-    if (!isIp(to)) { this.rt.host.warn('udp-name', `udp.beginPacket("${to}", ...): give the address as numbers, for example "192.168.4.1" or an IPAddress. Names are not looked up for UDP in this simulator.`); return 0; }
+  // a name is looked up first, which takes a moment
+  *beginPacket(ip, port) {
+    const rt = this.rt;
+    let to = cstr(ip);
+    if (!isIp(to)) {
+      const name = to;
+      let found = this.stack.ifs.some((i) => i.up) ? undefined : null;
+      if (found === undefined) {
+        rt.host.netCall(() => this.stack.resolve(name, (a) => { found = a; }));
+        yield* rt.waitNet(() => found !== undefined, 5e6);
+      }
+      if (!found) { rt.host.warn(`dns-${name}`, `udp.beginPacket("${name}", ...): ${noName(name)}`); return 0; }
+      rt.host.unwarn(`dns-${name}`);
+      to = found;
+    }
     this.tx = { ip: to, port: Math.trunc(port), parts: [], size: 0 };
     return 1;
   }
@@ -695,10 +710,10 @@ class WiFiClient {
       rt.host.netCall(() => this.stack.resolve(host, (a) => { ip = a; }));
       yield* rt.waitNet(() => ip !== undefined, 5e6);
       if (ip) rt.host.unwarn(`dns-${host}`);
-      if (!ip) { rt.host.warn(`dns-${host}`, `The name "${host}" could not be looked up. The simulated network has no internet behind it: only the boards on the bench exist, under their address or, on a router, under their host name.`); return 0; }
+      if (!ip) { rt.host.warn(`dns-${host}`, `client.connect("${host}", ${port}): ${noName(host)}`); return 0; }
     }
     const conn = rt.host.netCall(() => this.stack.connect(ip, port));
-    if (!conn) { rt.host.warn(`tcp-noroute-${ip}`, `client.connect(): no network of this board leads to ${ip}. Its addresses: ${this.stack.ifs.filter((i) => i.up).map((i) => i.ip).join(', ')}. There is no internet behind the simulated networks.`); return 0; }
+    if (!conn) { rt.host.warn(`tcp-noroute-${ip}`, `client.connect(): no network of this board leads to ${ip}. Its addresses: ${this.stack.ifs.filter((i) => i.up).map((i) => i.ip).join(', ')}. Only a WiFi router has a way out of its own network.`); return 0; }
     conn.noDelay = this.noDelay;
     yield* rt.waitNet(() => conn.state !== 'syn-sent', (ms === undefined ? 3000 : Number(ms)) * 1000);
     if (conn.state === 'syn-sent') { rt.host.netCall(() => conn.abort()); return 0; }
@@ -1000,7 +1015,7 @@ class HTTPClient {
     this.headers = [];
     this.body = ''; this.size = -1; this.code = 0;
     if (!m) { this.rt.host.warn('http-url', `http.begin("${url}"): that is not an address. It looks like "http://192.168.4.1/path".`); return false; }
-    if (m[1].toLowerCase() === 'https') { this.rt.host.warn('http-tls', 'http.begin(): https addresses need encryption (WiFiClientSecure), which this simulator does not have. Use http:// between the boards on the bench.'); return false; }
+    if (m[1].toLowerCase() === 'https') { this.rt.host.warn('http-tls', 'http.begin(): https addresses need encryption (WiFiClientSecure), which this simulator does not have. Use http:// between the boards on the bench; there are no web servers behind the router.'); return false; }
     this.url = { host: m[2], port: m[3] ? Number(m[3]) : 80, path: m[4] || '/' };
     if (this.url.path[0] !== '/') this.url.path = '/' + this.url.path;
     return true;

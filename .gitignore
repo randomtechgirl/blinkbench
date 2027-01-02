@@ -1,0 +1,16 @@
+# Python bytecode of sdk/build.py
+__pycache__/
+*.pyc
+
+# What the SDK builds: firmware files and the folders of the CMake presets
+*.wasm
+*.o
+sdk/examples/build/
+sdk/examples/build-cpu-time/
+
+# Operating systems and editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

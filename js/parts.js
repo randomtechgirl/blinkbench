@@ -11,7 +11,7 @@
 
 const B = PG.board;
 const { VDD, VUSB, BOARDS } = B;
-const { Mpu6050, Ds3231, Bme280, Ds18b20, newClock, gravity, Y2K, irCode } = PG.sensors;
+const { Mpu6050, Ds3231, Bme280, Pcf8574, Ads1115, Ds18b20, newClock, gravity, Y2K, irCode } = PG.sensors;
 
 const PITCH = 20;
 
@@ -39,7 +39,9 @@ function toLocal(part, wx, wy) {
 
 // World-space bounding box of a part.
 function partBounds(part) {
-  const b = DEFS[part.type].box;
+  const def = DEFS[part.type];
+  // a part whose size is one of its settings (a note) says how large it is itself
+  const b = def.boxOf ? def.boxOf(part) : def.box;
   const corners = [rotate(b.x, b.y, part.rot), rotate(b.x + b.w, b.y, part.rot), rotate(b.x, b.y + b.h, part.rot), rotate(b.x + b.w, b.y + b.h, part.rot)];
   const xs = corners.map((c) => c.x + part.x), ys = corners.map((c) => c.y + part.y);
   const x = Math.min(...xs), y = Math.min(...ys);
@@ -207,6 +209,91 @@ function describeHole(pinId) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Notes                                                              */
+/* ------------------------------------------------------------------ */
+
+// A note is paper in one of three sizes (bench units, a multiple of two hole steps so that
+// its edges lie on the grid) and one of a few colours, the same in both themes.
+const NOTE_SIZES = { s: [120, 80], m: [200, 120], l: [280, 200] };
+const NOTE_PAPER = { yellow: '#fbe88c', orange: '#fbcf8f', rose: '#f8c6cf', blue: '#bfdcf5', green: '#c6e8b4', white: '#f6f4ee' };
+const NOTE_INK = '#2a2822';
+const NOTE_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", Arial, sans-serif';
+const NOTE_MAX = 600, NOTE_ROWS = 16;
+
+// The text of a note as it is kept: any letters, line breaks, no other control characters.
+function noteText(v) {
+  const lines = String(v).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f\u2028\u2029]/g, '').split('\n').slice(0, NOTE_ROWS);
+  return [...lines.join('\n')].slice(0, NOTE_MAX).join('');
+}
+
+// How wide a piece of text is. Measured where there is a page, estimated where there is none.
+let noteInk = null;
+function noteWidth(str, size) {
+  if (noteInk === null) {
+    noteInk = false;
+    try { if (typeof document !== 'undefined') noteInk = document.createElement('canvas').getContext('2d') || false; } catch (e) { noteInk = false; }
+  }
+  if (!noteInk) return str.length * size * 0.55;
+  // at one large size, and scaled: widths go with the size, and the hinting of small type is left out
+  noteInk.font = `400 100px ${NOTE_FONT}`;
+  return noteInk.measureText(str).width * size / 100;
+}
+
+// Where the words of a note go: the type is as large as the paper allows, down to a size
+// that can still be read, and what does not fit even then ends in an ellipsis.
+//   { w, h, paper, ink, font, size, step, pad, lines: [string] }   lines start at (-w/2 + pad, -h/2 + pad)
+const noteLayouts = new Map();
+function noteLayout(part) {
+  const q = part.props || {};
+  const key = `${q.size}|${q.color}|${q.text}`;
+  let out = noteLayouts.get(key);
+  if (out) return out;
+  const [w, h] = NOTE_SIZES[q.size] || NOTE_SIZES.m;
+  const pad = 10, room = w - pad * 2 - 2;
+  const wrap = (size) => {
+    const lines = [];
+    for (const para of noteText(q.text === undefined ? '' : q.text).split('\n')) {
+      let line = '';
+      for (const word of para.split(/(\s+)/)) {
+        if (noteWidth(line + word, size) <= room) { line += word; continue; }
+        if (line.trim()) { lines.push(line.replace(/\s+$/, '')); line = ''; }
+        if (/^\s+$/.test(word)) continue;
+        // a word that is longer than the line is cut where the line ends
+        let rest = word;
+        while (noteWidth(rest, size) > room) {
+          let n = 1;
+          const chars = [...rest];
+          while (n < chars.length && noteWidth(chars.slice(0, n + 1).join(''), size) <= room) n++;
+          lines.push(chars.slice(0, n).join(''));
+          rest = chars.slice(n).join('');
+        }
+        line = rest;
+      }
+      lines.push(line.replace(/\s+$/, ''));
+    }
+    return lines;
+  };
+  const SIZES = [15, 13, 11.5, 10, 9];
+  let size = SIZES[0], step = 0, lines = [];
+  for (const s of SIZES) {
+    size = s; step = Math.round(s * 1.3 * 10) / 10;
+    lines = wrap(s);
+    if (lines.length * step <= h - pad * 2 + 1) break;
+  }
+  const fit = Math.max(1, Math.floor((h - pad * 2 + 1) / step));
+  if (lines.length > fit) {
+    lines = lines.slice(0, fit);
+    let last = lines[fit - 1];
+    while (last && noteWidth(last + '…', size) > room) last = [...last].slice(0, -1).join('');
+    lines[fit - 1] = last + '…';
+  }
+  out = { w, h, paper: NOTE_PAPER[q.color] || NOTE_PAPER.yellow, ink: NOTE_INK, font: NOTE_FONT, size, step, pad, lines };
+  if (noteLayouts.size > 300) noteLayouts.clear();
+  noteLayouts.set(key, out);
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
 /* Part definitions                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -271,6 +358,21 @@ function chatter(s, ctx, bouncy, closed, set) {
     t += 40 + Math.random() * 500;
     ctx.at(t, () => put(!closed));
     t += 40 + Math.random() * (closed ? 700 : 250);
+    ctx.at(t, () => put(closed));
+  }
+}
+// The ball of a tilt switch rolls and hops before it rests: it makes and breaks the contact
+// for ten milliseconds and more, far longer than a push button bounces.
+function rattle(s, ctx, bouncy, closed, set) {
+  const turn = s.chat = (s.chat || 0) + 1;
+  const put = (v) => { if (s.chat === turn) { set(v); ctx.touch(); } };
+  put(closed);
+  if (!bouncy || !ctx.live) return;
+  let t = 0;
+  for (let n = 3 + Math.floor(Math.random() * 6); n > 0; n--) {
+    t += 300 + Math.random() * 2200;
+    ctx.at(t, () => put(!closed));
+    t += 200 + Math.random() * 1800;
     ctx.at(t, () => put(closed));
   }
 }
@@ -765,6 +867,62 @@ const BATTERIES = {
   12: { name: '12 V (8 × AA)', r: 1.2, cells: 8 },
 };
 
+// The ring, the strip and the matrix of WS2812 LEDs are one thing in three shapes: pixels
+// in a row on one data wire. `count` says how many a part has. The strip and the matrix
+// pass the data on at DOUT: what is wired there shows the pixels that follow their own.
+const NEO_OUT = ['strip', 'neomatrix'];
+function neoSim(count) {
+  return {
+    pixels: count,
+    // src: the GPIO at DIN. up: the part whose DOUT is at DIN instead. skip: the pixels that
+    // the parts before this one keep for themselves.
+    initSim: () => ({ powered: false, colors: null, seq: 0, src: null, up: null, skip: 0, load: 0, amps: 0 }),
+    // every pixel idles at about 1 mA and takes up to 20 mA more for each colour at full level
+    circuit(part, c, key, s) {
+      s.ohms = 5 / (count(part) * 0.001 + (s.load || 0) * 0.005);
+      powerLoad(part, c, key, null, 'VCC', 'GND', s.ohms);
+    },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VCC', 'GND');
+      s.amps = Math.max(0, v) / s.ohms;
+      setPowered(s, v >= 3.0, ctx);
+      s.src = ctx.gpioOf(key('DIN'), (rt, gpio) => rt.neo.has(gpio));
+      s.up = s.src ? null : NEO_OUT.flatMap((type) => ctx.partsOn(key('DIN'), type, 'DOUT')).find((p) => p !== part) || null;
+    },
+    frame(part, s, ctx) {
+      const n = count(part);
+      // the supply current in steps of 5 mA, so that a slow fade does not ask for a new solution every frame
+      const draw = () => {
+        let sum = 0;
+        if (s.colors) for (let i = 0; i < Math.min(n, s.colors.length); i++) { const v = s.colors[i]; sum += ((v >> 16) & 255) + ((v >> 8) & 255) + (v & 255); }
+        const load = Math.round(((sum / 255) * 0.02) / 0.005);
+        if (load !== s.load) { s.load = load; ctx.again(); }
+      };
+      if (!ctx.live || !s.powered) { if (s.colors) { s.colors = null; s.seq = -1; s.stamp = (s.stamp || 0) + 1; } draw(); return; }
+      // The data comes from a GPIO, or through the parts before this one. Each of those
+      // keeps as many colours as it has LEDs, and passes nothing on while it has no power.
+      let src = s.src, up = s.up, skip = 0;
+      for (let hop = 0; !src && up && hop < 32; hop++) {
+        const before = ctx.stateOf(up);
+        if (!before.powered) break;
+        skip += DEFS[up.type].pixels(up);
+        src = before.src;
+        up = before.up;
+      }
+      const rt = src ? src.rt : null;
+      if (!rt) return;
+      const f = rt.neo.get(src.gpio);
+      if (f && (f.seq !== s.seq || skip !== s.skip)) {
+        s.seq = f.seq;
+        s.skip = skip;
+        s.colors = skip ? f.colors.subarray(skip) : f.colors;
+        s.stamp = (s.stamp || 0) + 1;
+        draw();
+      }
+    },
+  };
+}
+
 // The LED, and the IR LED that is the same part with light an eye does not see.
 function ledPart(type) {
   const ir = type === 'irled';
@@ -839,6 +997,13 @@ function ledPart(type) {
     },
   };
 }
+
+// The PCF8574: what holds a pin up that is let go (amperes), what pulls one down that is
+// written LOW (ohms), and what a pin and the whole chip may take in.
+const PCF = { up: 1e-4, down: 25, pin: 0.025, sum: 0.1 };
+const pcfPin = (n) => ({ label: `P${n}`, desc: `Port pin ${n}. Written LOW it is pulled to GND and takes up to 25 mA: an LED goes from VDD through its resistor into the pin. Written HIGH it is let go and held up by 100 µA, which is the state to read a button to GND in.` });
+// the parts whose diodes give light
+const LIT = new Set(['led', 'irled', 'rgbled', 'sevenseg']);
 
 const DEFS = {
   /* ---------------- the boards ---------------- */
@@ -1048,6 +1213,101 @@ const DEFS = {
     circuit(part, c, key, s) {
       s.ohms = ldrOhms(Number(part.props.light));
       c.addR(key('1'), key('2'), s.ohms, null, true);
+    },
+  },
+
+  /* ---------------- thermistor ---------------- */
+  ntc: {
+    name: 'Thermistor (NTC 10 kΩ)', des: 'RT', cat: 'sensor',
+    blurb: 'Its resistance falls as it gets warmer: 10 kΩ at 25 °C.',
+    box: { x: -10, y: -50, w: 40, h: 56 },
+    pins: [
+      { id: '1', x: 0, y: 0, label: 'Lead 1', desc: 'No polarity. Use it as one half of a voltage divider with a 10 kΩ resistor.' },
+      { id: '2', x: PITCH, y: 0, label: 'Lead 2', desc: 'No polarity.' },
+    ],
+    props: { temperature: { label: 'Temperature', kind: 'range', min: -20, max: 120, step: 0.5, unit: '°C', def: 25, live: true } },
+    circuit(part, c, key, s) {
+      s.ohms = ntcOhms(Number(part.props.temperature));
+      c.addR(key('1'), key('2'), s.ohms, null, true);
+    },
+  },
+
+  /* ---------------- soil moisture ---------------- */
+  soil: {
+    name: 'Soil moisture sensor', des: 'U', cat: 'sensor',
+    blurb: 'A blade for the flower pot. The wetter the soil around it, the lower the voltage at its output.',
+    box: { x: -16, y: -226, w: 72, h: 244 },
+    pins: row(['GND', 'VCC', 'AOUT'], [
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+      { label: 'VCC', desc: 'Power, 3.3 to 5 V. Connect to 3V3.' },
+      { label: 'AOUT', desc: 'The moisture as a voltage: about 2.5 V in dry air, about 1.0 V in water. Connect to an ADC pin.' },
+    ]),
+    props: { moisture: { label: 'Moisture', kind: 'range', min: 0, max: 100, step: 1, unit: '%', def: 35, live: true } },
+    initSim: () => ({ powered: false, rail: 0 }),
+    circuit(part, c, key, s) {
+      powerLoad(part, c, key, null, 'VCC', 'GND', SOIL.load);
+      if (s.powered) c.addV(key('AOUT'), key('GND'), soilVolts(Number(part.props.moisture), s.rail), SOIL.out, null);
+    },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VCC', 'GND');
+      setPowered(s, v >= SOIL.min, ctx);
+      // the regulator on the board makes 3.3 V of 5 V, and loses a little of anything less
+      const rail = Math.round(Math.max(0, Math.min(SOIL.rail, v - SOIL.dropout)) * 100) / 100;
+      if (rail !== s.rail) { s.rail = rail; ctx.again(); }
+    },
+  },
+
+  /* ---------------- reed switch ---------------- */
+  reed: {
+    name: 'Reed switch', des: 'SW', cat: 'sensor',
+    blurb: 'Two blades in a glass tube that a magnet pulls together. Click it to move the magnet.',
+    box: { x: -8, y: -56, w: 96, h: 66 },
+    pins: [
+      { id: '1', x: 0, y: 0, label: 'Lead 1', desc: 'No polarity. Connect to a GPIO configured as INPUT_PULLUP.' },
+      { id: '2', x: PITCH * 4, y: 0, label: 'Lead 2', desc: 'No polarity. Connect to GND.' },
+    ],
+    props: {
+      pos: { label: 'Magnet', kind: 'select', options: { 0: 'Away', 1: 'Near' }, def: 0, number: true, live: true },
+      bounce: { label: 'Contacts bounce', kind: 'toggle', def: true },
+    },
+    // closed: what the blades do, which chatter for a moment after the magnet has moved
+    initSim: () => ({ closed: null }),
+    circuit(part, c, key, s) {
+      if (s.closed === null ? Number(part.props.pos) === 1 : s.closed) c.addR(key('1'), key('2'), 0.15, null);
+    },
+    frame(part, s, ctx) {
+      const near = Number(part.props.pos) === 1;
+      if (s.was === undefined || !ctx.live) { s.was = near; s.closed = near; return; }
+      if (near === s.was) return;
+      s.was = near;
+      chatter(s, ctx, part.props.bounce !== false, near, (v) => { s.closed = v; });
+    },
+  },
+
+  /* ---------------- tilt switch ---------------- */
+  tilt: {
+    name: 'Tilt switch', des: 'SW', cat: 'sensor',
+    blurb: 'A ball in a can that joins two contacts while the can stands upright. Click it to tip it over.',
+    box: { x: -8, y: -66, w: 36, h: 72 },
+    pins: [
+      { id: '1', x: 0, y: 0, label: 'Leg 1', desc: 'No polarity. Connect to a GPIO configured as INPUT_PULLUP.' },
+      { id: '2', x: PITCH, y: 0, label: 'Leg 2', desc: 'No polarity. Connect to GND.' },
+    ],
+    props: {
+      pos: { label: 'Position', kind: 'select', options: { 0: 'Upright', 1: 'Tipped over' }, def: 0, number: true, live: true },
+      bounce: { label: 'Ball rattles', kind: 'toggle', def: true },
+    },
+    // closed: whether the ball lies on both contacts, which it does not do at once
+    initSim: () => ({ closed: null }),
+    circuit(part, c, key, s) {
+      if (s.closed === null ? Number(part.props.pos) !== 1 : s.closed) c.addR(key('1'), key('2'), 1, null);
+    },
+    frame(part, s, ctx) {
+      const upright = Number(part.props.pos) !== 1;
+      if (s.was === undefined || !ctx.live) { s.was = upright; s.closed = upright; return; }
+      if (upright === s.was) return;
+      s.was = upright;
+      rattle(s, ctx, part.props.bounce !== false, upright, (v) => { s.closed = v; });
     },
   },
 
@@ -1320,32 +1580,87 @@ const DEFS = {
       { id: 'DIN', x: PITCH * 2, y: 0, label: 'DIN', desc: 'Data in. Connect to any output-capable GPIO.' },
     ],
     props: { pixels: { label: 'Number of LEDs', kind: 'select', options: { 8: '8', 12: '12', 16: '16', 24: '24' }, def: 12, number: true } },
-    initSim: () => ({ powered: false, colors: null, seq: 0, src: null, load: 0, amps: 0 }),
-    // every pixel idles at about 1 mA and takes up to 20 mA more for each colour at full level
+    ...neoSim((part) => Number(part.props.pixels) || 12),
+  },
+
+  /* ---------------- LED strip ---------------- */
+  strip: {
+    name: 'LED strip (WS2812B)', des: 'LED', cat: 'output',
+    blurb: 'Addressable RGB LEDs in a row on one data wire. DOUT passes the data on to the next strip.',
+    box: { x: -16, y: -54, w: 432, h: 60 },
+    thumb: { x: -16, y: -80, w: 116, h: 96 },
+    pins: [
+      { id: 'GND', x: 0, y: 0, label: 'GND', desc: 'Ground. Connect to GND.' },
+      { id: 'VCC', x: PITCH, y: 0, label: '5V', desc: 'Power. Connect to VIN (5 V). A few dim pixels also run from 3V3.' },
+      { id: 'DIN', x: PITCH * 2, y: 0, label: 'DIN', desc: 'Data in. Connect to any output-capable GPIO, or to the DOUT of the strip or matrix before this one.' },
+      { id: 'DOUT', x: PITCH * 20, y: 0, label: 'DOUT', desc: 'Data out: what is left after this strip has taken its own colours. Connect to the DIN of the next strip or matrix, or leave it empty.' },
+    ],
+    props: { pixels: { label: 'Number of LEDs', kind: 'select', options: { 8: '8', 16: '16', 30: '30' }, def: 16, number: true } },
+    // The strip is as long as it is: more LEDs sit closer together, and the thirty are smaller.
+    // Where each LED is, in the order of the data wire, and how large.
+    spots(part) {
+      const n = DEFS.strip.pixels(part);
+      return Array.from({ length: n }, (_, i) => [60 + (i + 0.5) * (320 / n), -32]);
+    },
+    ledSize: (part) => (DEFS.strip.pixels(part) > 16 ? 8 : 11),
+    ...neoSim((part) => Number(part.props.pixels) || 16),
+  },
+
+  /* ---------------- LED matrix of WS2812 ---------------- */
+  neomatrix: {
+    name: 'LED matrix 8 × 8 (WS2812B)', des: 'LED', cat: 'output',
+    blurb: 'Sixty-four addressable RGB LEDs in a square, on one data wire like a strip.',
+    box: { x: -22, y: -204, w: 184, h: 210 },
+    pins: [
+      { id: 'GND', x: 0, y: 0, label: 'GND', desc: 'Ground. Connect to GND.' },
+      { id: 'VCC', x: PITCH, y: 0, label: '5V', desc: 'Power. Connect to VIN (5 V).' },
+      { id: 'DIN', x: PITCH * 2, y: 0, label: 'DIN', desc: 'Data in. Connect to any output-capable GPIO, or to the DOUT of the matrix or strip before this one.' },
+      { id: 'DOUT', x: PITCH * 7, y: 0, label: 'DOUT', desc: 'Data out: what is left after this panel has taken its 64 colours. Connect to the DIN of the next panel or strip, or leave it empty.' },
+    ],
+    props: { layout: { label: 'LED order', kind: 'select', options: { rows: 'Row by row', zigzag: 'Zigzag' }, def: 'rows' } },
+    // Pixel 0 is at the top left. Row by row, every row runs from left to right; in a
+    // zigzag every second one runs back.
+    spots(part) {
+      const zigzag = part.props.layout === 'zigzag';
+      return Array.from({ length: 64 }, (_, i) => {
+        const r = i >> 3, c = i & 7;
+        return [(zigzag && r % 2 ? 7 - c : c) * PITCH, -180 + r * PITCH];
+      });
+    },
+    ledSize: () => 11,
+    ...neoSim(() => 64),
+  },
+
+  /* ---------------- sound sensor ---------------- */
+  mic: {
+    name: 'Sound sensor module', des: 'MK', cat: 'sensor',
+    blurb: 'A microphone with an amplifier. AO follows how loud it is, DO switches at a threshold.',
+    box: { x: -18, y: -140, w: 96, h: 158 },
+    pins: row(['AO', 'GND', 'VCC', 'DO'], [
+      { label: 'AO (analog out)', desc: 'A voltage that follows the loudness, from almost 0 V in silence to almost the supply voltage. Connect to an analog input such as GPIO34.' },
+      { label: 'G (ground)', desc: 'Ground. Connect to GND.' },
+      { label: '+ (power)', desc: 'Power, 3.3 to 5 V. Connect to 3V3: then both outputs stay within what a GPIO takes.' },
+      { label: 'DO (digital out)', desc: 'HIGH while the sound is louder than the threshold. Connect to any GPIO.' },
+    ]),
+    props: {
+      level: { label: 'Sound level', kind: 'range', min: 0, max: 100, step: 1, unit: '%', def: 15, live: true },
+      threshold: { label: 'Threshold of DO', kind: 'range', min: 1, max: 100, step: 1, unit: '%', def: 50, live: true },
+    },
+    // clap: the mouse is held on the microphone. loud: what it hears, 0 to 1.
+    initSim: () => ({ powered: false, clap: false, loud: 0, out: false }),
     circuit(part, c, key, s) {
-      s.ohms = 5 / ((Number(part.props.pixels) || 12) * 0.001 + (s.load || 0) * 0.005);
-      powerLoad(part, c, key, null, 'VCC', 'GND', s.ohms);
+      powerLoad(part, c, key, null, 'VCC', 'GND', 1200);
+      s.loud = s.clap ? 1 : Math.max(0, Math.min(1, Number(part.props.level) / 100));
+      s.out = s.powered && s.loud * 100 >= Number(part.props.threshold);
+      if (!s.powered) return;
+      // AO is a share of the supply, as the wiper of a potentiometer would give it
+      const x = 0.03 + 0.94 * s.loud;
+      c.addR(key('VCC'), key('AO'), 10000 * (1 - x), null, true);
+      c.addR(key('AO'), key('GND'), 10000 * x, null, true);
+      // the comparator pulls DO to one of the two rails
+      c.addR(key('DO'), key(s.out ? 'VCC' : 'GND'), 1000, null, true);
     },
-    after(part, c, key, s, ctx) {
-      s.amps = Math.max(0, supplyVoltage(c, key, 'VCC', 'GND')) / s.ohms;
-      setPowered(s, supplyVoltage(c, key, 'VCC', 'GND') >= 3.0, ctx);
-      s.src = ctx.gpioOf(key('DIN'), (rt, gpio) => rt.neo.has(gpio));
-    },
-    frame(part, s, ctx) {
-      // the supply current in steps of 5 mA, so that a slow fade does not ask for a new solution every frame
-      const draw = () => {
-        let sum = 0;
-        const n = Number(part.props.pixels) || 12;
-        if (s.colors) for (let i = 0; i < Math.min(n, s.colors.length); i++) { const v = s.colors[i]; sum += ((v >> 16) & 255) + ((v >> 8) & 255) + (v & 255); }
-        const load = Math.round(((sum / 255) * 0.02) / 0.005);
-        if (load !== s.load) { s.load = load; ctx.again(); }
-      };
-      if (!ctx.live || !s.powered) { if (s.colors) { s.colors = null; s.seq = -1; s.stamp = (s.stamp || 0) + 1; } draw(); return; }
-      const rt = s.src ? s.src.rt : null;
-      if (!rt) return;
-      const f = rt.neo.get(s.src.gpio);
-      if (f && f.seq !== s.seq) { s.seq = f.seq; s.colors = f.colors; s.stamp = (s.stamp || 0) + 1; draw(); }
-    },
+    after(part, c, key, s, ctx) { setPowered(s, supplyVoltage(c, key, 'VCC', 'GND') >= 3.0, ctx); },
   },
 
   /* ---------------- LCD ---------------- */
@@ -2080,6 +2395,149 @@ const DEFS = {
     },
   },
 
+  /* ---------------- PCF8574 ---------------- */
+  // Eight pins on the I2C bus. The chip (sensors.js) keeps the byte that was written last;
+  // here that byte becomes the circuit, and the levels the circuit leaves on the pins go
+  // back to the chip for the next read.
+  pcf8574: {
+    name: 'I/O expander (PCF8574)', des: 'U', cat: 'power',
+    blurb: 'Eight more pins on the two wires of the I2C bus, each of them an output or an input.',
+    box: { x: -14, y: -72, w: 168, h: 84 },
+    // the notch is on the left: pin 1 at the bottom left, pin 16 above it
+    pins: [
+      ...row(['A0', 'A1', 'A2', 'P0', 'P1', 'P2', 'P3', 'VSS'], [
+        ...[0, 1, 2].map((n) => ({ label: `A${n} (address)`, desc: `Address bit ${n}. On GND it counts nothing, on VDD it adds ${1 << n} to the address 0x20. Do not leave it empty.` })),
+        ...[0, 1, 2, 3].map(pcfPin),
+        { label: 'VSS', desc: 'Ground. Connect to GND.' },
+      ]),
+      ...row(['VDD', 'SDA', 'SCL', 'INT', 'P7', 'P6', 'P5', 'P4'], [
+        { label: 'VDD', desc: 'Power, 2.5 to 6 V. Connect to 3V3, so that the levels on the bus fit those of the ESP32.' },
+        { label: 'SDA', desc: 'I2C data. Connect to the pin named SDA (GPIO21 on the DevKit V1).' },
+        { label: 'SCL', desc: 'I2C clock. Connect to the pin named SCL (GPIO22 on the DevKit V1).' },
+        { label: 'INT (interrupt)', desc: 'Pulled LOW when one of the eight pins changes, and let go when the port is read or written. It never drives HIGH: the GPIO it goes to needs INPUT_PULLUP. Optional.' },
+        ...[7, 6, 5, 4].map(pcfPin),
+      ], -PITCH * 3),
+    ],
+    props: {},
+    i2c: (part, s) => s.addr || 0x20,
+    makeChip: (part) => new Pcf8574(part),
+    carry: carryChip,
+    initSim: () => ({ powered: false, sda: [], scl: [], addr: 0x20, dev: null, v: VDD, els: [], amps: 0, stamp: 0 }),
+    circuit(part, c, key, s) {
+      c.addR(key('VDD'), key('VSS'), 100000, null, true);
+      s.els = [];
+      const d = s.dev;
+      if (!s.powered || !d) return;
+      for (let i = 0; i < 8; i++) {
+        const pin = key('P' + i);
+        s.els.push((d.out >> i) & 1 ? c.addR(pin, key('VDD'), Math.max(1000, s.v / PCF.up), null, true) : c.addR(pin, key('VSS'), PCF.down, null, true));
+      }
+      // INT is a transistor to GND and nothing else
+      if (d.int) c.addR(key('INT'), key('VSS'), PCF.down, null, true);
+    },
+    after(part, c, key, s, ctx) {
+      const name = ctx.label(part);
+      const v = supplyVoltage(c, key, 'VDD', 'VSS');
+      setPowered(s, v >= 2.5, ctx);
+      chipPower(part, s);
+      busPins(c, key, s, ctx);
+      if (s.powered) s.v = v;
+      const g = c.voltage(key('VSS')) || 0;
+      const used = s.powered && s.sda.length > 0 && s.scl.length > 0;
+      // the address: 0x20 and one bit for each of the three pins that is on VDD
+      let addr = 0x20;
+      const open = [];
+      ['A0', 'A1', 'A2'].forEach((pin, i) => {
+        const x = c.voltage(key(pin));
+        if (x === null || c.isFloating(key(pin))) open.push(pin);
+        else if (x - g > v / 2) addr |= 1 << i;
+      });
+      if (addr !== s.addr) { s.addr = addr; s.stamp++; }
+      if (used && open.length) ctx.problem(`pcf-addr-${part.id}`, 'info', `${open.join(', ')} of ${name} ${open.length > 1 ? 'are' : 'is'} not connected. A real chip then answers at an address that changes as it pleases; this one takes an open address pin for LOW and answers at 0x${addr.toString(16).toUpperCase()}. Connect A0, A1 and A2 to GND, or to VDD to move the address.`, part.id);
+      if (used && v > 4) ctx.problem(`pcf-5v-${part.id}`, 'info', `${name} runs on ${v.toFixed(1)} V. At that supply it only takes ${(0.7 * v).toFixed(1)} V and more for a HIGH on SDA and SCL, and the bus of an ESP32 gives 3.3 V: on a real bench the chip then misses bits now and then. Connect VDD to 3V3.`, part.id);
+      const d = s.dev;
+      if (!s.powered || !d) { s.amps = 0; return; }
+      // a write moves the pins at once: what they settle at is what INT compares with from then on
+      if (!d.changed) d.changed = () => { ctx.dirty(); ctx.solve(); };
+      // the chip has only just got its power: its pins are in the circuit from the next solution on
+      if (s.els.length < 8) return;
+      // what the circuit leaves on the pins is what a read returns
+      let pins = 0;
+      for (let i = 0; i < 8; i++) {
+        const x = c.voltage(key('P' + i));
+        if (x === null ? (d.out >> i) & 1 : x - g > v / 2) pins |= 1 << i;
+      }
+      if (d.settle(pins)) ctx.dirty();
+      // what the pins that are LOW take in
+      let sum = 0, most = 0, worst = 0;
+      for (let i = 0; i < 8; i++) {
+        if ((d.out >> i) & 1) continue;
+        const a = Math.abs(c.current(s.els[i]).avg);
+        sum += a;
+        if (a > most) { most = a; worst = i; }
+      }
+      s.amps = sum;
+      if (most > PCF.pin * 1.2) ctx.problem(`pcf-pin-${part.id}`, 'warn', `P${worst} of ${name} takes in ${formatAmps(most)}. A pin of a PCF8574 is made for 25 mA: give every LED a series resistor of 220 Ω or more, and let a transistor switch what needs more.`, part.id);
+      else if (sum > PCF.sum) ctx.problem(`pcf-sum-${part.id}`, 'warn', `The pins of ${name} take in ${formatAmps(sum)} together, and the chip is made for 100 mA in all. Use larger resistors, or a transistor for what needs more.`, part.id);
+      // An LED that is fed from a pin and not from VDD: a pin that is HIGH has 100 µA for it.
+      const told = new Set();
+      for (const e of c.elements) {
+        if (e.t !== 'D' || !e.ref || !LIT.has(e.ref.type) || Math.abs(c.current(e).avg) > 0.0005) continue;
+        for (let i = 0; i < 8; i++) {
+          if (!((d.out >> i) & 1) || told.has(i) || !c.sameSignal(e.a, key('P' + i))) continue;
+          told.add(i);
+          ctx.problem(`pcf-led-${part.id}-${i}`, 'info', `${ctx.label(e.ref)} gets its current from P${i} of ${name}, and that pin is HIGH. A HIGH pin of a PCF8574 is only let go, with 100 µA to hold it up, so the LED stays dark. Turn the circuit round: from VDD through the resistor and the LED into the pin, and write the pin LOW to light it.`, part.id);
+        }
+      }
+    },
+  },
+
+  /* ---------------- ADS1115 ---------------- */
+  // Four analog inputs on the I2C bus. The chip (sensors.js) has the registers; the part
+  // tells it what the circuit has on the inputs.
+  ads1115: {
+    name: 'ADC 16-bit (ADS1115)', des: 'U', cat: 'power',
+    blurb: 'Four analog inputs with sixteen bits on the I2C bus: far finer steps than analogRead().',
+    box: { x: -18, y: -80, w: 216, h: 98 },
+    pins: row(['VDD', 'GND', 'SCL', 'SDA', 'ADDR', 'ALRT', 'A0', 'A1', 'A2', 'A3'], [
+      { label: 'VDD', desc: 'Power, 2 to 5.5 V. Connect to 3V3. No input may go above this voltage.' },
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+      { label: 'SCL', desc: 'I2C clock. Connect to the pin named SCL (GPIO22 on the DevKit V1).' },
+      { label: 'SDA', desc: 'I2C data. Connect to the pin named SDA (GPIO21 on the DevKit V1).' },
+      { label: 'ADDR (address)', desc: 'Picks the I2C address by what it is wired to. Left empty, a resistor on the module holds it on GND and the address is 0x48. On VDD it is 0x49, on SDA 0x4A and on SCL 0x4B.' },
+      { label: 'ALRT (alert)', desc: 'The output of the comparator inside the chip, which is not simulated. Leave it empty.' },
+      ...[0, 1, 2, 3].map((n) => ({ label: `A${n}`, desc: `Analog input ${n}: the voltage to measure, between GND and VDD. It takes next to no current.` })),
+    ]),
+    props: {},
+    i2c: (part, s) => s.addr || 0x48,
+    makeChip: (part) => new Ads1115(part),
+    carry: carryChip,
+    initSim: () => ({ powered: false, sda: [], scl: [], addr: 0x48, dev: null, loads: [], open: [true, true, true, true], stamp: 0 }),
+    circuit(part, c, key, s) {
+      powerLoad(part, c, key, null, 'VDD', 'GND', 22000);       // 150 µA while it converts
+      c.addR(key('ADDR'), key('GND'), 10000, null, true);
+      // an input is a few megohms
+      s.loads = [0, 1, 2, 3].map((i) => c.addR(key('A' + i), key('GND'), 6e6, null, true));
+    },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VDD', 'GND');
+      setPowered(s, v >= 2, ctx);
+      chipPower(part, s);
+      busPins(c, key, s, ctx);
+      const addr = c.sameSignal(key('ADDR'), key('SDA')) ? 0x4A : c.sameSignal(key('ADDR'), key('SCL')) ? 0x4B : supplyVoltage(c, key, 'ADDR', 'GND') > v / 2 ? 0x49 : 0x48;
+      if (addr !== s.addr) { s.addr = addr; s.stamp++; }
+      const d = s.dev, g = c.voltage(key('GND')) || 0;
+      for (let i = 0; i < 4; i++) {
+        const k = key('A' + i), x = c.voltage(k);
+        const volts = x === null ? 0 : x - g;
+        s.open[i] = linksAt(c, k, s.loads[i]) === 0;
+        if (d) d.volts[i] = volts;
+        if (s.powered && !s.open[i] && (volts > v + 0.3 || volts < -0.3)) ctx.problem(`ads-in-${part.id}-${i}`, 'warn', `A${i} of ${ctx.label(part)} has ${volts.toFixed(1)} V on it, and the chip runs on ${v.toFixed(1)} V. An input must stay within the supply: beyond it the reading is wrong, and on a real chip current runs into it through its protection diode. Divide the voltage down with two resistors first.`, part.id);
+      }
+      if (d) d.vdd = v;
+    },
+  },
+
   /* ---------------- MAX7219 with an 8 × 8 LED matrix ---------------- */
   // The chip keeps 64 LEDs lit by itself; a sketch sends it 16 bits at a time, a register
   // number and a value. Bit by bit as with the 74HC595, so LedControl, shiftOut() and
@@ -2790,6 +3248,25 @@ const DEFS = {
     },
   },
 
+  /* ---------------- A note ---------------- */
+  // A piece of paper with words on it. No pins, and nothing in it for the simulator to look
+  // at: it is there for whoever reads the bench.
+  note: {
+    name: 'Note', des: 'N', cat: 'basics', note: true,
+    blurb: 'A piece of paper with your own words on it, to lie next to what it is about.',
+    box: { x: -NOTE_SIZES.m[0] / 2, y: -NOTE_SIZES.m[1] / 2, w: NOTE_SIZES.m[0], h: NOTE_SIZES.m[1] },
+    boxOf(part) {
+      const [w, h] = NOTE_SIZES[part.props && part.props.size] || NOTE_SIZES.m;
+      return { x: -w / 2, y: -h / 2, w, h };
+    },
+    pins: [],
+    props: {
+      text: { label: 'Text', kind: 'lines', def: 'Note', max: NOTE_MAX, rows: NOTE_ROWS },
+      color: { label: 'Paper', kind: 'select', def: 'yellow', options: { yellow: 'Yellow', orange: 'Orange', rose: 'Rose', blue: 'Blue', green: 'Green', white: 'White' } },
+      size: { label: 'Size', kind: 'select', def: 'm', options: { s: 'Small', m: 'Medium', l: 'Large' } },
+    },
+  },
+
   /* ---------------- WiFi router ---------------- */
   // No pins: it has its own power supply. It is a radio on the bench, and where it lies
   // decides how well the boards hear it.
@@ -2805,9 +3282,10 @@ const DEFS = {
       ch2: { label: 'Channel', kind: 'select', number: true, def: 6, options: Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map((c) => [c, String(c)])) },
       ch5: { label: '5 GHz channel', kind: 'select', number: true, def: 36, options: Object.fromEntries([36, 40, 44, 48, 149, 153, 157, 161].map((c) => [c, String(c)])) },
       power: { label: 'Switched on', kind: 'toggle', def: true },
+      uplink: { label: 'Uplink', kind: 'toggle', def: true, hint: 'A way out of the network, to a time server and an MQTT broker' },
     },
-    // what the simulator writes here: on, bands, stations, stamp (goes up with every frame sent)
-    initSim: () => ({ on: false, bands: [], stations: 0, stamp: 0 }),
+    // what the simulator writes here: on, bands, stations, stamp (goes up with every frame sent), uplink
+    initSim: () => ({ on: false, bands: [], stations: 0, stamp: 0, uplink: false }),
     after(part, c, key, s, ctx) {
       const q = part.props, name = ctx.label(part);
       if (q.power === false) return;
@@ -2815,10 +3293,272 @@ const DEFS = {
       else if (!routerPassOk(q.pass)) ctx.problem(`router-pass-${part.id}`, 'warn', `The password of ${name} has ${String(q.pass).length} characters. WPA2 needs 8 to 63, so the router stays off the air. Make it longer, or leave it empty for an open network.`, part.id);
     },
   },
+
+  /* ---------------- NEO-6M GPS receiver ---------------- */
+  gps: {
+    name: 'NEO-6M GPS receiver', des: 'U', cat: 'sensor',
+    blurb: 'Knows where it is and what time it is, and says so once a second over a serial wire.',
+    box: { x: -34, y: -270, w: 128, h: 288 },
+    pins: row(['VCC', 'RX', 'TX', 'GND'], [
+      { label: 'VCC', desc: 'Power, 3.3 to 5 V; the module has a regulator of its own. Connect to 3V3.' },
+      { label: 'RX', desc: 'Serial input, for commands that change its settings. A sketch that only reads the position leaves it empty.' },
+      { label: 'TX', desc: 'Serial output, 9600 baud, 3.3 V. Connect to the RX pin of a serial port: GPIO16 (RX2) on the DevKit V1.' },
+      { label: 'GND', desc: 'Ground. Connect to GND.' },
+    ]),
+    props: {
+      lat: { label: 'Latitude', kind: 'text', def: '52.5163', max: 10, size: 8, hint: 'Degrees north of the equator, -90 to 90; negative is south' },
+      lon: { label: 'Longitude', kind: 'text', def: '13.3777', max: 11, size: 8, hint: 'Degrees east of Greenwich, -180 to 180; negative is west' },
+      altitude: { label: 'Height', kind: 'range', min: 0, max: 4000, step: 1, unit: 'm', def: 34, live: true },
+      speed: { label: 'Speed', kind: 'range', min: 0, max: 200, step: 1, unit: 'km/h', def: 0, live: true },
+      course: { label: 'Heading', kind: 'range', min: 0, max: 359, step: 1, unit: '°', def: 90, live: true },
+      fix: { label: 'Sky in view', kind: 'toggle', def: true },
+    },
+    // where the antenna is, as the label of the part says it; with s, where it has moved to
+    where: (part, s) => (s && s.at ? gpsWhere(s.at.lat, s.at.lon) : gpsWhere(gpsDegrees(part.props.lat, 90), gpsDegrees(part.props.lon, 180))),
+    // what the simulator writes here: has (a fix now), had (one since power-up), utc (ms), at
+    // (where it is), led, tx (the GPIOs its TX pin reaches), line (the sentence sent last)
+    initSim: () => ({ powered: false, fried: false, up: null, has: false, had: false, utc: 0, at: null, led: false, tx: [], line: '', stamp: 0 }),
+    // the reset of a board is nothing to the receiver: it keeps its fix
+    carry(part, old, s, fresh) { if (!fresh) Object.assign(s, old); },
+    circuit(part, c, key, s) {
+      powerLoad(part, c, key, null, 'VCC', 'GND', 82);
+      // a serial line rests HIGH
+      if (s.powered) c.addV(key('TX'), key('GND'), 3.3, 1000, null);
+    },
+    after(part, c, key, s, ctx) {
+      const v = supplyVoltage(c, key, 'VCC', 'GND'), name = ctx.label(part);
+      if (v > 6.5) s.fried = true;
+      if (s.fried) ctx.problem(`gps-v-${part.id}`, 'error', `${name} got ${v > 6.5 ? v.toFixed(1) : 'more than 6'} V and is dead. Its regulator takes 5 V at most. Move VCC to 3V3, then stop and start the bench for a new module.`, part.id);
+      setPowered(s, !s.fried && v >= 2.7, ctx);
+      s.tx = ctx.pinsOn(key('TX'));
+      const deaf = s.powered && s.deaf ? s.tx.find((r) => `${r.chip.id}/${r.gpio}` === s.deaf) : null;
+      if (deaf && deaf.rt) {
+        const other = deaf.rt.uarts.find((u) => u.begun && u.port);
+        ctx.problem(`gps-deaf-${part.id}`, 'info', `${name} sends to ${deaf.name}, but no serial port reads there. ${other
+          ? `${other.name} listens on GPIO${other.rxPin}: move the wire from TX there, or give begin() this pin.`
+          : `Start one in setup(): Serial2.begin(${GPS.baud}, SERIAL_8N1, ${deaf.gpio}, 17);`}`, part.id);
+      }
+    },
+    frame(part, s, ctx, dtUs) {
+      if (!ctx.live || !s.powered) {
+        if (s.up !== null || s.led) { s.up = null; s.has = s.had = false; s.led = false; s.at = null; s.stamp++; }
+        if (s.deaf) { s.deaf = ''; s.unheard = 0; }
+        return;
+      }
+      const now = ctx.now, q = part.props;
+      if (s.up === null) {
+        // a cold start: it knows nothing, and the first report is due in a second
+        s.up = now; s.seen = null; s.next = now + GPS.period; s.north = 0; s.east = 0;
+        if (s.wall === undefined) s.wall = Date.now() - now / 1000;
+      }
+      // the sky comes and goes with the switch; a fix follows a few seconds after the sky
+      const sky = q.fix !== false;
+      if (!sky) s.seen = null;
+      else if (s.seen === null) s.seen = now;
+      const has = sky && now - s.seen >= GPS.acquire;
+      // on the move: so many metres north and east of where it was put
+      const from = `${q.lat}/${q.lon}`;
+      if (from !== s.from) { s.from = from; s.north = 0; s.east = 0; }
+      const lat0 = gpsDegrees(q.lat, 90), lon0 = gpsDegrees(q.lon, 180);
+      const kmh = Number(q.speed) || 0, course = Number(q.course) || 0;
+      if (kmh > 0 && dtUs > 0) {
+        const m = (kmh / 3.6) * (dtUs / 1e6), a = (course * Math.PI) / 180;
+        s.north += m * Math.cos(a); s.east += m * Math.sin(a);
+      }
+      const lat = Math.max(-90, Math.min(90, lat0 + s.north / 111320));
+      const lon = ((lon0 + s.east / (111320 * Math.max(0.01, Math.cos((lat * Math.PI) / 180))) + 540) % 360) - 180;
+      s.at = { lat, lon, alt: Number(q.altitude) || 0, kmh, course };
+      if (s.led && now >= s.dark) { s.led = false; s.stamp++; }
+      if (now < s.next) return;
+      while (s.next <= now) s.next += GPS.period;
+      s.has = has;
+      if (has) s.had = true;
+      // the clock runs on without a fix once it has been set
+      s.utc = s.had ? Math.floor((s.wall + now / 1000) / 1000) * 1000 : 0;
+      if (has) { s.led = true; s.dark = now + GPS.pulse; }
+      s.stamp++;
+      // the sentences leave one after the other, ten bits to a character
+      let t = 0;
+      for (const line of gpsSentences(s.at, s.had ? s.utc : null, has)) {
+        t += (line.length * 10 * 1e6) / GPS.baud;
+        ctx.at(t, () => gpsDeliver(part, s, ctx, line));
+      }
+    },
+  },
+
+  /* ---------------- multimeter ---------------- */
+  meter: {
+    name: 'Multimeter', des: 'M', cat: 'tools',
+    blurb: 'Two probes and a display: the voltage between two points, the current through a wire, or a resistance.',
+    box: { x: -30, y: -266, w: 140, h: 274 },
+    pins: [
+      { id: 'COM', x: 0, y: 0, label: 'Black probe (COM)', desc: 'The reference. For a voltage, the point nearer to GND; for a current, the side the current leaves by.' },
+      { id: 'RED', x: 4 * PITCH, y: 0, label: 'Red probe', desc: 'The point that is measured. For a voltage, the point nearer to the supply; for a current, the side the current comes in by.' },
+    ],
+    props: {
+      mode: { label: 'Measures', kind: 'select', def: 'volts', options: { volts: 'Volts (DC)', ohms: 'Ohms', amps: 'Amps (DC)' } },
+    },
+    // { text, unit, note } for the display
+    reading: (part, s) => meterReading(part, s),
+    // what the simulator writes here: on (the bench runs), v (volts from black to red, with
+    // lo and hi over a PWM cycle), i (amps in at the red probe, ipeak), ohms (null: open)
+    initSim: () => ({ on: false, v: 0, lo: 0, hi: 0, i: 0, ipeak: 0, ohms: null, itest: 0 }),
+    circuit(part, c, key, s) {
+      const red = key('RED'), com = key('COM'), mode = part.props.mode;
+      s.el = mode === 'amps' ? c.addR(red, com, METER.shunt, null)
+        : mode === 'ohms' ? c.addV(red, com, METER.test, METER.testR, null)
+          : c.addR(red, com, METER.volts, null, true);
+    },
+    after(part, c, key, s, ctx) {
+      const red = key('RED'), com = key('COM'), mode = part.props.mode, name = ctx.label(part);
+      s.on = true;
+      let lo = Infinity, hi = -Infinity;
+      s.v = c.mean((sol, read) => { const d = read(red) - read(com); lo = Math.min(lo, d); hi = Math.max(hi, d); return d; });
+      s.lo = lo; s.hi = hi;
+      s.i = 0; s.ipeak = 0; s.ohms = null; s.itest = 0;
+      if (mode === 'amps') {
+        const cur = c.current(s.el);
+        s.i = cur.avg; s.ipeak = cur.peak;
+        if (Math.abs(cur.peak) >= 0.5) {
+          ctx.problem(`meter-amps-${part.id}`, 'warn', `${formatAmps(Math.abs(cur.peak))} run through ${name}, which is set to amps and is then as good as a piece of wire. With its probes across a supply or across a part that is a short circuit: for a voltage turn the dial to V. For a current the meter takes the place of a wire, in line with the part.`, part.id);
+        }
+      } else if (mode === 'ohms') {
+        // what its own source pushes out at the red probe, and the voltage that leaves between the probes
+        s.itest = -c.current(s.el).avg;
+        s.ohms = s.itest > 1e-12 ? Math.max(0, s.v) / s.itest : null;
+        if (hi > METER.test + 0.02 || lo < -0.02) {
+          ctx.problem(`meter-ohms-${part.id}`, 'info', `${name} is set to ohms, but there is a voltage between its probes that is not its own. The reading means nothing: a resistance is measured on a part that is connected to nothing else.`, part.id);
+        }
+      }
+    },
+    frame(part, s, ctx) { if (!ctx.live) s.on = false; },
+  },
 };
 
 // A WPA2 password has 8 to 63 characters; none at all makes an open network.
 const routerPassOk = (pass) => { const n = String(pass || '').length; return n === 0 || (n >= 8 && n <= 63); };
+
+/* ---- the GPS receiver ---- */
+
+// A NEO-6M: the speed it talks at, how often it reports, how long it needs for its first
+// fix after power-up (a real one takes half a minute under an open sky), how long its
+// light is on for every report with a fix, and the satellites it says it uses.
+const GPS = { baud: 9600, period: 1e6, acquire: 3e6, pulse: 100000, sats: [2, 5, 9, 12, 15, 21, 25, 29], hdop: 1.01 };
+
+// One NMEA sentence: $, the text, * and the checksum, which is every character of the
+// text XORed together, as two hex digits.
+function nmea(body) {
+  let sum = 0;
+  for (let i = 0; i < body.length; i++) sum ^= body.charCodeAt(i);
+  return `$${body}*${sum.toString(16).toUpperCase().padStart(2, '0')}\r\n`;
+}
+
+// An angle as NMEA writes it: degrees and minutes run together, then the half of the globe.
+// 48.1374 north is "4808.24400,N"; a longitude has three digits of degrees.
+function nmeaAngle(deg, digits, plus, minus) {
+  const total = Math.round(Math.abs(deg) * 60 * 1e5);           // in hundred-thousandths of a minute
+  const d = Math.floor(total / 6e6);
+  return `${String(d).padStart(digits, '0')}${((total - d * 6e6) / 1e5).toFixed(5).padStart(8, '0')},${deg < 0 ? minus : plus}`;
+}
+
+// What the receiver sends in one second: the five sentences a NEO-6M gives out of the box
+// (without the list of satellites in view). at: { lat, lon, alt, kmh, course } where it is and
+// how it moves. ms: the time, UTC; null while the receiver does not know it. fix: whether it
+// has a position; without one the fields for it stay empty.
+function gpsSentences(at, ms, fix) {
+  const two = (n) => String(n).padStart(2, '0');
+  const d = ms === null ? null : new Date(ms);
+  const time = d ? `${two(d.getUTCHours())}${two(d.getUTCMinutes())}${two(d.getUTCSeconds())}.00` : '';
+  const date = d ? `${two(d.getUTCDate())}${two(d.getUTCMonth() + 1)}${two(d.getUTCFullYear() % 100)}` : '';
+  if (!fix) {
+    return [
+      nmea(`GPRMC,${time},V,,,,,,,${date},,,N`),
+      nmea('GPVTG,,,,,,,,,N'),
+      nmea(`GPGGA,${time},,,,,0,00,99.99,,,,,,`),
+      nmea(`GPGSA,A,1,${Array(12).fill('').join(',')},99.99,99.99,99.99`),
+      nmea(`GPGLL,,,,,${time},V,N`),
+    ];
+  }
+  // a receiver that lies still reads a position that wanders by a metre or two, and a speed that is not quite zero
+  const moving = at.kmh > 0;
+  const lat = nmeaAngle(Math.max(-90, Math.min(90, at.lat + noise(0.00001))), 2, 'N', 'S');
+  const lon = nmeaAngle(Math.max(-180, Math.min(180, at.lon + noise(0.00001))), 3, 'E', 'W');
+  const kmh = Math.max(0, at.kmh + noise(0.12));
+  const knots = (kmh / 1.852).toFixed(3), course = moving ? at.course.toFixed(2) : '';
+  const ids = GPS.sats.map(two).concat(Array(12 - GPS.sats.length).fill('')).join(',');
+  return [
+    nmea(`GPRMC,${time},A,${lat},${lon},${knots},${course},${date},,,A`),
+    nmea(`GPVTG,${course},T,,M,${knots},N,${kmh.toFixed(3)},K,A`),
+    nmea(`GPGGA,${time},${lat},${lon},1,${two(GPS.sats.length)},${GPS.hdop.toFixed(2)},${(at.alt + noise(0.6)).toFixed(1)},M,47.0,M,,`),
+    nmea(`GPGSA,A,3,${ids},1.79,${GPS.hdop.toFixed(2)},1.48`),
+    nmea(`GPGLL,${lat},${lon},${time},A,A`),
+  ];
+}
+
+// A coordinate as it was typed, with a point or a comma; anything else counts as zero.
+function gpsDegrees(text, limit) {
+  const v = Number(String(text === undefined ? '' : text).trim().replace(',', '.'));
+  return Number.isFinite(v) ? Math.max(-limit, Math.min(limit, v)) : 0;
+}
+
+// "52.5163° N, 13.3777° E"
+const gpsWhere = (lat, lon) => `${Math.abs(lat).toFixed(4)}° ${lat < 0 ? 'S' : 'N'}, ${Math.abs(lon).toFixed(4)}° ${lon < 0 ? 'W' : 'E'}`;
+
+// One sentence has left the TX pin: every serial port that listens on that wire has it.
+function gpsDeliver(part, s, ctx, line) {
+  if (!s.powered) return;
+  let heard = false, wire = null;
+  for (const r of s.tx || []) {
+    const rt = r.rt;
+    if (!rt) continue;
+    wire = wire || r;
+    for (const u of rt.uarts) {
+      if (!u.begun || u.rxPin !== r.gpio) continue;
+      if (u.baud !== GPS.baud) r.chip.warn(`uart-baud-${u.port}`, `${u.name} listens at ${u.baud} baud, but ${ctx.label(part)} sends at ${GPS.baud}. At different speeds only rubbish arrives: start the port with ${u.name}.begin(${GPS.baud}${u.port ? `, SERIAL_8N1, ${u.rxPin}, ${u.txPin}` : ''}).`);
+      u.receive(line, GPS.baud);
+      heard = true;
+    }
+  }
+  s.line = line.trim();
+  s.stamp = (s.stamp || 0) + 1;
+  // a wire to a GPIO that no port reads from: worth a word once it has gone on for three seconds
+  s.unheard = heard || !wire ? 0 : (s.unheard || 0) + 1;
+  const deaf = s.unheard >= 15 ? `${wire.chip.id}/${wire.gpio}` : '';
+  if (deaf !== (s.deaf || '')) { s.deaf = deaf; ctx.again(); }
+}
+
+/* ---- the multimeter ---- */
+
+// What the probes feel of the meter in each setting. Volts: the ten megohms of any digital
+// meter. Amps: the shunt the current runs through. Ohms: the meter feeds the part a small
+// current of its own, from one volt behind a kilohm, and reads what that makes of it.
+const METER = { volts: 1e7, shunt: 0.1, test: 1, testR: 1000, open: 6e7, beep: 30 };
+
+// Four digits and a unit, in the range that fits, as an auto-ranging meter picks it.
+function meterScale(x, unit) {
+  const a = Math.abs(x);
+  const steps = unit === 'Ω' ? [[600, 1, 1, 'Ω'], [6e3, 1e-3, 3, 'kΩ'], [6e4, 1e-3, 2, 'kΩ'], [6e5, 1e-3, 1, 'kΩ'], [6e6, 1e-6, 3, 'MΩ'], [Infinity, 1e-6, 2, 'MΩ']]
+    : unit === 'A' ? [[6e-4, 1e6, 1, 'µA'], [6e-3, 1e3, 3, 'mA'], [6e-2, 1e3, 2, 'mA'], [0.6, 1e3, 1, 'mA'], [6, 1, 3, 'A'], [Infinity, 1, 2, 'A']]
+      : [[0.6, 1e3, 1, 'mV'], [6, 1, 3, 'V'], [60, 1, 2, 'V'], [Infinity, 1, 1, 'V']];
+  const [, k, digits, name] = steps.find((r) => a < r[0]);
+  let text = (x * k).toFixed(digits);
+  if (/^-0\.?0*$/.test(text)) text = text.slice(1);
+  return { text, unit: name };
+}
+
+// What the display of the meter says: { text, unit, note }. Nothing on the bench has power
+// while it is stopped, so there is nothing to read and the display shows dashes.
+function meterReading(part, s) {
+  const mode = part.props.mode;
+  const unit = mode === 'amps' ? 'A' : mode === 'ohms' ? 'Ω' : 'V';
+  if (!s.on) return { text: '----', unit, note: '' };
+  if (mode === 'amps') return { ...meterScale(s.i || 0, 'A'), note: '' };
+  if (mode === 'ohms') {
+    if (s.ohms === null || s.ohms === undefined || s.ohms > METER.open) return { text: 'OL', unit: 'MΩ', note: '' };
+    return { ...meterScale(s.ohms, 'Ω'), note: s.ohms < METER.beep ? 'joined' : '' };
+  }
+  return { ...meterScale(s.v || 0, 'V'), note: '' };
+}
 
 // Shared by both displays: show the library's model only while the bus is wired correctly.
 function i2cFrame(part, s, ctx) {
@@ -2835,6 +3575,18 @@ function i2cFrame(part, s, ctx) {
   const stamp = (model ? model.seq : -1) + (s.powered ? 1e6 : 0);
   if (model !== s.model || stamp !== s.seq) { s.model = model; s.seq = stamp; s.stamp = (s.stamp || 0) + 1; }
 }
+
+// A 10 kΩ NTC thermistor with B = 3950: the resistance at a temperature in °C.
+const NTC = { r25: 10000, beta: 3950 };
+function ntcOhms(celsius) {
+  return NTC.r25 * Math.exp(NTC.beta * (1 / (celsius + 273.15) - 1 / 298.15));
+}
+
+// The capacitive soil moisture sensor. load: what it takes from its supply, as a resistor.
+// rail: what its regulator makes of 5 V; it loses `dropout` of anything less. dry and wet:
+// the share of that rail at AOUT in dry air and in water. out: the resistance of AOUT.
+const SOIL = { load: 660, out: 10000, min: 2.5, rail: 3.3, dropout: 0.15, dry: 0.79, wet: 0.315 };
+const soilVolts = (percent, rail) => rail * (SOIL.dry + (SOIL.wet - SOIL.dry) * Math.max(0, Math.min(1, percent / 100)));
 
 // 1 is the full, healthy glow of about 10 mA. An overdriven LED goes beyond that.
 function ledBrightness(amps) {
@@ -2867,6 +3619,7 @@ const CATEGORIES = [
   { id: 'power', name: 'Transistors, chips and power' },
   { id: 'storage', name: 'Storage' },
   { id: 'radio', name: 'Radio' },
+  { id: 'tools', name: 'Measuring' },
 ];
 
 function defaultProps(type) {
@@ -2888,5 +3641,5 @@ function designators(parts) {
 
 const isBoardPart = (part) => !!(part && DEFS[part.type] && DEFS[part.type].board);
 
-PG.parts = { isBoardPart, BOARDS, PITCH, rotate, pinPos, toLocal, partBounds, pinById, pinKey, LED_COLORS, IR_LED, RESISTOR_VALUES, formatOhms, resistorBands, CAPS, formatFarads, capCode, canSize, formatAmps, formatVolts, BB_COLS, BB_ROWS, describeHole, DEFS, ledBrightness, ldrOhms, ENCODER_PHASES, MATRIX, IR, KEYPAD, SEGMENTS, SEG_SHAPE, STEPPER, AMBIENT, THERMAL, heatLevel, formatTemp, formatWatts, BJT, FET, MOTOR, BATTERIES, CATEGORIES, defaultProps, designators, routerPassOk };
+PG.parts = { noteLayout, noteText, isBoardPart, BOARDS, PITCH, rotate, pinPos, toLocal, partBounds, pinById, pinKey, LED_COLORS, IR_LED, RESISTOR_VALUES, formatOhms, resistorBands, CAPS, formatFarads, capCode, canSize, formatAmps, formatVolts, BB_COLS, BB_ROWS, describeHole, DEFS, ledBrightness, ldrOhms, ntcOhms, ENCODER_PHASES, MATRIX, IR, KEYPAD, SEGMENTS, SEG_SHAPE, STEPPER, AMBIENT, THERMAL, heatLevel, formatTemp, formatWatts, BJT, FET, MOTOR, BATTERIES, CATEGORIES, defaultProps, designators, routerPassOk };
 })(globalThis.PG = globalThis.PG || {});

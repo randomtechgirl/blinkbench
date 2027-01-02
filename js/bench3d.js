@@ -154,6 +154,9 @@ class Bench3D {
     this.outlineMat = new THREE.MeshBasicMaterial({ color: '#b5541c', transparent: true, opacity: 0.4, depthWrite: false });
     this.draftMat = new THREE.MeshBasicMaterial({ color: '#b5541c', transparent: true, opacity: 0.85 });
     this.stripMat = new THREE.MeshBasicMaterial({ color: '#b5541c', transparent: true, opacity: 0.3, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 });
+    // the halo of a wire that is joined to the picked pin or the selected wire, fainter than a selected one
+    this.netMat = new THREE.MeshBasicMaterial({ color: '#b5541c', transparent: true, opacity: 0.26, depthWrite: false });
+    this.netStrips = [];
     this.lineMat = new THREE.LineBasicMaterial({ color: '#b5541c', transparent: true, opacity: 0.95 });
     this.armMat = new THREE.LineBasicMaterial({ color: '#b5541c', transparent: true, opacity: 0.9, depthTest: false, depthWrite: false });
     this.sprites = [];
@@ -244,7 +247,7 @@ class Bench3D {
     this.shadowFloor.material.opacity = dark ? 0.5 : 0.26;
     this.scene.environmentIntensity = dark ? 0.6 : 0.72;
     this.key.intensity = dark ? 1.15 : 1.3;
-    for (const m of [this.outlineMat, this.draftMat, this.stripMat, this.lineMat, this.armMat]) m.color.set(accent);
+    for (const m of [this.outlineMat, this.draftMat, this.stripMat, this.netMat, this.lineMat, this.armMat]) m.color.set(accent);
     for (const t of Object.values(this.spriteTex)) t.dispose();
     this.spriteTex = {};
     for (const s of this.sprites) s.userData.kind = null;
@@ -672,8 +675,9 @@ class Bench3D {
       const cur = live ? sim.wireCurrent.get(w.id) : null;
       const hot = !!cur && Math.abs(cur.peak) > 0.5;
       const sel = wb.selWire === w.id;
+      const joined = !sel && !!wb.net && wb.net.wires.has(w.id);
       const path = this.wirePath(a, b, wb.bends(w));
-      let key = w.color + (hot ? 'H' : '') + (sel ? 'S' : '');
+      let key = w.color + (hot ? 'H' : '') + (sel ? 'S' : '') + (joined ? 'N' : '');
       for (const v of path.ctrl) key += `;${v.x.toFixed(1)},${v.y.toFixed(1)},${v.z.toFixed(1)}`;
       let rec = this.wireRecs.get(w.id);
       // the cable over an empty bench, as closely spaced points; then led over what is in its way
@@ -698,9 +702,10 @@ class Bench3D {
       const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, clamp(Math.round(len / 5), 18, 110), WIRE_R, 8, false), this.wireMaterial(w.color, hot));
       tube.castShadow = true;        // a cable this thin only shadows itself badly, so it receives none
       group.add(tube, this.housing(a), this.housing(b));
-      if (sel) {
-        const halo = new THREE.Mesh(new THREE.TubeGeometry(curve, clamp(Math.round(len / 6), 16, 90), WIRE_R + 2.2, 8, false), this.outlineMat);
+      if (sel || joined) {
+        const halo = new THREE.Mesh(new THREE.TubeGeometry(curve, clamp(Math.round(len / 6), 16, 90), WIRE_R + 2.2, 8, false), sel ? this.outlineMat : this.netMat);
         halo.renderOrder = 4;
+        halo.raycast = () => {};
         group.add(halo);
       }
       this.wiresRoot.add(group);
@@ -802,6 +807,9 @@ class Bench3D {
       const lift = a.style === 'post' ? 9 : a.style === 'hole' ? 0.6 : 3;
       this.sprite(n++, kind, a.base.clone().addScaledVector(a.up, lift), size, true);
     };
+    // the pins on the net of the picked pin or the selected wire
+    const net = wb.net;
+    if (net) for (const ref of net.pins.slice(0, 80)) if (!wb.selPin || ref.part !== wb.selPin.part || ref.pin !== wb.selPin.pin) mark(ref, 'ring', 15);
     if (wb.selPin) mark(wb.selPin, 'picked', 15);
     if (wb.hotPin) mark(wb.hotPin, 'ring', 24);
     else if (this.hoverPin && !wb.gesture) mark(this.hoverPin, 'ring', 21);
@@ -835,28 +843,40 @@ class Bench3D {
       }
     }
 
-    // the breadboard strip joined to the hovered hole
-    if (this.strip) { this.overlayRoot.remove(this.strip); this.strip.geometry.dispose(); this.strip = null; }
-    const si = wb.stripInfo;
-    const srec = si ? this.partRecs.get(si.part) : null;
-    if (srec && DEFS[srec.part.type].isBoard) {
+    // the breadboard strip joined to the hovered hole, and the strips on the net that is shown
+    const stripMesh = (partId, pinId) => {
+      const srec = this.partRecs.get(partId);
+      if (!srec || !DEFS[srec.part.type].isBoard) return null;
       const def = DEFS[srec.part.type];
-      const group = def.canon(si.pin);
+      const group = def.canon(pinId);
       const pins = def.pins.filter((p) => def.canon(p.id) === group);
-      if (pins.length) {
-        const xs = pins.map((p) => p.x), ys = pins.map((p) => p.y);
-        const x0 = Math.min(...xs) - 8, x1 = Math.max(...xs) + 8, y0 = Math.min(...ys) - 8, y1 = Math.max(...ys) + 8;
-        const geo = new THREE.PlaneGeometry(x1 - x0, y1 - y0);
-        geo.rotateX(-Math.PI / 2);
-        geo.translate((x0 + x1) / 2, BOARD_TOP + 0.3, (y0 + y1) / 2);
-        this.strip = new THREE.Mesh(geo, this.stripMat);
-        this.strip.matrixAutoUpdate = false;
-        this.strip.matrix.copy(srec.m.group.matrix);
-        this.strip.raycast = () => {};
-        this.strip.renderOrder = 3;
-        this.overlayRoot.add(this.strip);
+      if (!pins.length) return null;
+      const xs = pins.map((p) => p.x), ys = pins.map((p) => p.y);
+      const x0 = Math.min(...xs) - 8, x1 = Math.max(...xs) + 8, y0 = Math.min(...ys) - 8, y1 = Math.max(...ys) + 8;
+      const geo = new THREE.PlaneGeometry(x1 - x0, y1 - y0);
+      geo.rotateX(-Math.PI / 2);
+      geo.translate((x0 + x1) / 2, BOARD_TOP + 0.3, (y0 + y1) / 2);
+      const mesh = new THREE.Mesh(geo, this.stripMat);
+      mesh.matrixAutoUpdate = false;
+      mesh.matrix.copy(srec.m.group.matrix);
+      mesh.raycast = () => {};
+      mesh.renderOrder = 3;
+      this.overlayRoot.add(mesh);
+      return mesh;
+    };
+    if (this.strip) { this.overlayRoot.remove(this.strip); this.strip.geometry.dispose(); this.strip = null; }
+    for (const m of this.netStrips) { this.overlayRoot.remove(m); m.geometry.dispose(); }
+    this.netStrips = [];
+    const si = wb.stripInfo;
+    if (net) {
+      for (const st of net.strips) {
+        // the hovered strip is drawn once, not twice over
+        if (si && si.part === st.part.id && DEFS[st.part.type].canon(si.pin) === DEFS[st.part.type].canon(st.pin)) continue;
+        const m = stripMesh(st.part.id, st.pin);
+        if (m) this.netStrips.push(m);
       }
     }
+    if (si) this.strip = stripMesh(si.part, si.pin);
 
     // the selection rectangle
     if (this.marquee) { this.overlayRoot.remove(this.marquee); this.marquee.geometry.dispose(); this.marquee = null; }
@@ -971,6 +991,9 @@ class Bench3D {
     else if (DEFS[p.type].cap) val = formatFarads(Number(p.props.nf) || DEFS[p.type].cap.def);
     else if (p.type === 'dht22') val = `${Number(p.props.temperature).toFixed(1)} °C · ${Math.round(p.props.humidity)} %`;
     else if (p.type === 'hcsr04') val = `${Math.round(p.props.distance)} cm`;
+    else if (p.type === 'ntc') val = `${Number(p.props.temperature).toFixed(1)} °C`;
+    else if (p.type === 'soil') val = `${Math.round(p.props.moisture)} %`;
+    else if (p.type === 'mic') val = `sound ${Math.round(p.props.level)} %`;
     else if (p.type === 'bme280') val = `${Number(p.props.temperature).toFixed(1)} °C · ${Math.round(p.props.humidity)} % · ${Math.round(p.props.pressure)} hPa`;
     else if (p.type === 'mpu6050') val = `roll ${Math.round(p.props.roll)}° · pitch ${Math.round(p.props.pitch)}° · turn ${Math.round(p.props.yaw)}°`;
     else if (p.type === 'ds3231') { const s = this.wb.sim.simOf(p); if (s.dev && s.sec !== undefined) val = PG.sensors.clockText(s.sec * 1000); }
@@ -978,6 +1001,7 @@ class Bench3D {
     else if (p.type === 'stepper') val = `${Math.round(this.wb.sim.simOf(p).angle || 0) % 360}°`;
     else if (p.type === 'servo') { const s = this.wb.sim.simOf(p); val = `${Math.round(s.angle === undefined ? 90 : s.angle)}°`; }
     else if (p.type === 'battery') val = `${p.props.volts} V`;
+    else if (p.type === 'gps') val = DEFS.gps.where(p);
     else if (p.type === 'motor') { const rpm = Math.abs(this.wb.sim.simOf(p).rpm || 0); if (rpm >= 5) val = `${Math.round(rpm / 10) * 10} rpm`; }
     return [des, val];
   }
@@ -988,7 +1012,7 @@ class Bench3D {
     const v = new THREE.Vector3();
     for (const rec of this.partRecs.values()) {
       const p = rec.part, def = DEFS[p.type];
-      if (def.isBoard || def.fixed) continue;
+      if (def.isBoard || def.fixed || def.note) continue;   // a note says what it has to say itself
       // an ESP32 board carries its name only when there is more than one
       if (def.board && this.wb.boardCount < 2) continue;
       seen.add(rec.id);
@@ -1018,6 +1042,67 @@ class Bench3D {
     for (const [id, el] of this.labelEls) if (!seen.has(id)) { el.remove(); this.labelEls.delete(id); }
   }
 
+  // The scene as it is on the screen, `scale` times as large, without the frames, handles
+  // and markers that belong to editing. The labels of the parts, which are HTML over the
+  // canvas, are drawn in. Returns a canvas, or null while there is nothing to show.
+  picture(scale) {
+    if (!this.visible || !this.resize()) return null;
+    const { w, h } = this.size;
+    scale = Math.min(scale, 4096 / Math.max(w, h));
+    const hidden = [];
+    const hide = (o) => { if (o && o.visible) { o.visible = false; hidden.push(o); } };
+    hide(this.overlayRoot);
+    for (const rec of this.partRecs.values()) hide(rec.selBox);
+    for (const rec of this.wireRecs.values()) for (const o of rec.group.children) if (o.material === this.outlineMat || o.material === this.netMat) hide(o);
+    const out = document.createElement('canvas');
+    out.width = Math.round(w * scale); out.height = Math.round(h * scale);
+    const ratio = this.renderer.getPixelRatio();
+    try {
+      this.renderer.setPixelRatio(scale);
+      this.renderer.setSize(w, h, false);
+      this.renderer.render(this.scene, this.camera);
+      // at once: the browser keeps what was rendered only until it has shown it
+      const g = out.getContext('2d');
+      g.drawImage(this.canvas, 0, 0, out.width, out.height);
+      this.drawLabels(g, scale);
+    } finally {
+      for (const o of hidden) o.visible = true;
+      this.renderer.setPixelRatio(ratio);
+      this.renderer.setSize(w, h, false);
+      this.invalidate(4);
+    }
+    return out;
+  }
+
+  drawLabels(g, scale) {
+    const r = this.rect();
+    const halo = getComputedStyle(this.labelLayer.parentElement).backgroundColor;
+    g.save();
+    g.scale(scale, scale);
+    g.textBaseline = 'middle';
+    g.textAlign = 'left';
+    g.lineJoin = 'round';
+    for (const el of this.labelEls.values()) {
+      if (!el._show) continue;
+      const cs = getComputedStyle(el);
+      g.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      for (const piece of el.children) {
+        const str = piece.textContent;
+        if (!str) continue;
+        const b = piece.getBoundingClientRect(), ps = getComputedStyle(piece);
+        const x = b.left - r.left, y = b.top - r.top + b.height / 2;
+        g.globalAlpha = Number(cs.opacity);
+        g.strokeStyle = halo;
+        g.lineWidth = 3.5;
+        g.strokeText(str, x, y);
+        g.globalAlpha = Number(cs.opacity) * Number(ps.opacity);
+        g.fillStyle = ps.color;
+        g.fillText(str, x, y);
+      }
+    }
+    g.restore();
+  }
+
   fitShadow() {
     const b = this.wb.contentBounds();
     const key = [b.x, b.y, b.w, b.h].map((n) => Math.round(n / 40)).join(',');
@@ -1040,6 +1125,7 @@ class Bench3D {
     const now = performance.now();
     this.animating = false;
     this.syncParts(dtMs);
+    wb.net = wb.findNet();       // what is joined to the picked pin follows the bench as it is changed
     this.syncWires();
     for (const rec of this.partRecs.values()) {
       const s = sim.simOf(rec.part);

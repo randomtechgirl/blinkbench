@@ -475,6 +475,141 @@ void loop() {
     example: 'ldr',
   },
 
+  ntc: {
+    what: [
+      'A thermistor: a resistor that changes with temperature. This one is an NTC, so its resistance falls as it gets warmer. It has 10 kΩ at 25 °C, about 33 kΩ at 0 °C and about 0.7 kΩ at 100 °C.',
+      'A GPIO measures voltage, not resistance. Put the thermistor in series with a fixed 10 kΩ resistor between 3V3 and GND and measure the point where they meet.',
+      'Set the temperature with the slider in the bar above the bench.',
+    ],
+    wiring: [
+      ['Lead 1', '3V3'],
+      ['Lead 2', 'An ADC pin, and through 10 kΩ to GND'],
+    ],
+    code: `const int NTC_PIN = 34;
+const float R_FIXED = 10000.0;   // the resistor between the pin and GND
+const float R_25 = 10000.0;      // the thermistor at 25 degrees
+const float BETA = 3950.0;       // how steeply it changes, from its data sheet
+
+void setup() {
+  Serial.begin(115200);
+}
+
+void loop() {
+  float volts = analogReadMilliVolts(NTC_PIN) / 1000.0;
+  if (volts > 0.01) {
+    float ohms = R_FIXED * (3.3 - volts) / volts;
+    float kelvin = 1.0 / (1.0 / 298.15 + log(ohms / R_25) / BETA);
+    Serial.print(kelvin - 273.15, 1);
+    Serial.println(" C");
+  }
+  delay(500);
+}`,
+    tips: [
+      'The curve is not a straight line. The formula with BETA follows it to about a degree between 0 and 100 °C; map() does not.',
+      'The divider is most sensitive where the thermistor has about the resistance of the fixed resistor, here around 25 °C.',
+      'With the thermistor on the 3V3 side the voltage at the pin rises with the temperature. Swap the two and it falls instead.',
+      'The legs have no polarity.',
+    ],
+    example: 'ntc',
+  },
+
+  soil: {
+    what: [
+      'A capacitive soil moisture sensor. The blade is one plate of a capacitor and the soil around it the other side: the wetter the soil, the larger the capacitance, and the lower the voltage at AOUT.',
+      'Nothing of it touches the soil as bare metal, so it does not corrode the way the cheaper probes with two bare prongs do.',
+      'AOUT gives about 2.5 V in dry air and about 1.0 V in water. Set the moisture with the slider in the bar above the bench.',
+    ],
+    wiring: [
+      ['GND', 'GND'],
+      ['VCC', '3V3'],
+      ['AOUT', 'An ADC pin, for example GPIO34'],
+    ],
+    code: `const int SOIL_PIN = 34;
+const int DRY = 3190;   // the reading in dry air
+const int WET = 1160;   // the reading in a glass of water
+
+void setup() {
+  Serial.begin(115200);
+}
+
+void loop() {
+  int raw = analogRead(SOIL_PIN);
+  int percent = constrain(map(raw, DRY, WET, 0, 100), 0, 100);
+  Serial.print(raw);
+  Serial.print("  ");
+  Serial.print(percent);
+  Serial.println(" %");
+  delay(1000);
+}`,
+    tips: [
+      'The reading falls as the soil gets wetter. That is the wrong way round for a percentage, which is why map() gets the dry value first.',
+      'No two of these sensors read alike. Note the reading in dry air and in a glass of water and put the two numbers into the sketch.',
+      'The board has a regulator for 3.3 V, so it also runs on 5 V and AOUT still stays below 3.3 V.',
+      'On a real one the electronics above the line must stay dry. Here nothing can get wet.',
+    ],
+    example: 'soil',
+  },
+
+  reed: {
+    what: [
+      'A reed switch: two springy metal blades in a glass tube that a magnet pulls together. Take the magnet away and they spring apart again.',
+      'It is the usual door and window contact: the switch on the frame, the magnet on the door.',
+      'Click the switch on the bench to bring the magnet near or to take it away.',
+    ],
+    wiring: [
+      ['Lead 1', 'A GPIO configured as INPUT_PULLUP'],
+      ['Lead 2', 'GND'],
+    ],
+    code: `const int REED_PIN = 15;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(REED_PIN, INPUT_PULLUP);
+}
+
+void loop() {
+  // LOW while the magnet holds the contact closed.
+  bool closed = digitalRead(REED_PIN) == LOW;
+  Serial.println(closed ? "magnet near" : "magnet away");
+  delay(300);
+}`,
+    tips: [
+      'The blades bounce when they meet, as the contact of a push button does. Wait a few milliseconds before you believe a change, or count with care.',
+      'The legs have no polarity. Bend them well away from the glass on a real one: the seal cracks easily.',
+      'It needs no supply of its own, so it suits a board that sleeps and is woken by a pin.',
+    ],
+    example: 'reed',
+  },
+
+  tilt: {
+    what: [
+      'A tilt switch: a metal ball in a small can. While the can stands upright the ball rests on the two contacts at the bottom and joins them. Tip the can over and the ball rolls away.',
+      'Click the switch on the bench to tip it over or to set it upright again.',
+    ],
+    wiring: [
+      ['Leg 1', 'A GPIO configured as INPUT_PULLUP'],
+      ['Leg 2', 'GND'],
+    ],
+    code: `const int TILT_PIN = 15;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(TILT_PIN, INPUT_PULLUP);
+}
+
+void loop() {
+  // LOW while the ball rests on the contacts.
+  bool upright = digitalRead(TILT_PIN) == LOW;
+  Serial.println(upright ? "upright" : "tipped over");
+  delay(300);
+}`,
+    tips: [
+      'A rolling ball is a poor contact. It rattles for many milliseconds whenever the can moves, far longer than a push button bounces, so ask twice before you act on a change.',
+      'It tells upright from tipped over and nothing in between. For an angle take the MPU6050.',
+      'The legs have no polarity.',
+    ],
+  },
+
   buzzer: {
     what: [
       'A piezo buzzer turns an electrical signal into sound with a ceramic disc that bends under voltage.',
@@ -718,6 +853,126 @@ void loop() {
       'The number of pixels in the sketch must match the ring. Change the ring size in the bar above the bench.',
     ],
     example: 'neopixel',
+  },
+
+  strip: {
+    what: [
+      'A strip of WS2812B LEDs: the LEDs of the NeoPixel ring in a straight line. Every LED contains its own controller, takes the first colour that arrives for itself and passes the rest on to the next one.',
+      'Choose 8, 16 or 30 LEDs in the bar above the bench. The strip keeps its length and the LEDs move closer together.',
+      'DOUT at the far end carries on whatever data is left over. Wire it to the DIN of a second strip or of a matrix, and the sketch addresses both as one long row.',
+    ],
+    wiring: [
+      ['GND', 'GND'],
+      ['5V', 'VIN (5 V)'],
+      ['DIN', 'Any output-capable GPIO'],
+      ['DOUT', 'DIN of the next strip or matrix, or nothing'],
+    ],
+    code: `#include <Adafruit_NeoPixel.h>
+
+const int NUM_LEDS = 16;
+Adafruit_NeoPixel strip(NUM_LEDS, 13, NEO_GRB + NEO_KHZ800);
+
+void setup() {
+  strip.begin();
+  strip.setBrightness(40);
+}
+
+void loop() {
+  for (int i = 0; i < NUM_LEDS; i++) {
+    strip.clear();
+    strip.setPixelColor(i, strip.Color(255, 80, 0));
+    strip.show();
+    delay(40);
+  }
+}`,
+    tips: [
+      'Nothing changes on the LEDs until you call show().',
+      'One LED at full white draws about 60 mA, so thirty of them ask for 1.8 A. The USB port behind the board gives about 1 A: the voltage gives way and the Problems tab says so. Keep setBrightness() low.',
+      'The number of LEDs in the sketch has to cover the whole chain. A strip of 16 followed by a matrix is 16 + 64 = 80, and the matrix starts at pixel 16.',
+      'Every part of a chain needs its own wires to 5V and GND. Only the data goes through DOUT.',
+    ],
+    example: 'strip',
+  },
+
+  neomatrix: {
+    what: [
+      'Sixty-four WS2812B LEDs in eight rows of eight, all on one data wire. To the sketch it is a strip of 64 LEDs: which of them is where on the panel is something the sketch works out.',
+      'Pixel 0 is at the top left. With "Row by row" every row runs from left to right, so the LED in row y and column x has the number y * 8 + x. With "Zigzag" every second row runs back from right to left, as on the flexible panels. The thin line on the panel shows the way the data takes.',
+      'DOUT passes the data on to a further panel or strip.',
+    ],
+    wiring: [
+      ['GND', 'GND'],
+      ['5V', 'VIN (5 V)'],
+      ['DIN', 'Any output-capable GPIO'],
+      ['DOUT', 'DIN of the next panel or strip, or nothing'],
+    ],
+    code: `#include <Adafruit_NeoPixel.h>
+
+Adafruit_NeoPixel panel(64, 13, NEO_GRB + NEO_KHZ800);
+
+// The number of the LED in column x and row y, for a panel wired row by row.
+int led(int x, int y) {
+  return y * 8 + x;
+}
+
+void setup() {
+  panel.begin();
+  panel.setBrightness(20);
+  for (int i = 0; i < 8; i++) {
+    panel.setPixelColor(led(i, i), panel.Color(0, 120, 255));
+    panel.setPixelColor(led(7 - i, i), panel.Color(255, 60, 0));
+  }
+  panel.show();
+}
+
+void loop() {
+}`,
+    tips: [
+      'For a zigzag panel the helper turns every second row around: return y % 2 ? y * 8 + 7 - x : y * 8 + x;',
+      'Sixty-four LEDs at full white ask for almost 4 A, four times what the USB port behind the board gives. With setBrightness(20) and a picture that leaves most LEDs dark it stays within that.',
+      'Nothing changes on the LEDs until you call show().',
+    ],
+    example: 'neomatrix',
+  },
+
+  mic: {
+    what: [
+      'A small microphone with an amplifier and a comparator on one board, the kind sold as KY-037 or KY-038.',
+      'AO is a voltage that follows how loud it is: close to 0 V in silence, close to the supply voltage for a loud noise. It is the loudness and not the sound wave itself, so there is nothing to record.',
+      'DO is HIGH while the sound is louder than the threshold, and the LED next to it lights up. On a real module the blue trimmer sets the threshold; here it is a slider in the bar above the bench.',
+      'The other slider sets how loud it is around the module. Hold the mouse on the microphone for a clap.',
+    ],
+    wiring: [
+      ['AO', 'An analog input, for example GPIO34'],
+      ['G', 'GND'],
+      ['+', '3V3'],
+      ['DO', 'Any GPIO'],
+    ],
+    code: `const int SOUND_PIN = 27;     // DO of the module
+
+bool lampOn = false;
+bool wasLoud = false;
+
+void setup() {
+  pinMode(SOUND_PIN, INPUT);
+  pinMode(LED_BUILTIN, OUTPUT);
+}
+
+void loop() {
+  bool loud = digitalRead(SOUND_PIN) == HIGH;
+  if (loud && !wasLoud) {        // a noise has just begun
+    lampOn = !lampOn;
+    digitalWrite(LED_BUILTIN, lampOn);
+  }
+  wasLoud = loud;
+  delay(5);
+}`,
+    tips: [
+      'Power the module from 3V3. On 5 V both outputs reach 5 V, and that is too much for a GPIO.',
+      'A clap is short. A loop that looks at DO only now and then misses it: look often, or use attachInterrupt().',
+      'On a real KY-037 the AO pin carries the sound wave around a resting level, and a sketch measures how far it swings within a few milliseconds. Here AO already is that loudness.',
+    ],
+    example: 'clap',
   },
 
   lcd1602: {
@@ -1240,6 +1495,102 @@ void loop() {
       'Feed the chip from 3V3. At 5 V it wants 3.5 V for a HIGH, which a GPIO does not reach.',
     ],
     example: 'shift',
+  },
+
+  pcf8574: {
+    what: [
+      'An I/O expander: eight more pins for the price of the two wires of the I2C bus. Eight of these chips fit on one bus, each with an address of its own, which makes 64 pins.',
+      'Its pins are not like GPIOs. Written LOW, a pin is pulled to GND and takes up to 25 mA. Written HIGH, it is let go and held up by no more than 100 µA. So an LED goes from VDD through its resistor into the pin, and it lights when the pin is LOW.',
+      'An input is a pin that was written HIGH: a button to GND pulls it down, and a read returns the levels on all eight pins. There is nothing like pinMode() inside the chip.',
+      'INT goes LOW when a pin changes and is let go by the next read. It only ever pulls down, so the GPIO it goes to needs INPUT_PULLUP.',
+    ],
+    wiring: [
+      ['VDD', '3V3'],
+      ['VSS', 'GND'],
+      ['SDA', 'GPIO21'],
+      ['SCL', 'GPIO22'],
+      ['A0, A1, A2', 'GND for address 0x20. Each one on VDD adds 1, 2 or 4'],
+      ['P0 to P7', 'An LED from VDD with its resistor, or a button to GND'],
+      ['INT', 'A GPIO with INPUT_PULLUP, if the sketch wants to be told'],
+    ],
+    code: `#include <Wire.h>
+#include <PCF8574.h>
+
+PCF8574 pcf(0x20);
+
+void setup() {
+  Serial.begin(115200);
+  if (!pcf.begin()) {                 // lets go of all eight pins
+    Serial.println("PCF8574 not found");
+  }
+}
+
+void loop() {
+  // a button from P4 to GND: LOW while it is held down
+  bool pressed = pcf.read(4) == LOW;
+
+  // an LED from VDD through a resistor into P0: LOW lights it
+  pcf.write(0, pressed ? LOW : HIGH);
+  delay(20);
+}`,
+    tips: [
+      'The notch marks the left end. Pin 1 (A0) is below it, pin 16 (VDD) above it. P0 to P3 are on the lower side, P4 to P7 on the upper side, counted from the right.',
+      'An LED from a pin to GND stays dark: a HIGH pin gives 100 µA, which is a glimmer at best. Wire it from VDD into the pin and write LOW to light it.',
+      'A pin that is written LOW always reads LOW. With write8(), keep a 1 in the bit of every pin that has a button on it.',
+      'Without a library the chip is two calls: Wire.beginTransmission(0x20), Wire.write(bits) and Wire.endTransmission() write the port, Wire.requestFrom(0x20, 1) and Wire.read() read it.',
+      'The address pins must not be left open. An open one counts as LOW here; on a real chip the address then changes with the weather.',
+      'A LOW pin takes 25 mA, the whole chip 100 mA. That is an LED with 220 Ω or more on every pin; a motor or a relay needs a transistor.',
+      'The library also has pinMode(), digitalWrite() and digitalRead() with the names P0 to P7, for sketches that were written for the other PCF8574 library.',
+    ],
+    example: 'expander',
+  },
+
+  ads1115: {
+    what: [
+      'An analog-to-digital converter with sixteen bits and four inputs, on the I2C bus. Where analogRead() tells 4096 steps apart and the first and last tenth of a volt not at all, this chip tells 32768 and is straight from one end to the other.',
+      'It measures one input against GND, or two inputs against each other, which takes out what both have in common. An amplifier in front sets the range: from 6.144 V for the largest number down to 0.256 V.',
+      'The range only says what the numbers stand for. No input may leave the supply of the chip: with VDD on 3V3 that is 3.3 V, whatever the gain.',
+    ],
+    wiring: [
+      ['VDD', '3V3'],
+      ['GND', 'GND'],
+      ['SCL', 'GPIO22'],
+      ['SDA', 'GPIO21'],
+      ['ADDR', 'Empty or GND: address 0x48. VDD: 0x49. SDA: 0x4A. SCL: 0x4B'],
+      ['ALRT', 'Empty'],
+      ['A0 to A3', 'The voltages to measure, between GND and VDD'],
+    ],
+    code: `#include <Wire.h>
+#include <Adafruit_ADS1X15.h>
+
+Adafruit_ADS1115 ads;
+
+void setup() {
+  Serial.begin(115200);
+  if (!ads.begin()) {
+    Serial.println("ADS1115 not found");
+    while (true) { delay(1000); }
+  }
+  ads.setGain(GAIN_ONE);              // up to 4.096 V, 0.125 mV a step
+}
+
+void loop() {
+  int16_t counts = ads.readADC_SingleEnded(0);
+  Serial.print(counts);
+  Serial.print("   ");
+  Serial.print(ads.computeVolts(counts), 4);
+  Serial.println(" V");
+  delay(500);
+}`,
+    tips: [
+      'One step is the range divided by 32768: 0.1875 mV with GAIN_TWOTHIRDS, which the library starts with, 0.125 mV with GAIN_ONE, 0.0625 mV with GAIN_TWO.',
+      'Half of the sixteen bits are for negative voltages. Against GND there are none, so such a reading goes from 0 to 32767; two inputs against each other use both halves.',
+      'A reading is one conversion and takes 8 ms at the 128 a second the library starts with. setDataRate(RATE_ADS1115_860SPS) makes that 1.2 ms.',
+      'To measure more than the supply, divide the voltage down with two resistors first. An input above VDD reads wrong and, on a real chip, feeds current into it.',
+      'An input with nothing on it reads about zero here. A real one drifts to wherever its last reading left it.',
+      'The comparator of the chip and its ALRT pin are not simulated.',
+    ],
+    example: 'adc16',
   },
 
   max7219: {
@@ -1886,6 +2237,17 @@ void loop() {
     ],
     example: 'radio',
   },
+  note: {
+    what: [
+      'Paper with writing on it. It has no pins, carries no current and the simulator never looks at it.',
+      'It is kept with the bench: in a saved bench, in a share link, in a copy and in a picture.',
+    ],
+    tips: [
+      'A double click on the note leads to the text box above. It takes up to 600 characters in 16 lines.',
+      'The type gets smaller as the text gets longer. What does not fit even then ends in an ellipsis: a larger size shows more.',
+      'The paper lies flat on the bench, under the parts and the wires.',
+    ],
+  },
   router: {
     what: [
       'A WiFi router with its own power supply: it needs no wires. Boards join its network with WiFi.begin(name, password), get an address from it, and reach each other through it.',
@@ -1898,6 +2260,7 @@ void loop() {
       ['Band', '2.4 GHz, 5 GHz or both. Only the ESP32-C5 hears 5 GHz'],
       ['Channel', '1 to 13 on 2.4 GHz. Neighbouring channels overlap; 1, 6 and 11 do not'],
       ['Addresses', '192.168.1.1 for the first router, 192.168.2.1 for the second. Boards get 192.168.1.100 and up'],
+      ['Uplink', 'On: the router has a way out, to a time server and an MQTT broker. Off: its network ends at the bench'],
     ],
     code: `#include <WiFi.h>
 
@@ -1927,9 +2290,75 @@ void loop() {
       'Switched off, it simply falls silent. A board notices after six seconds without a beacon and reports WL_CONNECTION_LOST.',
       'The router knows the boards by their host name, so http://esp32-A1B2C4/ works in the Network tab, and WiFi.hostByName() in a sketch.',
       'Two routers on the same channel share the air: each waits while the other sends. On neighbouring channels they disturb each other instead.',
-      'There is no internet behind it. Addresses outside the bench do not answer.',
+      'With the uplink on, two things answer behind it under any host name: a time server (NTP, UDP port 123) and an MQTT broker (TCP port 1883). Nothing leaves the page; there are no web sites out there, and every other port refuses.',
+      'With the uplink off the router still joins its boards to each other, and names that are not a board are not found.',
     ],
     example: 'wifi',
+  },
+
+  gps: {
+    what: [
+      'A GPS receiver, the u-blox NEO-6M, on a small board with its ceramic antenna on a short cable. It listens to the satellites and works out where it is, how high, how fast it moves and what time it is.',
+      'It needs no commands. Once a second it sends a few lines of text out of its TX pin at 9600 baud, the NMEA sentences, and a sketch reads them on a serial port. The TinyGPS++ library picks the numbers out of them.',
+      'After power-up it takes a moment to find the satellites. Until then, and whenever it cannot see the sky, its sentences are empty where the position would be. Where it is, how high and how fast it moves is set in the bar above the bench.',
+    ],
+    wiring: [
+      ['VCC', '3V3'],
+      ['GND', 'GND'],
+      ['TX', 'GPIO16 (RX2)'],
+      ['RX', 'not needed'],
+    ],
+    code: `#include <TinyGPS++.h>
+
+TinyGPSPlus gps;
+
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(9600, SERIAL_8N1, 16, 17);
+}
+
+void loop() {
+  while (Serial2.available() > 0) {
+    gps.encode(Serial2.read());
+  }
+  if (gps.location.isUpdated()) {
+    Serial.print(gps.location.lat(), 6);
+    Serial.print(", ");
+    Serial.println(gps.location.lng(), 6);
+  }
+}`,
+    tips: [
+      'TX of the module goes to the RX pin of the board: what one sends, the other receives. TX to TX is the most common mistake, and then nothing arrives.',
+      'The light on the module flashes once a second as soon as it has a fix, and stays dark before.',
+      'Call gps.encode() all the time. A delay() of a second in loop() lets the serial buffer run over, and half-read sentences fail their checksum.',
+      'isValid() stays true after the fix is lost. gps.location.age() tells how many milliseconds ago the last position came in.',
+      'The time is UTC. It is there from the first fix on and stays when the fix is lost.',
+      'With a speed above zero the receiver travels: the position moves on in the direction of the heading, starting from the latitude and longitude that were typed in.',
+      'To see the sentences themselves, print what Serial2.read() returns instead of handing it to the library. Each starts with $ and ends with * and a checksum.',
+    ],
+    example: 'gps',
+  },
+
+  meter: {
+    what: [
+      'A multimeter with two test leads. It shows what is between its two probes: a voltage, a current or a resistance, as the dial says. Click the dial, or use the list in the bar above the bench, to change it.',
+      'V, volts: put the probes on the two points, next to the part, as a second path. The meter has ten megohms between its probes and changes next to nothing.',
+      'A, amps: the current has to run through the meter. Take out a wire and put the meter in its place, red probe towards the supply. Its shunt has a tenth of an ohm.',
+      'Ω, ohms: for a part that is connected to nothing else. The meter sends a small current of its own through it, at most a milliampere from one volt.',
+    ],
+    wiring: [
+      ['Red probe', 'the point nearer to the supply'],
+      ['Black probe (COM)', 'the point nearer to GND'],
+    ],
+    tips: [
+      'The probes take wires like any pin, and they fit into the holes of a breadboard.',
+      'Set to amps, the meter is almost a piece of wire. Across a supply or across a part that is a short circuit, and the Problems tab says so.',
+      'A pin with PWM switches faster than the display can follow, so the meter shows the average: 1.65 V for 3.3 V at half duty.',
+      'A minus sign means the probes are the other way round: the black one is on the higher voltage, or the current enters at the black one.',
+      'Resistance inside a circuit that has power is not the resistance of the part: whatever else feeds the two points is measured along with it. OL, over limit, means more than 60 MΩ, which is what open probes show.',
+      'With one volt the meter does not open an LED: it reads OL in both directions. A diode opens in one direction and reads as a kilohm or two.',
+      'While the bench is stopped nothing has power, and the display shows dashes.',
+    ],
   },
 };
 

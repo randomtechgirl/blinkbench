@@ -23,21 +23,25 @@ the bench falls back to a flat drawing, and the 3D button tells you what is wron
 ## What you can do
 
 The page opens with an LED on a breadboard, wired up and blinking. Change it, or start from
-one of the 62 examples in the Examples tab, from blinking the on-board LED up to a web page
+one of the 80 examples in the Examples tab, from blinking the on-board LED up to a web page
 served by the board and two boards that talk over a wire, over WiFi or with ESP-NOW. Clicking
 an example puts its parts and wiring on the bench and its sketch in the editor. The examples
-are sorted into nine groups that fold open one at a time, and the field above them finds
+are sorted into ten groups that fold open one at a time, and the field above them finds
 an example by a word of its title or by a part it uses. "New empty bench" at the top of that tab leaves only the board.
 
 Parts on the shelf:
 
 - breadboard, LED, RGB LED, resistor, ceramic and electrolytic capacitor
+- a paper note for a few lines of your own text next to a circuit
 - push button, slide switch, potentiometer, rotary encoder, touch pad, joystick module,
   4×4 membrane keypad, IR receiver with a remote control to press, IR LED to send with
 - photoresistor, DHT22, HC-SR04 ultrasonic sensor, PIR motion sensor
+- NTC thermistor, capacitive soil moisture sensor, reed switch with its magnet, tilt switch,
+  sound sensor module to clap at, NEO-6M GPS receiver on a serial port
 - MPU6050 gyro and accelerometer, BME280 weather sensor, DS3231 real-time clock with coin cell
 - DS18B20 thermometer on a 1-Wire bus, RC522 RFID reader with a card and a key fob
-- piezo buzzer, SG90 servo, NeoPixel ring, DC motor, 28BYJ-48 stepper motor with ULN2003 driver board
+- piezo buzzer, SG90 servo, DC motor, 28BYJ-48 stepper motor with ULN2003 driver board
+- NeoPixel ring, WS2812B LED strip and 8×8 WS2812B matrix, which chain from DOUT to DIN
 - 16×2 LCD and 128×64 OLED, both on I2C
 - 7-segment digit (common cathode or anode), 4-digit 7-segment display with a TM1637,
   8×8 LED matrix with a MAX7219
@@ -45,10 +49,33 @@ Parts on the shelf:
 - microSD card module on SPI
 - NPN and PNP transistor, logic-level MOSFET, diode, relay module, battery pack,
   74HC595 shift register, L298N motor driver
+- PCF8574 I/O expander and ADS1115 16-bit ADC on I2C
 - nRF24L01+ radio module, WiFi router
+- a multimeter for volts, amps and ohms, with two probes that take wires like any pin
+
+Press `Shift` twice to search: type a word of a part's name or of what it does (`temp`,
+`display`, `hc-sr04`), choose with the arrow keys, and `Enter` puts the part on the bench.
+A part added this way, or by a click in the shelf, gets a free place on the bench: next to
+the one before, never on top of another part.
+The same list finds the examples (by their title and by the parts they use), the functions
+and library classes of the Reference tab, and what the page can do, such as Compile, Fit,
+Share, Copy and Paste, "Wiring list", "Tidy the code" or "New empty bench": `Enter` loads the example, opens the Reference at that entry or
+does the thing. The Search field above the parts list opens the same search.
+
+`Ctrl+C`, `Ctrl+X` and `Ctrl+V` copy, cut and paste the selected parts together with the
+wires that run between them, also into another tab or another bench. A copied board brings
+its sketch.
+
+The camera button next to Fit saves a picture of the bench as a PNG file, in the 3D view
+and in the flat drawing.
 
 Wires are dragged from pin to pin. You can add up to three bends, move the ends to another pin
 and change the colour. A part whose pins sit on breadboard holes is plugged in, as on a real board.
+
+Click a pin or a breadboard hole, or select a wire, and everything that is joined to it by
+metal is marked: the wires, the breadboard strips and the pins on them, up to the next
+part. The Inspect tab names them ("GND, D1 cathode, breadboard top − rail · 4 wires"). It
+works while nothing runs, so a wire in the wrong row shows before the first Compile.
 
 While a sketch runs, moving dots show where the current goes: along the wires, along the
 breadboard strips between the holes in use, and through every part with two legs, so a loop
@@ -107,8 +134,10 @@ room and waits for the wire beyond that; `Serial.flush()` waits until everything
 Another board on the wire has the characters when they have left the port, not before.
 
 There is a serial monitor (it takes input too), a speed control from 0.1× to 5×, undo and
-redo, and a light and a dark theme. The serial monitor has a baud rate of its own, next to
-Clear. When it is not the number the sketch gives to `Serial.begin()`, rubbish arrives, as
+redo, and a light and a dark theme. Time puts the simulated time in front of every line of
+the monitor, Save writes what it shows into a text file, and the list next to Send chooses
+what ends a line that is sent: a new line, a carriage return, both or nothing. The serial
+monitor has a baud rate of its own, next to Clear. When it is not the number the sketch gives to `Serial.begin()`, rubbish arrives, as
 on a real one, and the Problems tab names the two numbers.
 
 The Sound button lets you hear the bench: the piezo buzzer, the click of a relay, the hum of
@@ -120,6 +149,11 @@ functions of an object after a dot (`Serial.`, `dht.`, `WiFi.`), the pin names o
 the sketch is for, `#include`, `#define` and the other lines that start with `#`, the headers
 after `#include <`, and the variables, functions and struct fields of the sketch itself.
 `Enter` or `Tab` takes the selected entry and `Esc` closes the list.
+
+Rest the mouse on a name, or press `F1` with the caret in it, and a note says what it is: a
+function of the core or of a library with what it takes and does, a constant, a pin of the
+board, or the line where the sketch itself declares it. `F1` once more opens its entry in
+the Reference tab.
 
 Brackets and quotes come in pairs. Typing `(`, `[`, `{`, `"` or `'` adds its partner behind
 the caret, typing the partner steps over it, and `Backspace` between an empty pair removes
@@ -134,7 +168,25 @@ is marked together with the one it belongs to, and the line the caret is in has 
 | `Home`                               | to the first letter of the line, then to its start |
 | `Ctrl+/`                             | comment the lines out, or back in           |
 | `Ctrl+Space`                         | list what fits here                         |
+| `F1`                                 | what the name at the caret is               |
+| `Shift+Alt+F`                        | tidy the file, or the selected lines        |
+| `Ctrl+F`                             | find in the open file, or in all files      |
+| `Enter` or `F3`, with `Shift`        | next match, previous match                  |
+| `Ctrl+H` (`Cmd+Alt+F` on a Mac)      | find and replace                            |
 | `F9`                                 | breakpoint on this line                     |
+| `Shift+F9`                           | a condition for the breakpoint on this line |
+
+Find and replace works on plain text, without regular expressions. It has a switch for
+matching case and one for whole words, and "Replace all" is one step for Undo. In a sketch
+with several files "All files" looks through all of them, and with several boards "All
+boards" through every sketch: the matches are listed by file and line, and a click opens
+the file there. "Replace all" then says how many it replaced in how many files, and the
+Undo button in the bar takes that one step back.
+
+Tidy, at the end of the row of file tabs, sets the indentation by the braces, removes
+spaces at the ends of lines and puts one space after commas and around `=`. It never joins
+or breaks lines and leaves strings, comments and `#` lines alone. It checks that the program
+is the same afterwards, word for word, and leaves the file as it is when it is not.
 
 A sketch can be several files, as in the Arduino IDE: more `.ino` tabs, headers and `.cpp`
 files. See *A sketch in several files*.
@@ -203,6 +255,44 @@ Every board is powered over USB from the same computer, so their grounds are alr
 The Problems tab still notes a signal wire without a ground wire next to it, because on
 separate supplies that wire would be needed.
 
+## Tasks, timers and the flash
+
+**Tasks.** A sketch can start FreeRTOS tasks with `xTaskCreate()` and
+`xTaskCreatePinnedToCore()`; `loop()` is one of them, with priority 1. There are queues,
+binary and counting semaphores, mutexes with priority inheritance, task notifications and
+software timers, each with its `FromISR` form for interrupt handlers. A task that waits, in
+`vTaskDelay()`, in `delay()`, at a queue or inside a library call that takes time, lets the
+others run. A task of higher priority that wakes up runs at once, and tasks of the same
+priority share the time by the millisecond.
+
+The ESP32 and the S3 have two cores, the C3, C5 and C6 one, and that decides who may run:
+an empty `loop()` that spins keeps a task of priority 0 waiting for ever on a C3 and does
+not on an ESP32, where the task has the other core. Mistakes end as they do on the chip. A
+task function that returns crashes the board, and a task that never waits starves the idle
+task until the task watchdog resets the board, when it is pinned to core 0 or the chip has
+one core; elsewhere the Problems tab says which tasks never get a turn. The Inspect tab of
+a board lists its tasks with priority, core and state. A breakpoint inside a task stops the
+board, and stepping stays in that task.
+
+**Hardware timers.** `timerBegin()`, `timerAttachInterrupt()` and `timerAlarm()` work in the
+form of the 3.x core and in the older one with `timerAlarmWrite()` and
+`timerAlarmEnable()`. The handler runs at the time of the alarm, like an interrupt handler.
+The ESP32 and S3 have four timers, the C3, C5 and C6 two.
+
+**The flash.** Every board has flash memory for data, in three forms. `Preferences` keeps
+named values. `EEPROM` is a block of up to 4096 bytes that `EEPROM.begin(size)` fetches and
+`EEPROM.commit()` writes back: what was not committed is gone after a reset, and the
+Problems tab says so. `LittleFS` and `SPIFFS` are a file system of about 1.4 MB in the one
+data partition, with the `File` object the SD card has. A new board is not formatted, as a
+real one: `LittleFS.begin()` fails and `LittleFS.begin(true)` formats. All of it survives a
+reset, deep sleep, Stop and Compile, and it is saved with the bench. The Inspect tab of a
+board shows the first bytes of the EEPROM and the files; it takes files from the computer,
+which is what "upload the data folder" does in the Arduino IDE, and saves or removes them.
+
+Examples: "Two tasks, two LEDs", "A queue from one task to another", "An interrupt wakes a
+task", "A hardware timer keeps the beat", "Settings in the EEPROM" and "A file in the flash
+of the board".
+
 ## WiFi
 
 The radios are simulated frame by frame, and where a part lies on the bench is where its
@@ -234,6 +324,20 @@ antenna is.
   of the boards, UDP, and TCP with its handshake, sequence numbers, windows, retransmissions
   and the closing FIN. `WiFiUDP`, `WiFiClient`, `WiFiServer`, `WebServer` and `HTTPClient`
   sit on that, so a request from one board to another crosses the air as real segments.
+- **Behind the router.** The router has an uplink, which its Uplink switch turns off. A host
+  name with a dot in it (`pool.ntp.org`, `test.mosquitto.org`) gets an address out there, and
+  the router passes the packets on and translates the addresses, with a few milliseconds
+  for the way. Two things answer, both simulated in the page, whatever the name: a time
+  server (NTP on UDP port 123) that has the clock of your computer, and an MQTT broker (TCP
+  port 1883). A sketch reaches the first with `configTime()`, `getLocalTime()`, `time()`,
+  `strftime()` and a time zone as a POSIX text, or with the NTPClient library, and the
+  second with PubSubClient. Both speak their real packets, so a sketch that builds the 48
+  bytes of an NTP request or the bytes of MQTT itself works too. The broker knows retained
+  messages, the wildcards `+` and `#`, the last will, keep-alive and QoS 0 and 1. The MQTT
+  view of the Network tab lists what passes the broker, with its clients and their
+  subscriptions, and publishes a message by hand, so one board is enough to try it. Every
+  other port out there refuses, with a line in the Problems tab. A network that a board
+  opens itself has no uplink.
 - **ESP-NOW.** `esp_now_send()` puts an action frame on the air for the MAC address of the
   other board, which acknowledges it; the send callback reports what happened. Both boards
   have to be on the same channel, as on real hardware.
@@ -251,7 +355,8 @@ antenna is.
   WiFi frames need more repeats; on channel 90 neither notices the other.
 
 Examples: "Connect to WiFi", "A board opens its own WiFi network", "UDP packets between two
-boards", "ESP-NOW from board to board" and "One board asks another over HTTP".
+boards", "ESP-NOW from board to board", "One board asks another over HTTP", "The time from a
+time server", "An LED switched over MQTT" and "A sensor publishes, a second board listens".
 
 ## Seeing what happens over time
 
@@ -338,6 +443,7 @@ the simulated time stops with it.
 | ------------- | ------------------------------------------------ |
 | `F8`          | pause, or run on                                 |
 | `F9`          | set or remove a breakpoint on the cursor's line  |
+| `Shift+F9`    | give that breakpoint a condition                 |
 | `F10`         | run one line                                     |
 | `F11`         | step into a function                             |
 | `Shift+F11`   | run until the function returns                   |
@@ -345,6 +451,23 @@ the simulated time stops with it.
 While the sketch is stopped, buttons to continue and to step appear next to Compile, above
 the editor. The Variables list under the editor shows the global variables all the time and
 the local ones while the sketch is stopped.
+
+A breakpoint can have a condition: right-click the line number, or `Shift`+click it, and
+type an expression in the language of the sketch, such as `i == 5` or
+`reading > 3000 && !sent`. The sketch stops there only when it is true, and "from hit"
+makes it wait for the n-th time. A condition that cannot be worked out, because of a name
+that does not exist at that line, stops the sketch and says why instead of never stopping.
+
+Watch, at the top of the Variables list, takes expressions of the same kind and shows their
+values: while the sketch is stopped, and while it runs when they use global variables only.
+Conditions and watches read values and change nothing, so they cannot assign or call a
+function of the sketch.
+
+In a sketch with tasks the bar names the task the sketch stopped in, and a list shows every
+task with its state and the line it is at; a click on one shows that line.
+
+Breakpoints stay on their line when lines are added or removed above them, and they are
+saved with the bench together with their conditions and the watch list.
 
 ## Firmware in place of a sketch
 
@@ -395,7 +518,12 @@ again with the new file.
   the DS3231 and the BME280, which have their registers, and none to the two I2C displays.
   The libraries of these three sensors and of the touch display are for sketches so far
   and are not in the SDK: firmware reads the sensors with `Wire`, register by register,
-  and has no touch display. The same goes for Keypad, TM1637Display, Stepper, AccelStepper, OneWire,
+  and has no touch display. The PCF8574 and the ADS1115 are read with `Wire` in the same
+  way, and the sentences of the GPS receiver arrive on a serial port, where firmware has
+  to take them apart itself: PCF8574, Adafruit_ADS1X15 and TinyGPS++ are not in the SDK.
+  Neither are the FreeRTOS functions, the hardware timers, EEPROM, LittleFS, SPIFFS, the
+  clock functions, NTPClient and PubSubClient: those exist for sketches only
+  either. The same goes for Keypad, TM1637Display, Stepper, AccelStepper, OneWire,
   DallasTemperature, SD, LedControl, IRremote and MFRC522: firmware can scan a keypad, light
   a 7-segment digit, step a stepper motor, clock bits into a 74HC595 or a MAX7219, time the
   pulses of an IR receiver, flash an IR LED with a 38 kHz PWM and switch an L298N through
@@ -450,6 +578,9 @@ What the SDK declares:
 | `R`                                  | rotate the selected part by 90°         |
 | `F`                                  | fit everything into view                |
 | `Del`                                | remove the selection                    |
+| `Ctrl+C`, `Ctrl+X`, `Ctrl+V`         | copy, cut, paste the selected parts     |
+| `Ctrl+D`                             | duplicate the selection                 |
+| `Shift` `Shift`                      | search parts, examples, functions, actions |
 | `Ctrl+Enter`                         | compile and run the sketch              |
 | `Ctrl+Space`                         | in the editor: list what fits here      |
 
@@ -465,6 +596,19 @@ it, and in local storage as well. Chrome keeps no cookies for a page opened from
 and a cookie is too small for a long sketch anyway, so local storage does most of the work.
 Firmware files are kept in IndexedDB; the saved bench names them.
 
+What the boards hold in their flash is saved with the bench: the values of Preferences, the
+committed EEPROM, and the files of LittleFS or SPIFFS as long as the files of all boards
+stay below 256 KB together. Share and the saved benches carry the same. An example and a
+new board start with an empty flash.
+
+The Benches button keeps more than one bench. Its dialog saves the bench under a name, and
+lists the saved ones to open, rename or delete. A bench that was saved under a name or
+opened from the list goes on saving itself into that entry after every change, and its name
+stands in the top bar. Opening an example, a share link or an import never overwrites a
+saved bench: the bench on the bench is then one without a name again. Saved benches live in
+local storage only, in this browser; Share takes one to another browser or computer. With
+the same bench open in two tabs, the tab that saves last wins.
+
 ## Sharing
 
 Share gives you the bench with its wiring and sketches, all their files included, in three
@@ -478,10 +622,15 @@ Firmware files are not part of any of the three: pass the `.wasm` file on next t
 ## Downloading the sketches
 
 Download saves the sketch files of the boards as one `.zip` archive. Its dialog lists the
-boards with their files; untick a board and its files are left out. Every board gets a
+boards with their files; untick a board and its files are left out. The archive also gets
+`wiring.txt`, for building the circuit for real: the parts with their values and how many
+of each, and what is joined to what, with the breadboard taken out of the way ("ESP1 GPIO4
+-- R1 lead 1, yellow wire"). The dialog shows both lists, copies them and saves them as a
+text file on their own. Every board gets a
 folder of its own, and the sketch itself is named after the folder, `ESP1/ESP1.ino`, which
 is how the Arduino IDE wants a sketch folder. The other files keep their names. The archive
-holds sketches only, not the bench or a firmware file: Share is for the bench.
+holds the sketches and the wiring list, not the bench or a firmware file: Share is for the
+bench.
 
 ## How it works, briefly
 
@@ -532,18 +681,26 @@ js/wifi.js         the WiFi radios and the 802.11 frames
 js/nrf24.js        the nRF24L01+ transceiver and its packets
 js/ip.js           ARP, DHCP, DNS, UDP and TCP
 js/devices.js      what has a radio: board, router, the computer of the Network tab
+js/inet.js         what is behind the router: the time server and the MQTT broker
 js/netlib.js       the WiFi libraries a sketch uses, ESP-NOW, structs as bytes
+js/rtos.js         FreeRTOS for sketches: the scheduler, queues, semaphores, and the hardware timers
+js/flash.js        the flash of a board: EEPROM, LittleFS and SPIFFS
+js/timelib.js      the clock of the chip, SNTP, NTPClient and PubSubClient
 js/firmware.js     runs a firmware file (.wasm) on a board in place of a sketch; keeps the files
 js/trace.js        records what the pins and the serial port did
 js/scope.js        the Scope and Plotter tabs
-js/net.js          the Network tab: browser, packet list, air
+js/net.js          the Network tab: browser, packet list, air, MQTT
 js/workbench.js    the bench: selecting, dragging, wiring
 js/art.js          the flat drawings
+js/find.js         the search: which parts, examples, functions and actions fit the words typed
 js/bench3d.js      the 3D scene
 js/models3d.js     the 3D models of the parts
-js/examples.js     the 62 examples: their circuits and sketches
-js/storage.js      saving to cookie and local storage, share links
+js/examples.js     the 80 examples: their circuits and sketches
+js/storage.js      saving to cookie and local storage, the saved benches, share links
 js/zip.js          the .zip archive that Download saves
+js/wiring.js       the wiring list and the parts list of a bench
+js/format.js       Tidy: indentation and spaces of a sketch, with a check that nothing else changed
+js/debug.js        the expressions of conditional breakpoints and of the watch list
 js/vendor/         three.js
 sdk/               headers, sources and build files for firmware; not used by the page itself
 ```
@@ -569,8 +726,9 @@ This is a simulator, not an emulator.
   runs when it is built for the page with the SDK (see *Firmware in place of a sketch*), and
   then against the simulated libraries, not against registers.
 - In a sketch only the built-in subset of the language is understood:
-  plain structs work (with `sizeof`, `memcpy` and `->`), but there are no classes of your
-  own, no pointer arithmetic and no templates. The compiler says so in plain words when it
+  plain structs work (with `sizeof`, `memcpy` and `->`), and a pointer can stand for a
+  variable, a struct or an array and be read through with `*`, but there are no classes of
+  your own, no pointer arithmetic and no templates. The compiler says so in plain words when it
   meets one of these. Several files do not change that: a header cannot hold a class, and a
   sketch is a flat list of files without folders such as `src/`. Firmware is compiled by a
   real compiler and has all of C++17 except exceptions.
@@ -580,8 +738,11 @@ This is a simulator, not an emulator.
   Adafruit_ILI9341, XPT2046_Touchscreen, Adafruit_MPU6050, Adafruit_BME280, RTClib
   (`RTC_DS3231` and `DateTime`, without `TimeSpan`), Keypad, TM1637Display, Stepper,
   AccelStepper, OneWire, DallasTemperature, SD, LedControl, IRremote (`IrReceiver` and
-  `IrSender`, and the older `IRrecv` with `decode_results` and `IRsend`) and MFRC522. Deep sleep
-  works with the timer and with one wake-up pin (`ext0`).
+  `IrSender`, and the older `IRrecv` with `decode_results` and `IRsend`), MFRC522, PCF8574,
+  Adafruit_ADS1X15 (`Adafruit_ADS1115`), TinyGPS++ (without `TinyGPSCustom`), EEPROM,
+  LittleFS, SPIFFS, NTPClient and PubSubClient, next to the FreeRTOS functions, the hardware
+  timers and the clock functions of the core. Deep sleep works with the timer and with one
+  wake-up pin (`ext0`).
 - The keypad and the 7-segment digit are plain circuits: the Keypad library really scans
   the pins, and a sketch can do the same by hand. The stepper motor follows the four coil
   pins, whoever switches them, and loses steps when they change too fast. The other new
@@ -616,6 +777,24 @@ This is a simulator, not an emulator.
   real tag, a sector with broken access bits is locked for good, and what a sketch writes
   is saved with the bench. The encryption itself is not modelled, there is one tag on a
   reader at a time, and there are no Ultralight or NTAG tags.
+- The LED strip and the LED matrix are driven at the level of Adafruit_NeoPixel, like the
+  ring, not as timed bits. In a chain DOUT carries the data only: every link needs its own
+  5 V and GND wires, and LEDs further down than the sketch sends data for go dark instead
+  of keeping their last colour. The strip has one length, whatever its number of LEDs.
+- The sound sensor gives the loudness as a level on AO, not the waveform, and DO switches
+  at the threshold without hysteresis. The thermistor follows the plain B equation without
+  self-heating or tolerance. The soil sensor is a level set by a slider. The magnet of the
+  reed switch is near or away, and the tilt switch upright or tipped over: no distance, no
+  angle, and turning the part on the bench does not tip it.
+- Of the PCF8574 the A variant with its other addresses (0x38 to 0x3F) is left out. Of the
+  ADS1115 the comparator and the ALRT pin are left out; its thresholds are stored only.
+  An input sees the average of a PWM signal, and an open one reads about 0.
+- The GPS receiver sends RMC, VTG, GGA, GSA and GLL once a second at 9600 baud and takes
+  no commands: no `$GPGSV`, no UBX, no other rate, no PPS pin, always eight satellites. It
+  has its first fix after three seconds instead of half a minute, and no backup battery.
+- The multimeter measures DC: volts, amps and ohms with ranges it picks itself, and the
+  average of a PWM signal. No AC, no diode test, no capacitance, no frequency, and no fuse
+  to blow in the amps range.
 - The L298N is two switches to the motor supply that lose about a volt each. With PWM on
   its pins the outputs switch with the pin. The solver has no inductors. A motor is the one
   exception, and only by its result: with a diode across it, or at an L298N, its current is
@@ -623,10 +802,23 @@ This is a simulator, not an emulator.
   without a diode sees the full current in the on part of each cycle.
 - Checked in Chromium and in WebKit, the engine of Safari, in both views, and in Firefox in
   the flat view, with a mouse, and with touch input as Chromium emulates it. Not checked:
-  the 3D view in Firefox, and a phone or tablet in the hand.
-- The WiFi stops at the edge of the bench. Nothing leaves the page: there is no internet
-  behind the router, so no NTP, no MQTT broker and no HTTPS, and no Bluetooth, Zigbee or
-  Thread. The radio is modelled per frame, not per symbol: whether a frame arrives follows
+  the 3D view in Firefox, and a phone or tablet in the hand. The search, find and replace,
+  copy and paste, the saved benches, the picture of the bench and the parts that came with
+  them (LED strip and matrix, the I2C expander and ADC, GPS, multimeter and the small
+  sensors) were checked in Chromium only, and so were the tasks, the hardware timers, the
+  flash, the time server and MQTT, the notes, the marking of what is joined, the wiring
+  list, the additions to the serial monitor, the hover notes, Tidy, find in all files,
+  conditional breakpoints and the watch list.
+- Nothing leaves the page. Behind the router there is a time server and an MQTT broker and
+  nothing else: no web site to fetch, no other port, no ping, and no TLS, so no HTTPS, no
+  `WiFiClientSecure` and no MQTT on port 8883. There is one broker and one clock whatever
+  the host name, and the broker is empty at every run. It speaks MQTT 3.1.1 without MQTT 5,
+  user accounts (any name and password is taken), `$SYS` topics or WebSockets, and it hands
+  QoS 2 on as QoS 1. PubSubClient publishes with QoS 0 only, as the real library does; other
+  MQTT libraries are not bundled. The time server has the clock of the computer, without
+  leap seconds, and the clock of a chip does not drift. A time zone is a POSIX text, not a
+  name such as "Europe/Berlin", and `strftime()` writes English. There is no Bluetooth,
+  Zigbee or Thread. The radio is modelled per frame, not per symbol: whether a frame arrives follows
   from signal, noise and interference through a loss curve, not from a demodulator. The
   bench is open air with no walls, WPA2 checks the password with a real four-message
   handshake but does not encrypt the bytes, and frames are neither aggregated nor split.
@@ -642,13 +834,30 @@ This is a simulator, not an emulator.
   microseconds, so a pulse shorter than that can be missed by the board that listens. No
   board can be an I2C device for another.
 - The boards differ in their pins, their pin names, their LED and their WiFi bands. The
-  chips are not emulated beyond that: a sketch runs the same way on one core or two, and
-  waking from deep sleep by a pin only works on the two chips that have `ext0` (ESP32, S3).
+  chips are not emulated beyond that, and waking from deep sleep by a pin only works on the two chips that have `ext0` (ESP32, S3).
 - The ESP32-S3-DevKitC-1 is modelled as board revision v1.0, with the RGB LED on GPIO48 as
   the Arduino core expects. Revision v1.1 has it on GPIO38. Scripts in a page that the sketch serves are not
   run, and its images are left out.
-- There are no hardware timers (`hw_timer_t`); use Ticker. The debugger does not stop inside
-  an interrupt handler or a Ticker function.
+- Tasks share the one clock of their board. The cores decide which tasks may run, and those
+  take turns in slices of a millisecond, so two tasks that are busy at the same moment each
+  run at half speed and a wait that follows can begin up to a millisecond late. Stacks and
+  the heap are not counted: a stack that is too small overflows on the chip and does no harm
+  here, and `xTaskCreate()` never fails for want of memory. The functions of a software
+  timer, of a Ticker and of a WiFi event run in one go, and a call in them that would wait
+  returns at once. There are no event groups, stream or message buffers, queue sets,
+  `…Static` forms, `esp_timer` or light sleep. The idle watchdog watches the tasks a sketch
+  made, not a `loop()` that spins, and its crash stops the sketch instead of restarting it
+  over and over. A hardware timer counts up only, and an alarm faster than every 20 µs is
+  slowed to that.
+- The flash is a list of files and a block of bytes, not pages that wear: no real LittleFS
+  or SPIFFS structures, so the room a file takes is an estimate, one partition size on every
+  board, no other partition table and no FAT. A file opened with "w" loses its old contents
+  at once, not when it is closed. A `double` stored with `EEPROM.put()` takes four bytes, as
+  everywhere in a sketch here. Undo does not bring back the flash of a board that was
+  removed.
+- The debugger does not stop inside an interrupt handler, a timer alarm or a Ticker
+  function. "Step out" of the function of a task runs on, because that function never
+  returns.
 - The circuit solver works out one moment at a time. Capacitors charge and discharge between
   those moments, but there are no inductors, and a capacitor sees a PWM pin as its average voltage
   (no ripple). The supply gives way under a load that lasts, but it has no short dips for a

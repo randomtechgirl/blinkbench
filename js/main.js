@@ -18,7 +18,7 @@ const { BOARDS } = BRD;
 const { BenchAudio } = PG.audio;
 const { Scope, Plotter } = PG.scope;
 const { NetPanel } = PG.net;
-const { esc, renderExamples, renderExampleItems, renderCard, fileSize, renderReference, bindReference, pinoutTable, renderInspectEmpty, renderInspectPart, renderInspectLive, renderInspectPin, renderPinLive, renderInspectWire, renderWireLive, pinInfo } = PG.panels;
+const { esc, renderExamples, renderExampleItems, renderCard, renderFlash, fileSize, renderReference, bindReference, pinoutTable, renderInspectEmpty, renderInspectPart, renderInspectLive, renderInspectPin, renderPinLive, renderInspectWire, renderWireLive, pinInfo } = PG.panels;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -32,6 +32,8 @@ const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 // files are headers, .cpp and .c files and more .ino tabs, as in the Arduino IDE.
 const MAIN_FILE = PG.compiler.MAIN_FILE;
 const FILE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,39}\.(ino|h|hpp|cpp|c)$/;
+// the debugger: how many expressions a watch list holds, how long one may be, and the latest hit a breakpoint can wait for
+const WATCH_MOST = 20, WATCH_LENGTH = 200, HITS_MOST = 1000000;
 const MAX_FILES = 24;
 const oneFile = (code) => [{ name: MAIN_FILE, code }];
 const copyFiles = (files) => files.map((f) => ({ name: f.name, code: f.code }));
@@ -73,6 +75,11 @@ function start(hot, stored, kept) {
   let history = [];
   let hIndex = -1;
   let saveTimer = 0;
+  // The bench can be one of those saved under a name (storage.js). Then every change is
+  // saved into that one as well.
+  let benchId = null;                            // the saved bench that is on the bench, or null
+  let benchFrom = null;                          // the one that was on it before the last project came
+  let benchNext = null;                          // set just before a saved bench is placed: its id
 
   // Every board has a sketch of its own, made of one file or several. One file of the
   // current board is in the editor; `sketches` holds all the others, and that one too
@@ -80,6 +87,8 @@ function start(hot, stored, kept) {
   const sketches = new Map();                    // board id -> the files of its sketch, [{ name, code }]
   const shownFile = new Map();                   // board id -> the name of its file that the editor shows
   const breakSets = new Map();                   // board id -> Map(file name -> Set of lines with a breakpoint)
+  const breakInfo = new Map();                   // board id -> Map(file name -> Map(line -> { cond, hits })), for the breakpoints that do not stop every time
+  const watchLists = new Map();                  // board id -> the expressions of its watch list, as they were typed
   const fileScroll = new Map();                  // board id + '/' + file name -> how far the editor was scrolled
   let curId = 'esp';                             // the board whose sketch is in the editor
 
@@ -95,14 +104,19 @@ function start(hot, stored, kept) {
   const serialOut = $('#serial-out');
   let serialPending = [];
   let serialChars = 0;
-  const serialLogs = new Map();                  // board id -> { chunks: [[text, kind]], chars }
+  // board id -> { chunks: [[text, kind]], chars, total, fresh, stamps: [[offset, time]], s0 }
+  // total counts every character the board ever sent; a stamp is where a line began in
+  // that count and the simulated time it began at
+  const serialLogs = new Map();
+  let serialTimes = false;                       // the time in front of every line of the monitor
   let monitorBaud = 115200;                      // the speed the serial monitor listens at
   const rubbish = new Map();                     // board id, or board id + '/in' -> where in the rubbish that line is: { acc, h }
 
   const sim = new Simulator({
     serial(text, kind, chip) {
       text = heard(text, kind, chip);
-      if (text) serialPending.push([text, kind, chip ? chip.id : curId]);
+      // the time on the clock of the board that sent it, which runs ahead of the bench within a frame
+      if (text) serialPending.push([text, kind, chip ? chip.id : curId, chip && chip.rt ? Math.max(0, chip.t0 + chip.rt.t) : sim.now]);
     },
     state() { stateChanged = true; },
   });
@@ -127,6 +141,7 @@ function start(hot, stored, kept) {
     onHover: (info, e) => showTip(info, e),
     onProps: (part) => syncCtxValues(part),
     onWiring: () => updateHint(),
+    onOpen: (part) => { if (DEFS[part.type].note) editNote(part); },
     // a new board starts with a sketch of its own; a copy of a board takes the sketch along
     onAdd: (part, from) => {
       if (!isBoardPart(part)) return;
@@ -135,6 +150,7 @@ function start(hot, stored, kept) {
       fwErrors.delete(part.id);
       if (from && fwInfo.has(from.id)) fwInfo.set(part.id, { ...fwInfo.get(from.id) }); else fwInfo.delete(part.id);
       breakSets.delete(part.id);
+      watchLists.delete(part.id);
       serialLogs.delete(part.id);
     },
     onNote: (text) => toast(text),
@@ -271,16 +287,38 @@ function start(hot, stored, kept) {
   load3D();
 
   const editor = new Editor($('#editor'), {
-    onChange: () => {
+    onChange: (text, was) => {
+      followLines(was, text);
       clearTimeout(liveCheck);
       liveCheck = setTimeout(checkCode, 350);
       updateCodeStatus();
       scheduleSave();
     },
     onGutter: (line) => toggleBreak(line),
+    onGutterMore: (line) => openBreakBox(line),
     getBoard: () => { const chip = cur(); return chip ? chip.board : undefined; },
     // the other files of the sketch: their names are offered too, and the headers after #include "
     getFiles: () => (sketches.get(curId) || []).filter((f) => f.name !== shownFile.get(curId)),
+    // what the find bar looks through when it is set to all files: the files of this sketch,
+    // or of every board that runs a sketch. The text of the open file is the editor's own.
+    files: {
+      list: (scope) => boards().filter((b) => (scope === 'bench' || b.id === curId) && !usesFirmware(b.id)).flatMap((b) => (sketches.get(b.id) || []).map((f) => (
+        { board: b.id, label: wb.labels[b.id] || 'ESP', name: f.name, code: f.code, here: b.id === curId && f.name === shownFile.get(curId) }))),
+      open: (id, name) => { if (id !== curId) setCurrent(id); return id === curId && showFile(name); },
+      write: (id, name, code) => {
+        const file = (sketches.get(id) || []).find((f) => f.name === name);
+        if (!file || usesFirmware(id) || (id === curId && name === shownFile.get(curId))) return false;
+        file.code = code;
+        clearTimeout(liveCheck);
+        liveCheck = setTimeout(checkCode, 350);
+        updateCodeStatus();
+        scheduleSave();
+        return true;
+      },
+    },
+    // a method the Reference lists under another name is shown at its class
+    onReference: (id) => { showReference(id); if (id.includes('.') && !$$('[data-api]', $('#pane-reference')).some((x) => x.dataset.api === id)) showReference(id.split('.')[0]); },
+    say: (text) => toast(text),
   });
 
   /* ---------------------------------------------------------------- */
@@ -308,7 +346,22 @@ function start(hot, stored, kept) {
     return byFile.get(name);
   }
   // All breakpoints of a board, the way the simulator takes them: [[file name, line]]
-  const breakList = (id) => [...(breakSets.get(id) || [])].flatMap(([name, lines]) => [...lines].map((line) => [name, line]));
+  // [file name, line] for every breakpoint of a board, and { cond, hits } as a third entry
+  // where it has a condition. What is kept about a breakpoint that is gone goes here.
+  function breakList(id) {
+    const info = breakInfo.get(id);
+    if (info) {
+      for (const [name, byLine] of [...info]) {
+        const lines = breakSets.has(id) ? breakSets.get(id).get(name) : null;
+        for (const line of [...byLine.keys()]) if (!lines || !lines.has(line)) byLine.delete(line);
+        if (!byLine.size) info.delete(name);
+      }
+    }
+    return [...(breakSets.get(id) || [])].flatMap(([name, lines]) => [...lines].map((line) => {
+      const more = info && info.has(name) ? info.get(name).get(line) : null;
+      return more ? [name, line, more] : [name, line];
+    }));
+  }
   // The sketches of the boards on the bench: { board id: files }, as a copy
   function allCodes() {
     flush();
@@ -331,7 +384,28 @@ function start(hot, stored, kept) {
 
   function scheduleSave() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => storage.save(exportProject()), 500);
+    saveTimer = setTimeout(saveNow, 500);
+  }
+
+  // Saves the bench at once. Before another project comes onto the bench this makes sure
+  // that the last changes still reach the saved bench they belong to.
+  let saveFault = '';                            // what the last save could not do, so that it is said once
+  let savedLocal = false;                        // local storage has taken the bench during this visit
+  function saveNow() {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    storage.save(exportProject(), benchId);
+    const st = storage.state;
+    if (st.local === 'ok') savedLocal = true;
+    // the saved bench was deleted meanwhile, in another tab: the bench goes on without a name
+    if (benchId && st.bench === 'gone') setBench(null);
+    const fault = benchId && st.bench === 'full' ? 'bench' : savedLocal && st.local === 'blocked' ? 'local' : '';
+    if (fault && fault !== saveFault) {
+      toast(fault === 'bench'
+        ? `The storage of this browser is full: the changes to “${benchName(benchId)}” are not saved into it any more. Delete a saved bench you do not need, or keep this one as a file with Share.`
+        : 'This browser has stopped saving the bench: its storage is full or closed to this page. Keep your work as a file with Share.');
+    }
+    saveFault = fault;
   }
 
   function exportProject() {
@@ -351,6 +425,10 @@ function start(hot, stored, kept) {
     if (cards) out.cards = cards;
     const tags = tagsOut();
     if (tags) out.tags = tags;
+    const flash = flashOut();
+    if (flash) out.flash = flash;
+    const debug = debugOut();
+    if (debug) out.debug = debug;
     return out;
   }
 
@@ -399,6 +477,26 @@ function start(hot, stored, kept) {
     }
     cardStamp = cardStampNow();
   }
+  /* ---- what the boards keep in their flash: Preferences, the EEPROM, the files of LittleFS or SPIFFS ---- */
+
+  const chipOf = (part) => (part && BOARDS[part.type] ? sim.chip(part.id) : null);
+  // whether the files are few enough to be saved with the bench, all boards together; the rest always is
+  const flashKept = () => boards().reduce((n, b) => n + (chipOf(b) ? PG.flash.fileBytes(chipOf(b)) : 0), 0) <= CARD_KEEP;
+  // { board id: what flash.js packs } or null
+  function flashOut() {
+    const kept = flashKept(), out = {};
+    for (const b of boards()) {
+      const data = chipOf(b) ? PG.flash.pack(chipOf(b), kept) : null;
+      if (data) out[b.id] = data;
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  // Puts the flash of a project into its boards; a board without any starts erased.
+  function setFlash(flash) {
+    for (const b of boards()) if (chipOf(b)) PG.flash.unpack(chipOf(b), flash && flash[b.id]);
+    cardStamp = cardStampNow();
+  }
+
   /* ---- what is on the RFID tags ---- */
 
   const TAG_KINDS = ['card', 'fob'];
@@ -440,7 +538,8 @@ function start(hot, stored, kept) {
 
   // A sketch that writes to a card or a tag changes the bench without anyone touching it: save now and then.
   const cardStampNow = () => cardParts().map((p) => `${p.id}:${cardFs(p) ? cardFs(p).seq : '-'}`).join(' ')
-    + '|' + tagParts().map((p) => TAG_KINDS.map((k) => { const t = (sim.simOf(p).tags || {})[k]; return t ? t.writes : '-'; }).join('/')).join(' ');
+    + '|' + tagParts().map((p) => TAG_KINDS.map((k) => { const t = (sim.simOf(p).tags || {})[k]; return t ? t.writes : '-'; }).join('/')).join(' ')
+    + '|' + boards().map((b) => (chipOf(b) ? PG.flash.stamp(chipOf(b)) : '-')).join(' ');
   let cardStamp = '';
   let cardTimer = null;
   function watchCards() {
@@ -460,6 +559,7 @@ function start(hot, stored, kept) {
       else if (spec.kind === 'range') { if (Number.isFinite(v)) out[k] = Math.min(spec.max, Math.max(spec.min, v)); }
       else if (spec.kind === 'toggle') { if (typeof v === 'boolean') out[k] = v; }
       else if (spec.kind === 'text') { if (typeof v === 'string') out[k] = v.replace(/[^\x20-\x7e]/g, '').slice(0, spec.max); }
+      else if (spec.kind === 'lines') { if (typeof v === 'string') out[k] = PG.parts.noteText(v); }   // the words of a note
     }
     return out;
   }
@@ -533,6 +633,36 @@ function start(hot, stored, kept) {
       }
     }
     if (Object.keys(tags).length) p.tags = tags; else delete p.tags;
+    // what the boards keep in their flash, for boards only; flash.js knows what it may hold
+    const flash = {};
+    if (p.flash && typeof p.flash === 'object' && !Array.isArray(p.flash)) {
+      let size = 0;
+      for (const [id, data] of Object.entries(p.flash)) {
+        const ok = BOARDS[types.get(id)] ? PG.flash.clean(data, CARD_KEEP * 1.4) : null;
+        if (!ok) continue;
+        flash[id] = ok;
+        if (ok.fs) size += ok.fs.files.reduce((n, e) => n + (e[1] ? e[1].length : 0), 0);
+      }
+      if (size > CARD_KEEP * 1.4) for (const data of Object.values(flash)) if (data.fs) data.fs.files = [];
+    }
+    if (Object.keys(flash).length) p.flash = flash; else delete p.flash;
+    // the breakpoints and watch lists of the boards; the texts are shown as text only
+    const debug = {};
+    if (p.debug && typeof p.debug === 'object' && !Array.isArray(p.debug)) {
+      const short = (t) => (typeof t === 'string' && t.trim() && t.length <= WATCH_LENGTH ? t.trim() : null);
+      for (const [id, d] of Object.entries(p.debug)) {
+        if (!BOARDS[types.get(id)] || !d || typeof d !== 'object') continue;
+        const breaks = (Array.isArray(d.breaks) ? d.breaks : []).slice(0, 200)
+          .filter((b) => Array.isArray(b) && typeof b[0] === 'string' && FILE_NAME.test(b[0]) && Number.isInteger(b[1]) && b[1] >= 1 && b[1] <= 99999)
+          .map(([name, line, cond, hits]) => {
+            const c = short(cond), h = Number.isInteger(hits) && hits > 1 && hits <= HITS_MOST ? hits : 1;
+            return c || h > 1 ? [name, line, c || '', h] : [name, line];
+          });
+        const watches = (Array.isArray(d.watches) ? d.watches : []).map(short).filter(Boolean).slice(0, WATCH_MOST);
+        if (breaks.length || watches.length) debug[id] = { breaks, watches };
+      }
+    }
+    if (Object.keys(debug).length) p.debug = debug; else delete p.debug;
     const wireIds = new Set();
     for (let i = 0; i < p.wires.length; i++) {
       const w = p.wires[i];
@@ -585,7 +715,8 @@ function start(hot, stored, kept) {
     const json = snapshot();
     if (!load && hIndex >= 0 && history[hIndex].json === json) return;
     history = history.slice(0, hIndex + 1);
-    history.push({ json, codes: allCodes(), fw: fwSnapshot(), load });
+    // a step that put another project on the bench knows which saved bench was left and which one came
+    history.push({ json, codes: allCodes(), fw: fwSnapshot(), load, from: load ? benchFrom : null, to: load ? benchId : null });
     if (history.length > 120) history.shift();
     hIndex = history.length - 1;
     updateUndoButtons();
@@ -596,19 +727,21 @@ function start(hot, stored, kept) {
 
   function undo() {
     if (hIndex <= 0) return;
+    if (saveTimer) saveNow();
     const leaving = history[hIndex];
     hIndex--;
     const again = applyBench(history[hIndex].json);
-    if (leaving.load) { setCodes(history[hIndex].codes); setFw(history[hIndex].fw); }
+    if (leaving.load) { setCodes(history[hIndex].codes); setFw(history[hIndex].fw); setBench(leaving.from); }
     afterHistoryMove();
     if (again) { wb.fit(); run(); }
   }
 
   function redo() {
     if (hIndex >= history.length - 1) return;
+    if (saveTimer) saveNow();
     hIndex++;
     const again = applyBench(history[hIndex].json);
-    if (history[hIndex].load) { setCodes(history[hIndex].codes); setFw(history[hIndex].fw); }
+    if (history[hIndex].load) { setCodes(history[hIndex].codes); setFw(history[hIndex].fw); setBench(history[hIndex].to); }
     afterHistoryMove();
     if (again) { wb.fit(); run(); }
   }
@@ -636,7 +769,7 @@ function start(hot, stored, kept) {
 
   // Replaces the sketches of all boards: { board id: files }
   function setCodes(codes) {
-    for (const [id, files] of Object.entries(codes)) { sketches.set(id, copyFiles(files)); breakSets.delete(id); }
+    for (const [id, files] of Object.entries(codes)) { sketches.set(id, copyFiles(files)); breakSets.delete(id); watchLists.delete(id); }
     if (!sketches.has(curId) || !sim.chip(curId)) curId = (sim.chipList[0] || { id: curId }).id;
     showSketch();
     for (const chip of sim.chipList) sim.setBreakpoints(chip, breakList(chip.id));
@@ -700,6 +833,7 @@ function start(hot, stored, kept) {
     }
     if (fileEdit && !fileEdit.rename) html += field('');
     html += `<button class="file-add" id="file-add" title="Add a file to this sketch: a header (.h), a source file (.cpp) or one more tab (.ino)" aria-label="Add a file to this sketch"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg></button>`;
+    html += '<button class="file-tidy" id="file-tidy" title="Tidy the code: indentation and spaces, in the selected lines or the whole file (Shift+Alt+F)">Tidy</button>';
     if (fileTabs._html === html) return;
     fileTabs._html = html;
     fileTabs.innerHTML = html;
@@ -723,7 +857,7 @@ function start(hot, stored, kept) {
     shownFile.set(curId, name);
     editor.value = curFile().code;
     editor.scrollTop = fileScroll.get(curId + '/' + name) || 0;
-    editor.setBreaks(breaksOf(curId, name));
+    markBreaks();
     editor.setStopLine(null);
     editor.setExecLine(null);
     markCheck();
@@ -776,6 +910,8 @@ function start(hot, stored, kept) {
       const file = files.find((f) => f.name === edit.rename);
       const byFile = breakSets.get(curId);
       if (byFile && byFile.has(file.name)) { byFile.set(name, byFile.get(file.name)); byFile.delete(file.name); }
+      const infoByFile = breakInfo.get(curId);
+      if (infoByFile && infoByFile.has(file.name)) { infoByFile.set(name, infoByFile.get(file.name)); infoByFile.delete(file.name); }
       const users = files.filter((f) => f !== file && new RegExp(`#[ \\t]*include[ \\t]*"${file.name.replace(/[.]/g, '\\.')}"`).test(f.code));
       if (shownFile.get(curId) === file.name) shownFile.set(curId, name);
       fileScroll.delete(curId + '/' + file.name);
@@ -823,6 +959,7 @@ function start(hot, stored, kept) {
     if (t.dataset.remove) removeFile(t.dataset.remove);
     else if (t.dataset.file) { if (fileEdit) { fileEdit = null; renderFiles(); } showFile(t.dataset.file); }
     else if (t.id === 'file-add') { fileEdit = { rename: null }; renderFiles(); }
+    else if (t.id === 'file-tidy') editor.formatCode();
   });
   fileTabs.addEventListener('dblclick', (e) => {
     const t = e.target.closest('button[data-file]');
@@ -859,7 +996,7 @@ function start(hot, stored, kept) {
     shownFile.set(curId, file.name);
     editor.value = file.code;
     editor.scrollTop = fileScroll.get(curId + '/' + file.name) || 0;
-    editor.setBreaks(breaksOf(curId, file.name));
+    markBreaks();
     editor.setStopLine(null);
     editor.setExecLine(null);
     renderFiles();
@@ -1154,28 +1291,244 @@ function start(hot, stored, kept) {
   /* Debugger: breakpoints, stepping, variables                       */
   /* ---------------------------------------------------------------- */
 
+  // What the marker of a breakpoint says about when it stops.
+  function breakNote(info) {
+    return `Stops here ${info.cond ? 'when ' + info.cond : ''}${info.cond && info.hits > 1 ? ', ' : ''}${info.hits > 1 ? 'from hit ' + info.hits : ''}`;
+  }
+
+  // Shows the breakpoints of the file in the editor.
+  function markBreaks() {
+    const name = shownFile.get(curId);
+    breakList(curId);        // what is kept about breakpoints that are gone goes first
+    const info = breakInfo.has(curId) ? breakInfo.get(curId).get(name) : null;
+    editor.setBreaks(breaksOf(curId, name), info ? [...info].map(([line, i]) => [line, breakNote(i)]) : []);
+    if (breakBox && (breakBox.id !== curId || breakBox.name !== name)) closeBreakBox();
+  }
+
   function applyBreaks() {
-    editor.setBreaks(breaksOf(curId, shownFile.get(curId)));
+    markBreaks();
     if (cur()) sim.setBreakpoints(cur(), breakList(curId));
   }
 
-  // A click on a line number. The breakpoint lands on the next line that holds a statement.
+  // The condition and the hit of a breakpoint: { cond, hits }, or null for one that stops every time.
+  function setBreakInfo(id, name, line, info) {
+    if (!breakInfo.has(id)) breakInfo.set(id, new Map());
+    const byFile = breakInfo.get(id);
+    if (!byFile.has(name)) byFile.set(name, new Map());
+    if (info) byFile.get(name).set(line, info); else byFile.get(name).delete(line);
+  }
+
+  // Moves the breakpoints of one file of a board: to(line) is the line a breakpoint goes to,
+  // or null when its line is gone. Conditions go with their breakpoints. True when a
+  // breakpoint moved or went.
+  function moveBreaks(id, name, to) {
+    const lines = breakSets.has(id) ? breakSets.get(id).get(name) : null;
+    if (!lines || !lines.size) return false;
+    const info = breakInfo.has(id) ? breakInfo.get(id).get(name) : null;
+    const next = new Set(), nextInfo = new Map();
+    let changed = false;
+    for (const line of [...lines].sort((a, b) => a - b)) {
+      const at = to(line);
+      if (at !== line) changed = true;
+      if (!(at >= 1)) continue;
+      if (info && info.has(line) && !next.has(at)) nextInfo.set(at, info.get(line));
+      next.add(at);
+    }
+    if (!changed) return false;
+    lines.clear();
+    for (const line of next) lines.add(line);
+    if (info) { info.clear(); for (const [line, i] of nextInfo) info.set(line, i); }
+    return true;
+  }
+
+  // Where the lines of a text are after it was changed: a function from a line of `was` to
+  // its line in `text`, or null for a line that is gone. Lines above and below the change
+  // keep their place in the text. Inside it they keep their number while there are as many
+  // lines as before (typing, indenting, tidying); otherwise a line is found again by what
+  // it says, spaces aside, so one that was split or joined is still there.
+  function lineMap(was, text) {
+    const a = was.split('\n'), b = text.split('\n');
+    let head = 0;
+    while (head < a.length && head < b.length && a[head] === b[head]) head++;
+    let tail = 0;
+    while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+    const squeeze = (t) => t.replace(/\s+/g, '');
+    const mid = b.slice(head, b.length - tail).map(squeeze);
+    const same = a.length - head - tail === mid.length;
+    return (line) => {
+      if (line <= head || same) return line;
+      if (line > a.length - tail) return line + b.length - a.length;
+      const at = line - head - 1, want = squeeze(a[line - 1]);
+      let best = -1;
+      if (want) {
+        mid.forEach((m, i) => {
+          if (m && (m.includes(want) || want.startsWith(m)) && (best < 0 || Math.abs(i - at) < Math.abs(best - at))) best = i;
+        });
+      }
+      if (best >= 0) return head + best + 1;
+      return at < mid.length ? line : null;
+    };
+  }
+
+  // The text in the editor has changed: the breakpoints of that file stay with their lines.
+  function followLines(was, text) {
+    if (typeof was !== 'string' || was === text) return;
+    const name = shownFile.get(curId);
+    const lines = breakSets.has(curId) ? breakSets.get(curId).get(name) : null;
+    if (!lines || !lines.size) return;
+    if (moveBreaks(curId, name, lineMap(was, text))) applyBreaks();
+  }
+
+  // The line a breakpoint asked for on `line` lands on: the next one that holds a statement.
+  // null, and a word about it, when there is none.
+  function breakTarget(line) {
+    const name = shownFile.get(curId);
+    if (!codeCheck.ok || !codeCheck.lines) return line;
+    const target = stopLines(name).find((l) => l >= line);
+    if (target !== undefined) return target;
+    toast(codeCheck.files.includes(name) && !stopLines(name).length && name !== MAIN_FILE
+      ? `No statement of ${name} is part of the program, so there is nothing to stop at.`
+      : 'There is no statement on or below this line to stop at.');
+    return null;
+  }
+
+  // A click on a line number.
   function toggleBreak(line) {
     const name = shownFile.get(curId);
-    let target = line;
-    if (codeCheck.ok && codeCheck.lines) {
-      target = stopLines(name).find((l) => l >= line);
-      if (target === undefined) {
-        toast(codeCheck.files.includes(name) && !stopLines(name).length && name !== MAIN_FILE
-          ? `No statement of ${name} is part of the program, so there is nothing to stop at.`
-          : 'There is no statement on or below this line to stop at.');
-        return;
-      }
-    }
+    const target = breakTarget(line);
+    if (target === null) return;
     const breaks = breaksOf(curId, name);
     if (breaks.has(target)) breaks.delete(target); else breaks.add(target);
     applyBreaks();
+    scheduleSave();
     if (breaks.has(target) && curState() === 'stopped') toast(`The sketch will stop at line ${target}. Press Compile.`);
+  }
+
+  /* ---- the condition of a breakpoint: a small field at its line ---- */
+
+  let breakBox = null;        // while the field is open: { el, id, name, line }
+
+  function closeBreakBox() {
+    if (!breakBox) return;
+    breakBox.el.remove();
+    breakBox = null;
+  }
+
+  // Puts the field under its line, or above it where there is no room below.
+  function putBreakBox() {
+    if (!breakBox) return;
+    const gutter = $('#editor .ed-gutter');
+    const ln = gutter.children[breakBox.line - 1];
+    const g = gutter.getBoundingClientRect();
+    const r = ln && ln.classList.contains('ln') ? ln.getBoundingClientRect() : null;
+    // a line that was scrolled out of sight: the field waits at that edge of the editor
+    const top = r ? Math.min(Math.max(r.top, g.top - r.height), g.bottom - r.height) : g.top;
+    const height = r ? r.height : 0;
+    const el = breakBox.el;
+    const below = top + height + 2;
+    el.style.left = Math.max(4, Math.min(g.right + 6, innerWidth - el.offsetWidth - 4)) + 'px';
+    el.style.top = (below + el.offsetHeight > innerHeight - 4 ? Math.max(4, top - el.offsetHeight - 2) : below) + 'px';
+  }
+
+  // Shift+click or a right click on a line number, or Shift+F9 on the line of the caret.
+  function openBreakBox(line) {
+    closeBreakBox();
+    if (!sketches.has(curId) || usesFirmware(curId)) return;
+    const name = shownFile.get(curId);
+    const target = breakTarget(line);
+    if (target === null) return;
+    const byLine = breakInfo.has(curId) ? breakInfo.get(curId).get(name) : null;
+    const info = (breaksOf(curId, name).has(target) && byLine && byLine.get(target)) || { cond: '', hits: 1 };
+    const el = document.createElement('form');
+    el.className = 'bp-box';
+    el.noValidate = true;
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-label', `Breakpoint on line ${target}`);
+    el.innerHTML = `<label class="bp-when"><span>Stop on line ${target} when</span><input type="text" name="cond" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="${WATCH_LENGTH}" placeholder="always"></label>
+      <label class="bp-hit"><span>from hit</span><input type="number" name="hits" min="1" max="${HITS_MOST}" step="1" placeholder="1"></label>
+      <div class="bp-btns"><button type="submit" class="btn small primary">Set</button><button type="button" class="btn small" data-bp="remove">Remove</button></div>
+      <p class="bp-err" role="alert" hidden></p>`;
+    el.elements.cond.value = info.cond;
+    el.elements.hits.value = info.hits > 1 ? info.hits : '';
+    $('[data-bp="remove"]', el).hidden = !breaksOf(curId, name).has(target);
+    document.body.append(el);
+    breakBox = { el, id: curId, name, line: target };
+    putBreakBox();
+    el.elements.cond.focus();
+    el.elements.cond.select();
+    el.addEventListener('submit', (e) => { e.preventDefault(); setBreakFromBox(); });
+    el.addEventListener('input', () => { const p = $('.bp-err', el); if (!p.hidden) { p.hidden = true; putBreakBox(); } });
+    el.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeBreakBox();
+      editor.focus();
+    });
+    $('[data-bp="remove"]', el).addEventListener('click', () => {
+      const at = breakBox;
+      closeBreakBox();
+      breaksOf(at.id, at.name).delete(at.line);
+      applyBreaks();
+      scheduleSave();
+      editor.focus();
+    });
+  }
+
+  // Set, or Enter in the field: the breakpoint is there and stops as the field says.
+  function setBreakFromBox() {
+    const { el, id, name, line } = breakBox;
+    const say = (text, field) => { const p = $('.bp-err', el); p.textContent = text; p.hidden = false; putBreakBox(); field.focus(); };
+    const cond = el.elements.cond.value.trim();
+    const typed = el.elements.hits.value.trim();
+    const hits = typed === '' ? 1 : Number(typed);
+    if (!Number.isInteger(hits) || hits < 1 || hits > HITS_MOST) { say(`The hit is a whole number from 1 to ${HITS_MOST}.`, el.elements.hits); return; }
+    const wrong = cond ? sim.checkExpression(sim.chip(id), cond) : '';
+    if (wrong) { say(wrong, el.elements.cond); return; }
+    closeBreakBox();
+    breaksOf(id, name).add(line);
+    setBreakInfo(id, name, line, cond || hits > 1 ? { cond, hits } : null);
+    applyBreaks();
+    scheduleSave();
+    editor.focus();
+    if (curState() === 'stopped') toast(`The sketch will stop at line ${line}${cond ? ' when ' + cond : ''}${hits > 1 ? `${cond ? ',' : ''} from hit ${hits}` : ''}. Press Compile.`);
+  }
+
+  document.addEventListener('mousedown', (e) => { if (breakBox && !breakBox.el.contains(e.target)) closeBreakBox(); }, true);
+  window.addEventListener('resize', closeBreakBox);
+  $('#editor .ed-input').addEventListener('scroll', putBreakBox);
+
+  /* ---- what is saved of the debugger ---- */
+
+  // The breakpoints and watch lists of the boards, as the project keeps them:
+  // { board id: { breaks: [[file, line] or [file, line, condition, hit]], watches: [text] } }
+  function debugOut() {
+    const out = {};
+    for (const b of boards()) {
+      const names = new Set((sketches.get(b.id) || []).map((f) => f.name));
+      const breaks = breakList(b.id).filter(([name]) => names.has(name))
+        .map(([name, line, more]) => (more ? [name, line, more.cond, more.hits] : [name, line]));
+      const watches = watchLists.get(b.id) || [];
+      if (breaks.length || watches.length) out[b.id] = { breaks, watches: [...watches] };
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
+  // Takes them from a project that has just been put on the bench (validProject has read them).
+  function setDebug(debug) {
+    for (const [id, d] of Object.entries(debug || {})) {
+      const names = new Set((sketches.get(id) || []).map((f) => f.name));
+      for (const [name, line, cond, hits] of d.breaks || []) {
+        if (!names.has(name)) continue;
+        breaksOf(id, name).add(line);
+        if (cond || hits > 1) setBreakInfo(id, name, line, { cond: cond || '', hits: hits > 1 ? hits : 1 });
+      }
+      if (d.watches && d.watches.length) watchLists.set(id, [...d.watches]);
+    }
+    markBreaks();
+    for (const chip of sim.chipList) sim.setBreakpoints(chip, breakList(chip.id));
+    varsKey = null;
+    watchKey = null;
   }
 
   function step(kind) {
@@ -1194,6 +1547,13 @@ function start(hot, stored, kept) {
   const varsBox = $('#vars'), varsBody = $('#vars-body'), varsNote = $('#vars-note');
   let varsKey = null;
   let varCells = new Map();
+  // the watch list has its own box above the variables: what is typed into it stays while they are drawn again
+  const watchBox = document.createElement('div');
+  watchBox.className = 'vars-body watch';
+  varsBody.before(watchBox);
+  let watchKey = null;
+  let watchCells = [];
+  let watchEdit = -1;          // the entry of the watch list that is being changed
   const calm = matchMedia('(prefers-reduced-motion: reduce)');
 
   function renderVars() {
@@ -1205,6 +1565,7 @@ function start(hot, stored, kept) {
       // a .wasm file has no names of variables in it: say so, and show nothing that could be taken for values
       const text = 'Not available for firmware.';
       if (varsNote.textContent !== text) varsNote.textContent = text;
+      watchBox.hidden = true;
       if (varsKey !== 'firmware') {
         varsKey = 'firmware';
         varCells = new Map();
@@ -1217,15 +1578,26 @@ function start(hot, stored, kept) {
     }
     if (chip && chip.rt && chip.state !== 'stopped') {
       const v = sim.variables(chip);
-      if (v.locals) groups.push([`In ${v.fn}()`, v.locals, 'l:']);
+      if (v.locals) groups.push([`In ${v.fn}()${v.task ? ', task ' + v.task : ''}`, v.locals, 'l:']);
+      // a sketch with tasks of its own: where each of them stands, while nothing moves
+      const tasks = chip.state === 'paused' ? sim.tasks(chip) : [];
+      if (tasks.length) {
+        groups.push(['Tasks', tasks.map((t, i) => ({
+          key: String(i), name: t.name, type: t.state, value: t.line ? chip.lineText(t.line) : 'not started',
+          place: t.line, here: t.current, hint: `Priority ${t.prio}, core ${t.core}`,
+        })), 't:']);
+      }
       groups.push(['Global', v.globals, 'g:']);
-      if (chip.stopped) note = `Stopped at ${chip.lineText(chip.stopped.line)}. F10 steps to the next line.`;
+      if (chip.stopped && chip.stopped.note) note = `Stopped at ${chip.lineText(chip.stopped.line)}: its condition cannot be worked out.`;
+      else if (chip.stopped) note = `Stopped at ${chip.lineText(chip.stopped.line)}${chip.stopped.task ? ' in task ' + chip.stopped.task : ''}. F10 steps to the next line.`;
       else if (chip.state === 'paused') note = 'Paused. F10 steps to the next line.';
       else note = 'Click a line number to stop there and see the local variables too.';
     }
     if (varsNote.textContent !== note) varsNote.textContent = note;
     if (!varsBox.open) return;
-    const key = curId + '|' + groups.map(([title, rows]) => title + ':' + rows.map((r) => r.name + '/' + r.type).join(',')).join('|');
+    watchBox.hidden = false;
+    renderWatch(chip, groups.length > 0);
+    const key = curId + '|' + groups.map(([title, rows]) => title + ':' + rows.map((r) => r.name + '/' + r.type + (r.here ? '*' : '')).join(',')).join('|');
     if (key !== varsKey) {
       varsKey = key;
       varCells = new Map();
@@ -1249,7 +1621,18 @@ function start(hot, stored, kept) {
             const n = tr.insertCell(); n.className = 'n'; n.textContent = r.name;
             const t = tr.insertCell(); t.className = 't'; t.textContent = r.type;
             const val = tr.insertCell(); val.className = 'v'; val.textContent = r.value;
-            varCells.set(prefix + r.name, { el: val, last: r.value, until: 0 });
+            varCells.set(prefix + (r.key || r.name), { el: val, last: r.value, until: 0 });
+            if (prefix !== 't:') continue;
+            // a task: the one the sketch is stopped in is marked, and its name shows its line
+            tr.className = r.here ? 'task here' : 'task';
+            tr.title = r.hint;
+            if (r.place) {
+              const go = document.createElement('button');
+              go.type = 'button'; go.className = 'task-go'; go.dataset.place = r.place; go.textContent = r.name;
+              go.title = `Show ${r.value} in the editor. ${r.hint}`;
+              n.textContent = '';
+              n.append(go);
+            }
           }
         }
         varsBody.append(table);
@@ -1259,17 +1642,176 @@ function start(hot, stored, kept) {
     const now = performance.now();
     for (const [, rows, prefix] of groups) {
       for (const r of rows) {
-        const c = varCells.get(prefix + r.name);
+        const c = varCells.get(prefix + (r.key || r.name));
         if (!c) continue;
         if (c.last !== r.value) {
           c.last = r.value;
           c.el.textContent = r.value;
+          if (prefix === 't:') { const go = $('.task-go', c.el.parentNode); if (go) go.dataset.place = r.place; }
           if (!calm.matches) { c.el.classList.add('chg'); c.until = now + 450; }
         } else if (c.until && now > c.until) { c.el.classList.remove('chg'); c.until = 0; }
       }
     }
   }
-  varsBox.addEventListener('toggle', () => { varsKey = null; renderVars(); });
+  varsBox.addEventListener('toggle', () => { varsKey = null; watchKey = null; renderVars(); });
+  varsBody.addEventListener('click', (e) => {
+    const go = e.target.closest('.task-go');
+    const chip = cur();
+    if (!go || !chip || !chip.rt) return;
+    const at = chip.where(Number(go.dataset.place));
+    jumpTo(at.file, at.line);
+  });
+
+  /* ---- the watch list ---- */
+
+  // One entry: its type and value, "not in scope here" where the sketch stands elsewhere,
+  // or what is wrong with it. Nothing while no sketch runs.
+  function showWatch(cell, r, flash, now) {
+    const text = r.state === 'off' ? '' : r.value;
+    const sig = r.state + '|' + r.type + '|' + text;
+    if (cell.last !== sig) {
+      const first = cell.last === null;
+      cell.last = sig;
+      cell.t.textContent = r.type;
+      cell.v.textContent = text;
+      cell.v.className = r.state === 'scope' ? 'v dim' : r.state === 'error' ? 'v bad' : 'v';
+      cell.until = 0;
+      if (flash && !first && r.state === 'ok' && !calm.matches) { cell.v.classList.add('chg'); cell.until = now + 450; }
+    } else if (cell.until && now > cell.until) { cell.v.classList.remove('chg'); cell.until = 0; }
+  }
+
+  // live: the sketch of the board runs or is stopped at a line, so there are values to read
+  function renderWatch(chip, live) {
+    const texts = watchLists.get(curId) || [];
+    const key = `${curId}|${live ? 1 : 0}|${watchEdit}|${texts.join('\n')}`;
+    if (key === watchKey) {
+      if (!live) return;
+      const now = performance.now();
+      sim.watches(chip, texts).forEach((r, i) => { if (watchCells[i]) showWatch(watchCells[i], r, true, now); });
+      return;
+    }
+    watchKey = key;
+    const rows = live ? sim.watches(chip, texts) : texts.map((text) => {
+      const wrong = sim.checkExpression(chip, text);
+      return { text, type: '', value: wrong, state: wrong ? 'error' : 'off' };
+    });
+    // what is being typed stays through a new drawing
+    const field = document.activeElement && watchBox.contains(document.activeElement) ? document.activeElement : null;
+    const keep = field && field.matches('input') ? { add: field.classList.contains('watch-add'), value: field.value, a: field.selectionStart, b: field.selectionEnd } : null;
+    const adding = $('.watch-add', watchBox);
+    const typed = adding ? adding.value : '';
+    watchBox.textContent = '';
+    const table = document.createElement('table');
+    const th = document.createElement('th');
+    th.colSpan = 4;
+    th.textContent = 'Watch';
+    table.insertRow().append(th);
+    const input = (cls, label) => {
+      const el = document.createElement('input');
+      el.type = 'text'; el.className = cls; el.spellcheck = false; el.autocomplete = 'off'; el.maxLength = WATCH_LENGTH;
+      el.setAttribute('autocapitalize', 'off');
+      el.setAttribute('aria-label', label);
+      return el;
+    };
+    watchCells = rows.map((r, i) => {
+      const tr = table.insertRow();
+      const n = tr.insertCell(); n.className = 'n';
+      if (i === watchEdit) {
+        const el = input('watch-edit', 'Expression');
+        el.value = r.text;
+        n.colSpan = 3;
+        n.append(el);
+      } else {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'watch-text'; b.dataset.at = i; b.textContent = r.text;
+        b.title = 'Change this expression';
+        n.append(b);
+      }
+      const cell = { t: document.createElement('td'), v: document.createElement('td'), last: null, until: 0 };
+      if (i !== watchEdit) { cell.t.className = 't'; tr.append(cell.t, cell.v); }
+      showWatch(cell, r, false, 0);
+      const x = tr.insertCell(); x.className = 'x';
+      const del = document.createElement('button');
+      del.type = 'button'; del.className = 'watch-del'; del.dataset.at = i; del.textContent = '×';
+      del.title = 'Remove from the watch list';
+      del.setAttribute('aria-label', `Remove ${r.text} from the watch list`);
+      x.append(del);
+      return cell;
+    });
+    const last = table.insertRow().insertCell();
+    last.colSpan = 4;
+    last.className = 'add';
+    const add = input('watch-add', 'Add an expression to the watch list');
+    add.placeholder = 'Add an expression';
+    add.value = typed;
+    last.append(add);
+    watchBox.append(table);
+    const edit = $('.watch-edit', watchBox);
+    if (keep && keep.add) { add.focus(); add.setSelectionRange(keep.a, keep.b); }
+    else if (edit) {
+      edit.focus();
+      if (keep) { edit.value = keep.value; edit.setSelectionRange(keep.a, keep.b); } else edit.select();
+    }
+  }
+
+  function watchChanged() {
+    watchKey = null;
+    renderVars();
+    scheduleSave();
+  }
+
+  // Enter in the field under the list.
+  function addWatch(field) {
+    const text = field.value.trim();
+    if (!text) return;
+    const list = watchLists.get(curId) || [];
+    if (!list.includes(text)) {
+      if (list.length >= WATCH_MOST) { toast(`A watch list holds ${WATCH_MOST} expressions. Remove one to add another.`); return; }
+      list.push(text);
+      watchLists.set(curId, list);
+    }
+    field.value = '';
+    watchChanged();
+  }
+
+  // The entry that was being changed is what the field says now; an empty field takes it out.
+  function endWatchEdit(text) {
+    const at = watchEdit;
+    if (at < 0) return;
+    watchEdit = -1;
+    const list = watchLists.get(curId) || [];
+    if (text !== null && at < list.length) {
+      const t = text.trim();
+      if (!t || list.some((w, i) => w === t && i !== at)) list.splice(at, 1); else list[at] = t;
+    }
+    watchChanged();
+  }
+
+  watchBox.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    const at = Number(b.dataset.at);
+    if (b.classList.contains('watch-del')) {
+      watchEdit = -1;
+      (watchLists.get(curId) || []).splice(at, 1);
+      watchChanged();
+    } else if (b.classList.contains('watch-text')) {
+      watchEdit = at;
+      watchKey = null;
+      renderVars();
+    }
+  });
+  watchBox.addEventListener('keydown', (e) => {
+    const t = e.target;
+    if (e.key === 'Enter' && t.classList.contains('watch-add')) { e.preventDefault(); addWatch(t); }
+    else if (e.key === 'Escape' && t.classList.contains('watch-add')) { e.stopPropagation(); t.value = ''; }
+    else if (e.key === 'Enter' && t.classList.contains('watch-edit')) { e.preventDefault(); endWatchEdit(t.value); }
+    else if (e.key === 'Escape' && t.classList.contains('watch-edit')) { e.preventDefault(); e.stopPropagation(); endWatchEdit(null); }
+  });
+  watchBox.addEventListener('focusout', (e) => {
+    // leaving the field keeps what was typed; the field going away with a new drawing is not leaving it
+    if (e.target.classList.contains('watch-edit') && e.target.isConnected && e.relatedTarget !== e.target) endWatchEdit(e.target.value);
+  });
 
   function updateCodeStatus() {
     const box = $('#code-status');
@@ -1336,28 +1878,87 @@ function start(hot, stored, kept) {
   }
 
   // Each board keeps what it printed, so its monitor is there again when it is picked.
-  function keepSerial(id, text, kind) {
+  // Returns where lines begin in this text: [[index, time]].
+  function keepSerial(id, text, kind, at) {
     let log = serialLogs.get(id);
-    if (!log) { log = { chunks: [], chars: 0 }; serialLogs.set(id, log); }
+    if (!log) { log = { chunks: [], chars: 0, total: 0, fresh: true, stamps: [], s0: 0 }; serialLogs.set(id, log); }
+    const begun = [];
+    for (let i = 0; i < text.length;) {
+      if (log.fresh) { begun.push([i, at]); log.stamps.push([log.total + i, at]); log.fresh = false; }
+      const nl = text.indexOf('\n', i);
+      if (nl < 0) break;
+      log.fresh = true;
+      i = nl + 1;
+    }
     const last = log.chunks[log.chunks.length - 1];
     if (last && last[1] === kind && last[0].length < 4000) last[0] += text; else log.chunks.push([text, kind]);
     log.chars += text.length;
+    log.total += text.length;
     while (log.chars > 120000 && log.chunks.length > 1) log.chars -= log.chunks.shift()[0].length;
+    // the stamps of what was dropped go with it
+    const first = log.total - log.chars;
+    while (log.s0 < log.stamps.length && log.stamps[log.s0][0] < first) log.s0++;
+    if (log.s0 > 4000) { log.stamps = log.stamps.slice(log.s0); log.s0 = 0; }
+    return begun;
+  }
+
+  // The time in front of a line: seconds since Compile, as the Network tab prints them.
+  const serialStamp = (us) => (us / 1e6).toFixed(3).padStart(8) + '  ';
+
+  // Puts text of one kind at the end of the monitor. begun: where lines begin in it, when
+  // the times are shown.
+  function appendSerial(text, kind, begun) {
+    const put = (t) => {
+      if (!t) return;
+      if (kind === 'out') serialOut.appendChild(document.createTextNode(t));
+      else { const s = document.createElement('span'); s.className = kind; s.textContent = t; serialOut.appendChild(s); }
+      serialChars += t.length;
+    };
+    if (!begun || !begun.length) { put(text); return; }
+    let from = 0;
+    for (const [i, at] of begun) {
+      put(text.slice(from, i));
+      const ts = document.createElement('span');
+      ts.className = 'ts';
+      ts.textContent = serialStamp(at);
+      serialOut.appendChild(ts);
+      serialChars += ts.textContent.length;
+      from = i;
+    }
+    put(text.slice(from));
+  }
+
+  // What a board has in its monitor, piece by piece: fn(text, kind, begun).
+  function eachSerial(id, fn) {
+    const log = serialLogs.get(id);
+    if (!log) return;
+    let pos = log.total - log.chars, k = log.s0;
+    for (const [text, kind] of log.chunks) {
+      const begun = [];
+      for (; k < log.stamps.length && log.stamps[k][0] < pos + text.length; k++) if (log.stamps[k][0] >= pos) begun.push([log.stamps[k][0] - pos, log.stamps[k][1]]);
+      fn(text, kind, begun);
+      pos += text.length;
+    }
   }
 
   // Shows the monitor of the current board from what was kept.
   function renderSerial() {
     serialOut.textContent = '';
     serialChars = 0;
-    const log = serialLogs.get(curId);
-    if (log) {
-      for (const [text, kind] of log.chunks) {
-        if (kind === 'out') serialOut.appendChild(document.createTextNode(text));
-        else { const s = document.createElement('span'); s.className = kind; s.textContent = text; serialOut.appendChild(s); }
-        serialChars += text.length;
-      }
-    }
+    eachSerial(curId, (text, kind, begun) => appendSerial(text, kind, serialTimes ? begun : null));
     serialOut.scrollTop = serialOut.scrollHeight;
+  }
+
+  // The monitor of the current board as plain text, with the times when they are shown.
+  function serialText() {
+    let out = '';
+    eachSerial(curId, (text, kind, begun) => {
+      if (!serialTimes) { out += text; return; }
+      let from = 0;
+      for (const [i, at] of begun) { out += text.slice(from, i) + serialStamp(at); from = i; }
+      out += text.slice(from);
+    });
+    return out;
   }
 
   function flushSerial() {
@@ -1365,15 +1966,13 @@ function start(hot, stored, kept) {
     const stick = serialOut.scrollHeight - serialOut.scrollTop - serialOut.clientHeight < 30;
     let run = '', runKind = null;
     const emit = () => {
-      if (!run) return;
-      if (runKind === 'out') serialOut.appendChild(document.createTextNode(run));
-      else { const s = document.createElement('span'); s.className = runKind; s.textContent = run; serialOut.appendChild(s); }
-      serialChars += run.length;
+      if (run) appendSerial(run, runKind, null);
       run = '';
     };
-    for (const [text, kind, id] of serialPending) {
-      keepSerial(id, text, kind);
+    for (const [text, kind, id, at] of serialPending) {
+      const begun = keepSerial(id, text, kind, at);
       if (id !== curId) continue;
+      if (serialTimes && begun.length) { emit(); appendSerial(text, kind, begun); runKind = null; continue; }
       if (kind !== runKind) { emit(); runKind = kind; }
       run += text;
     }
@@ -1452,13 +2051,38 @@ function start(hot, stored, kept) {
     const input = $('#serial-input');
     if (curState() === 'stopped') { toast('Press Compile first. A stopped board cannot receive anything.'); return; }
     const chip = cur(), to = baudOf(chip);
-    let text = input.value + '\n';
+    let text = input.value + (SERIAL_EOL[$('#serial-eol').value] || '');
     // sent at the wrong speed, the sketch gets rubbish too
     if (chip && chip.rt && to !== monitorBaud) { baudHint(chip); text = String.fromCharCode(...mangle(chip.id + '/in', text, monitorBaud, to)); }
     sim.serialInput(chip, text);
     input.value = '';
   });
   $('#serial-clear').addEventListener('click', () => clearSerial(false));
+  // what is sent after the text of the input line; a new line is what it always was
+  const SERIAL_EOL = { nl: '\n', none: '', cr: '\r', crnl: '\r\n' };
+  $('#serial-eol').addEventListener('change', (e) => { try { localStorage.setItem(STORE_KEY + ':eol', e.target.value); } catch (_) { /* optional */ } });
+  function setSerialTimes(on, keep) {
+    serialTimes = on;
+    $('#serial-time').setAttribute('aria-pressed', String(on));
+    if (keep) { try { localStorage.setItem(STORE_KEY + ':times', on ? '1' : '0'); } catch (_) { /* optional */ } }
+    flushSerial();
+    renderSerial();
+  }
+  $('#serial-time').addEventListener('click', () => setSerialTimes(!serialTimes, true));
+  $('#serial-save').addEventListener('click', () => {
+    flushSerial();
+    const text = serialText();
+    if (!text) { toast('The serial monitor is empty.'); return; }
+    const name = `blinkbench-serial-${(wb.labels[curId] || 'board').replace(/[^A-Za-z0-9_-]+/g, '_')}.txt`;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    toast(`Saved as ${name}, where your browser keeps its downloads.`);
+  });
   $('#serial-baud').addEventListener('change', (e) => setMonitorBaud(Number(e.target.value) || 115200, true));
 
   /* ---------------------------------------------------------------- */
@@ -1595,6 +2219,8 @@ function start(hot, stored, kept) {
     for (const b of $$('[data-console]')) b.setAttribute('aria-selected', String(b.dataset.console === tab));
     for (const p of $$('.console-pane')) p.hidden = p.dataset.pane !== tab;
     $('#serial-clear').hidden = tab !== 'serial';
+    $('#serial-time').hidden = tab !== 'serial';
+    $('#serial-save').hidden = tab !== 'serial';
     $('.serial-baud').hidden = tab !== 'serial';
     if (tab === 'pins') renderPins();
     if (tab === 'serial') serialOut.scrollTop = serialOut.scrollHeight;
@@ -1635,7 +2261,14 @@ function start(hot, stored, kept) {
   // Puts a project on the bench: parts, wires and the sketches of its boards.
   // firmware: which of the boards run a firmware file (see exportProject)
   // cards: what is on the SD cards of the bench (see cardsOut); tags: the RFID tags (see tagsOut)
-  function place(parts, wires, codes, scale, firmware, cards, tags) {
+  // flash: what the boards keep in their flash (see flashOut)
+  function place(parts, wires, codes, scale, firmware, cards, tags, flash) {
+    // what comes is a saved bench only when openBench() said so: an example, an import or
+    // a share link never takes the name, and so never the place, of a saved bench
+    benchFrom = benchId;
+    benchId = benchNext;
+    benchNext = null;
+    showBenchName();
     fwInfo.clear();
     fwErrors.clear();
     for (const [bid, f] of Object.entries(firmware || {})) fwInfo.set(bid, { ...f });
@@ -1646,7 +2279,7 @@ function start(hot, stored, kept) {
     wb.setModel(project);
     wb.select({});
     sim.setModel(project.parts, project.wires);
-    sim.clearFlash();              // other boards: their flash memory starts empty
+    setFlash(flash);               // other boards: their flash is what the project brings, or erased
     setCards(cards);
     setTags(tags);
     sim.forgetProblems();
@@ -1654,6 +2287,8 @@ function start(hot, stored, kept) {
     flush();
     for (const [bid, files] of Object.entries(codes)) sketches.set(bid, copyFiles(files));
     breakSets.clear();
+    breakInfo.clear();
+    watchLists.clear();
     shownFile.clear();
     fileScroll.clear();
     fileEdit = null;
@@ -1666,6 +2301,7 @@ function start(hot, stored, kept) {
     const example = exampleById(id);
     if (!example) return;
     if (hIndex >= 0) keepCodes();    // so undo can bring the old sketches back
+    if (saveTimer) saveNow();
     const built = buildExample(example);
     exampleId = id;
     exOpen = example.group;
@@ -1746,11 +2382,95 @@ function start(hot, stored, kept) {
       html = () => `<div class="pane-head"><h2>${sel.parts.length} parts selected</h2><p>Drag to move them together. <kbd>R</kbd> rotates each one, <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicates them with the wires between them, <kbd>Delete</kbd> removes them.</p></div>`;
     } else html = renderInspectEmpty;
     if (key !== inspectKey) {
+      keepNote();
       inspectKey = key;
       paneInspect.innerHTML = html();
       paneInspect.scrollTop = 0;
     }
+    // the text box of a note follows the note when that was changed elsewhere (undo, paste)
+    const box = $('#note-text', paneInspect);
+    if (box && sel.parts.length === 1 && document.activeElement !== box && box.value !== sel.parts[0].props.text) box.value = sel.parts[0].props.text;
     renderInspectLiveNow();
+  }
+
+  // Writing on a note: every key goes to the bench at once, and the change becomes a step
+  // that can be undone when the writing pauses or the box is left.
+  let noteTimer = 0, noteDirty = false;
+  function keepNote() {
+    clearTimeout(noteTimer);
+    if (!noteDirty) return;
+    noteDirty = false;
+    commit();
+  }
+  paneInspect.addEventListener('input', (e) => {
+    if (e.target.id !== 'note-text') return;
+    const part = wb.selection().parts[0];
+    if (!part || !DEFS[part.type].note) return;
+    const text = PG.parts.noteText(e.target.value);
+    if (text === part.props.text) return;
+    wb.setProp(part, 'text', text, { commit: false });
+    noteDirty = true;
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(keepNote, 900);
+  });
+  paneInspect.addEventListener('change', (e) => { if (e.target.id === 'note-text') keepNote(); });
+  paneInspect.addEventListener('keydown', (e) => {
+    // Esc ends the writing and leaves the note selected
+    if (e.target.id === 'note-text' && e.key === 'Escape') { e.stopPropagation(); e.target.blur(); }
+  });
+
+  // Shows the text box of a note, ready to be written in.
+  function editNote(part) {
+    if (wb.selection().parts.length !== 1 || wb.selection().parts[0] !== part) wb.select({ parts: [part.id] });
+    setSide('inspect');
+    const box = $('#note-text', paneInspect);
+    if (!box) return;
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+  }
+
+  // What the picked pin or the selected wire is joined to by metal, in words: the pins, the
+  // strips of the breadboards and how many wires. The bench marks the same (workbench.js).
+  function netRow() {
+    const net = wb.net;
+    if (!net) return '';
+    const names = [];
+    const add = (name) => { if (!names.includes(name)) names.push(name); };
+    for (const ref of net.pins) {
+      const part = wb.part(ref.part);
+      if (!part) continue;
+      if (BOARDS[part.type]) { add(endName(ref)); continue; }
+      const pin = PG.parts.pinById(part, ref.pin);
+      add(`${wb.labels[part.id]} ${pin && pin.label ? pin.label : ref.pin}`);
+    }
+    // the strips of a breadboard, gathered: "breadboard top − rail, columns 9, 15 and 21 (a to e)"
+    const many = wb.model.parts.filter((p) => p.type === 'breadboard').length > 1;
+    const boards = new Map();
+    for (const st of net.strips) {
+      if (!boards.has(st.part.id)) boards.set(st.part.id, { rails: [], top: [], bottom: [], other: [] });
+      const b = boards.get(st.part.id);
+      const m = /^([a-z]+)(\d+)$/.exec(st.pin);
+      if (m && /^[tb][pn]$/.test(m[1])) b.rails.push(`${m[1][0] === 't' ? 'top' : 'bottom'} ${m[1][1] === 'p' ? '+' : '−'} rail`);
+      else if (m) (m[1] <= 'e' ? b.top : b.bottom).push(m[2]);
+      else b.other.push(st.pin);
+    }
+    const series = (list) => (list.length > 1 ? `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}` : list[0]);
+    for (const [id, b] of boards) {
+      const bits = [...b.rails, ...b.other];
+      if (b.top.length) bits.push(`column${b.top.length > 1 ? 's' : ''} ${series(b.top)} (a to e)`);
+      if (b.bottom.length) bits.push(`column${b.bottom.length > 1 ? 's' : ''} ${series(b.bottom)} (f to j)`);
+      add(`${many ? wb.labels[id] : 'breadboard'} ${bits.join(', ')}`);
+    }
+    const SHOWN = 14;
+    const list = names.slice(0, SHOWN).map(esc).join(', ') + (names.length > SHOWN ? ` and ${names.length - SHOWN} more` : '');
+    const wires = net.wires.size;
+    const count = wires ? ` <span class="dim">· ${wires} wire${wires === 1 ? '' : 's'}</span>` : '';
+    let text = list + count;
+    if (!net.from.wire && names.length <= 1 && !wires) {
+      // a pin or a strip with nothing on it
+      text = net.strips.length ? `${list} <span class="dim">· nothing is plugged into it and no wire leads to it</span>` : 'Nothing else: no wire and no breadboard strip leads to this pin.';
+    }
+    return `<table class="kv"><tbody><tr><th>Joined here</th><td>${text}</td></tr></tbody></table>`;
   }
 
   function renderInspectLiveNow() {
@@ -1759,15 +2479,23 @@ function start(hot, stored, kept) {
     if (!box) return;
     const sel = wb.selection();
     let html = '';
-    if (sel.wire) html = renderWireLive(sel.wire, sim, wb.part(sel.wire.from.part) ? sim.pinVoltage(wb.part(sel.wire.from.part), sel.wire.from.pin) : null);
-    else if (sel.pin && wb.part(sel.pin.part)) html = renderPinLive(wb.part(sel.pin.part), sel.pin.pin, sim);
-    else if (sel.parts.length === 1) html = renderInspectLive(sel.parts[0], sim);
+    if (sel.wire) html = renderWireLive(sel.wire, sim, wb.part(sel.wire.from.part) ? sim.pinVoltage(wb.part(sel.wire.from.part), sel.wire.from.pin) : null) + netRow();
+    else if (sel.pin && wb.part(sel.pin.part)) html = renderPinLive(wb.part(sel.pin.part), sel.pin.pin, sim) + netRow();
+    else if (sel.parts.length === 1 && !DEFS[sel.parts[0].type].note) html = renderInspectLive(sel.parts[0], sim);   // paper has nothing to measure
     if (box._html !== html) { box._html = html; box.innerHTML = html; }
     const card = $('#inspect-card', paneInspect);
     if (card && sel.parts.length === 1 && sel.parts[0].type === 'sdcard') {
       const fs = cardFs(sel.parts[0]);
       const key = `${sel.parts[0].id}:${fs ? fs.seq : '-'}:${cardsKept()}`;
       if (card._key !== key) { card._key = key; card.innerHTML = renderCard(sel.parts[0], fs, cardsKept()); }
+    } else if (card && sel.parts.length === 1 && chipOf(sel.parts[0])) {
+      // a board: what it keeps in its flash
+      const chip = chipOf(sel.parts[0]);
+      const key = `${chip.id}:${PG.flash.viewKey(chip)}:${flashKept()}`;
+      if (card._key !== key) {
+        card._key = key;
+        card.innerHTML = renderFlash(sel.parts[0], { eeprom: PG.flash.eepromView(chip), fs: PG.flash.filesOf(chip), kind: chip.nvm ? chip.nvm.kind : null, prefs: chip.flashEntries().length }, flashKept());
+      }
     }
   }
 
@@ -1793,7 +2521,8 @@ function start(hot, stored, kept) {
   const fileDialog = $('#file-dialog');
   const cardInput = $('#card-file');
   let shownCardFile = null;              // { name, bytes } of the file in the dialog
-  const selectedCard = () => { const sel = wb.selection(); return sel.parts.length === 1 && sel.parts[0].type === 'sdcard' ? sel.parts[0] : null; };
+  // the card module that is selected, or the board: the files in its flash are handled the same way
+  const selectedCard = () => { const sel = wb.selection(); return sel.parts.length === 1 && (sel.parts[0].type === 'sdcard' || chipOf(sel.parts[0])) ? sel.parts[0] : null; };
   const baseName = (path) => path.slice(path.lastIndexOf('/') + 1) || 'file';
   function saveBytes(name, bytes, type = 'application/octet-stream') {
     const a = document.createElement('a');
@@ -1824,9 +2553,16 @@ function start(hot, stored, kept) {
   function cardAction(t) {
     const part = selectedCard();
     if (!part) return;
-    const d = t.dataset, fs = cardFs(part);
+    const chip = chipOf(part);               // set when the files are those in the flash of a board
+    const d = t.dataset, fs = chip ? PG.flash.filesOf(chip) : cardFs(part);
     const changed = () => { sim.touch(); renderInspectLiveNow(); scheduleSave(); };
     if (d.cardAdd !== undefined) { cardInput.value = ''; cardInput.click(); return; }
+    if (chip && d.cardClear !== undefined) {
+      if (!window.confirm('Erase the flash of this board? Its files, the EEPROM and the values of Preferences are gone then. This cannot be undone.')) return;
+      chip.clearFlash();
+      changed();
+      return;
+    }
     if (!fs) return;
     const file = (path) => { const e = fs.files.get(path); return e && !e.dir ? e : null; };
     if (d.cardView !== undefined && file(d.cardView)) {
@@ -1834,7 +2570,7 @@ function start(hot, stored, kept) {
       const shown = fileAsText(bytes);
       shownCardFile = { name: baseName(d.cardView), bytes };
       $('#file-title').textContent = d.cardView;
-      $('#file-meta').textContent = `${fileSize(bytes.length)} on the card of ${wb.labels[part.id] || 'the module'}, as it is now.`;
+      $('#file-meta').textContent = `${fileSize(bytes.length)} ${chip ? 'in the flash' : 'on the card'} of ${wb.labels[part.id] || (chip ? 'the board' : 'the module')}, as it is now.`;
       $('#file-text').textContent = shown.text;
       $('#file-note').textContent = shown.note;
       showDialog(fileDialog, t.isConnected ? t : null);
@@ -1847,7 +2583,7 @@ function start(hot, stored, kept) {
       changed();
     } else if (d.cardZip !== undefined) {
       const files = fs.entries().filter(([, bytes]) => bytes !== null).map(([path, bytes]) => ({ name: path.slice(1), bytes }));
-      const name = `sd-card-${wb.labels[part.id] || part.id}.zip`;
+      const name = `${chip ? 'flash' : 'sd-card'}-${wb.labels[part.id] || part.id}.zip`;
       saveBytes(name, PG.zip.pack(files), 'application/zip');
       toast(`Saved as ${name}, where your browser keeps its downloads.`);
     } else if (d.cardClear !== undefined) {
@@ -1860,22 +2596,23 @@ function start(hot, stored, kept) {
     const part = selectedCard();
     const picked = [...cardInput.files];
     if (!part || !picked.length) return;
-    const fs = cardFs(part, true);
+    const chip = chipOf(part);
+    const fs = chip ? null : cardFs(part, true);
     Promise.all(picked.map((f) => f.arrayBuffer().then((buf) => [f.name, new Uint8Array(buf)]))).then((list) => {
       let added = 0;
       const left = [];
       for (const [name, bytes] of list) {
         // a name the card and the page can both live with
         const clean = name.replace(/[^\x21-\x7e]|[\/\\]/g, '_').slice(0, 120) || 'file';
-        if (fs.bytes + bytes.length > PG.runtime.CARD_MAX || !fs.add('/' + clean, bytes)) left.push(name);
+        if (chip ? PG.flash.addFile(chip, clean, bytes) : fs.bytes + bytes.length > PG.runtime.CARD_MAX || !fs.add('/' + clean, bytes)) left.push(name);
         else added++;
       }
       sim.touch();
       renderInspectLiveNow();
       scheduleSave();
       toast(left.length
-        ? `${added ? `${added} file${added === 1 ? '' : 's'} added. ` : ''}Left out: ${left.join(', ')}. The simulated card takes 16 MB, and a file cannot have the name of a folder.`
-        : `${added} file${added === 1 ? ' is' : 's are'} on the card.`);
+        ? `${added ? `${added} file${added === 1 ? '' : 's'} added. ` : ''}Left out: ${left.join(', ')}. ${chip ? 'The flash of the board has 1.4 MB for files' : 'The simulated card takes 16 MB'}, and a file cannot have the name of a folder.`
+        : `${added} file${added === 1 ? ' is' : 's are'} ${chip ? 'in the flash of the board' : 'on the card'}.`);
     }, () => toast('The browser could not read the file.'));
   });
   $('#file-close').addEventListener('click', closeDialog);
@@ -1911,6 +2648,8 @@ function start(hot, stored, kept) {
     if (spec.kind === 'text') {
       return `<label class="prop text"${spec.hint ? ` title="${esc(spec.hint)}"` : ''}><span>${esc(spec.label)}</span><input id="${id}" data-prop="${key}" type="text" maxlength="${spec.max}" size="${spec.size || 12}" value="${esc(v).replace(/"/g, '&quot;')}" spellcheck="false" autocomplete="off"></label>`;
     }
+    // several lines have no room in the bar: they are written in the Inspect tab
+    if (spec.kind === 'lines') return '<button class="btn small" data-do="note" title="Write on this note in the Inspect tab (or double-click the note)">Edit text</button>';
     return `<label class="prop check"><input id="${id}" data-prop="${key}" type="checkbox"${v ? ' checked' : ''}><span>${esc(spec.label)}</span></label>`;
   }
 
@@ -1983,6 +2722,7 @@ function start(hot, stored, kept) {
         else if (p.type === 'motor') text = Math.round(Math.abs(s.rpm || 0) / 10) * 10 + ' rpm';
         else if (p.type === 'relay') text = s.on ? 'on' : 'off';
         else if (p.type === 'battery') text = formatAmps(Math.abs(s.i || 0));
+        else if (p.type === 'meter') { const r = DEFS.meter.reading(p, s); text = `${r.text} ${r.unit}`; }
       }
     }
     if (box.textContent !== text) box.textContent = text;
@@ -2022,6 +2762,7 @@ function start(hot, stored, kept) {
       case 'delete': wb.deleteSelection(); break;
       case 'straight': wb.straightenWire(); renderCtxBar(); break;
       case 'docs': setSide('inspect'); break;
+      case 'note': { const part = wb.selection().parts[0]; if (part) editNote(part); break; }
       case 'sketch': { const part = wb.selection().parts[0]; if (part) { setCurrent(part.id); setSide('code'); renderCtxBar(); } break; }
       default:
     }
@@ -2038,6 +2779,7 @@ function start(hot, stored, kept) {
     if (wb.wiring) text = 'Click a pin to finish the wire · click the bench to add a bend (up to 3) · Esc cancels';
     else if (sel.wire) text = 'Drag an end to re-plug it · drag the wire to shape it · drag a + for another bend · double-click a bend to remove it';
     else if (sel.parts.length && wb.turnMode) text = 'Drag around the part to turn it · let go and it keeps the nearest quarter turn · press the turn button again to move parts normally';
+    else if (sel.parts.length === 1 && DEFS[sel.parts[0].type].note) text = 'Double-click to write on the note · drag to move · R rotates by 90° · Del removes';
     else if (sel.parts.length) text = 'Drag to move · hold the mouse wheel down and drag around the part to turn it · R rotates by 90° · Del removes';
     else if (wb.is3d) text = 'Drag from pin to pin to connect a wire · drag a plug to move it to another pin · wheel button on a part: turn it · right-drag: look around · scroll: zoom';
     else text = 'Drag from pin to pin to connect a wire · wheel button on a part: turn it · drag the bench to pan · scroll to zoom';
@@ -2096,7 +2838,7 @@ function start(hot, stored, kept) {
 
   function renderPalette() {
     // a board is added like any other part: each one brings a sketch of its own
-    let html = '<h2>Parts</h2><h3>Boards</h3><div class="pal-group">';
+    let html = `<h2>Parts</h2><button id="pal-find" class="pal-find" title="Search parts, examples, functions and actions (press Shift twice)" aria-label="Search parts, examples, functions and actions"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.4 10.4 3.6 3.6"/></svg><span>Search</span><kbd>Shift</kbd><kbd>Shift</kbd></button><h3>Boards</h3><div class="pal-group">`;
     for (const b of BRD.LIST) {
       html += `<button class="pal-item" data-type="${b.type}" title="${esc(`${b.name}. ${b.blurb} Click or drag to put one more board on the bench.`)}"><span class="pal-thumb">${thumbnail(b.type)}</span><span class="pal-name">${esc(b.short)}${b.is5G ? ' <small>2.4 + 5 GHz</small>' : ''}</span></button>`;
     }
@@ -2148,14 +2890,217 @@ function start(hot, stored, kept) {
     window.addEventListener('pointercancel', done);
   });
   $('#palette').addEventListener('click', (e) => {
+    if (e.target.closest('#pal-find')) { openFind(); return; }
     const item = e.target.closest('.pal-item');
     if (!item) return;
     if (!item.dataset.type) return;
     if (item.dataset.dragged) { delete item.dataset.dragged; return; }
-    const part = wb.addPart(item.dataset.type);
-    commit();
-    if (isBoardPart(part)) { wb.fit(); boardAdded(part); }
+    addFromShelf(item.dataset.type);
   });
+
+  // One more part of this kind, in a free place on the bench (workbench.js finds it).
+  function addFromShelf(type) {
+    const part = wb.addPart(type);
+    commit();
+    if (isBoardPart(part)) { wb.fit(); boardAdded(part); return; }
+    // no room left in what the view shows: step back far enough to see the part
+    if (!wb.boxShown(PG.parts.partBounds(part))) wb.fit();
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Search                                                           */
+  /* ---------------------------------------------------------------- */
+
+  // Opens on two taps of Shift, or from the button above the parts list. It finds parts,
+  // examples, what the Reference tab lists, and things the page can do (find.js).
+  const findDialog = $('#find-dialog');
+  const findInput = $('#find-input');
+  const findList = $('#find-list');
+  const findThumbs = new Map();          // type -> picture, drawn once
+  let findHits = [];                     // what is listed, without the headings
+  let findRows = [];                     // and the row of each
+  let findSel = 0;
+  // what Enter does with a hit of each kind
+  const FIND_ENTER = { part: 'put it on the bench', example: 'load it', reference: 'open it in the Reference tab', action: 'do it' };
+
+  // The things the page can do. keys: the shortcut, shown beside the name.
+  const press = (sel) => () => { const b = $(sel); if (b) b.click(); };
+  PG.find.provide('action', () => {
+    const list = [
+      { id: 'compile', name: 'Compile and run', note: 'Compile the sketches and start every board on the bench.', keys: 'Ctrl+Enter', also: 'start build upload play', run: () => run() },
+      { id: 'stop', name: 'Stop', note: 'Stop the sketches and cut the power.', also: 'halt end power off', run: () => stop() },
+      { id: 'undo', name: 'Undo', note: 'Take back the last change on the bench.', keys: 'Ctrl+Z', also: 'revert back', run: () => undo() },
+      { id: 'redo', name: 'Redo', note: 'Bring back the change that Undo took away.', keys: 'Ctrl+Shift+Z', also: 'again', run: () => redo() },
+      { id: 'copy', name: 'Copy the selected parts', note: 'With the wires between them. Paste puts them on this bench again, or on the bench of another tab.', keys: 'Ctrl+C', also: 'clipboard duplicate', run: () => clipAction('copy') },
+      { id: 'cut', name: 'Cut the selected parts', note: 'Copy them and take them off the bench.', keys: 'Ctrl+X', also: 'clipboard remove move', run: () => clipAction('cut') },
+      { id: 'paste', name: 'Paste parts', note: 'Put the parts that were copied on the bench.', keys: 'Ctrl+V', also: 'clipboard insert', run: () => clipAction('paste') },
+      { id: 'duplicate', name: 'Duplicate the selected parts', note: 'A second set next to the first, with the wires between them.', keys: 'Ctrl+D', also: 'copy twice clone again', run: () => { if (wb.copySelection()) wb.duplicateSelection(); else toast('Select the parts to duplicate first.'); } },
+      { id: 'fit', name: 'Fit the circuit into view', note: 'Zoom and move the bench until every part shows.', keys: 'F', also: 'zoom centre center all', run: () => wb.fit() },
+      { id: 'view', name: 'Switch between 3D and flat', note: 'Show the bench as a lit 3D scene or as a flat drawing.', keys: 'V', also: '2d view drawing perspective', run: () => toggleViewMode() },
+      { id: 'theme', name: 'Switch between light and dark', note: 'Change the colours of the page.', also: 'theme mode night colours colors', run: press('#btn-theme') },
+      { id: 'sound', name: 'Sound on or off', note: 'The buzzer, relays, motors and servos.', also: 'audio mute speaker', run: press('#btn-sound') },
+      { id: 'flow', name: 'Current flow on or off', note: 'Moving dots on the wires show where the current goes.', also: 'dots electrons animation', run: press('#btn-flow') },
+      { id: 'share', name: 'Share', note: 'Give this bench to someone else as a link, as text or as a file.', also: 'link send copy export', run: press('#btn-share') },
+      { id: 'import', name: 'Import', note: 'Open a bench from a share link, from text or from a file.', also: 'open load paste', run: press('#btn-import') },
+      { id: 'download', name: 'Download', note: 'Save the sketch files of the boards as a .zip archive.', also: 'zip save files export', run: press('#btn-download') },
+      { id: 'wiring', name: 'Wiring list', note: 'What is connected to what, and the parts, for building the circuit for real.', also: 'connections parts list bom netlist wires pins build real hardware table', run: () => openDownload(true) },
+      { id: 'empty', name: 'New empty bench', note: 'Clear the bench: only the board stays, with a fresh sketch.', also: 'clear blank start over', run: () => emptyBench() },
+      { id: 'benches', name: 'Benches', note: 'Save this bench under a name, or open one of the benches kept in this browser.', also: 'save open project projects my saved keep', needs: '#btn-benches' },
+      { id: 'picture', name: 'Save a picture of the bench', note: 'The bench as it is shown, as a PNG file.', also: 'image png screenshot photo export', needs: '#view-shot' },
+      { id: 'find', name: 'Find in the sketch', note: 'Look for a word in the file that is open in the editor.', keys: 'Ctrl+F', also: 'search code text editor', run: () => findInSketch(false) },
+      { id: 'replace', name: 'Find and replace in the sketch', note: 'Put another word in its place, once or everywhere in the file.', keys: 'Ctrl+H', also: 'search code text editor rename', run: () => findInSketch(true) },
+      { id: 'find-files', name: 'Find in all files', note: 'Look for a word in every file of the sketch, or in the sketches of all boards.', also: 'search code text editor tabs everywhere project', run: () => findInSketch(false, boards().length > 1 && (sketches.get(curId) || []).length < 2 ? 'bench' : 'sketch') },
+      { id: 'tidy', name: 'Tidy the code', note: 'Set the indentation and the spaces right, in the selected lines or the whole file.', keys: 'Shift+Alt+F', also: 'format indent beautify pretty clean code editor', run: () => tidySketch() },
+    ];
+    // an action that is a button of the page is there when the button is, and presses it
+    return list.filter((a) => !a.needs || $(a.needs)).map((a) => (a.needs ? { ...a, run: press(a.needs) } : a));
+  });
+
+  function findInSketch(replace, scope) {
+    if (sideTab !== 'code') setSide('code');
+    if ($('#editor').hidden) { toast('This board runs a firmware file, so there is no sketch to look through.'); return; }
+    editor.openFind(replace, scope);
+  }
+
+  function tidySketch() {
+    if (sideTab !== 'code') setSide('code');
+    if ($('#editor').hidden) { toast('This board runs a firmware file, so there is no sketch to tidy.'); return; }
+    editor.formatCode();
+  }
+
+  // Opens the Reference tab with one function or class of its list in view.
+  function showReference(id) {
+    setSide('reference');
+    const pane = $('#pane-reference');
+    const filter = $('#api-filter', pane);
+    if (filter && filter.value) { filter.value = ''; filter.dispatchEvent(new Event('input')); }
+    const el = $$('[data-api]', pane).find((x) => x.dataset.api === id);
+    if (!el) return;
+    for (let d = el.closest('details'); d; d = d.parentElement.closest('details')) d.open = true;
+    // a class is shown from its heading on, a function in the middle of the pane
+    if (el.classList.contains('lead-api')) el.parentElement.scrollIntoView({ block: 'start' });
+    else el.scrollIntoView({ block: 'center' });
+    el.classList.add('found');
+    setTimeout(() => el.classList.remove('found'), 2400);
+  }
+
+  function openFind() {
+    if (dialogOpen()) return;
+    const at = document.activeElement;
+    findInput.value = '';
+    showDialog(findDialog, at && at !== document.body ? at : null);
+    renderFind();
+    findInput.focus();
+  }
+
+  // The picture in front of a hit: the part itself, the part an example is about, a
+  // letter as in the editor's list for a function or a class, an arrow for an action.
+  function findIcon(h) {
+    if (h.kind === 'part' || h.kind === 'example') {
+      const type = h.kind === 'part' ? h.id : h.icon;
+      if (!findThumbs.has(type)) findThumbs.set(type, thumbnail(type));
+      return findThumbs.get(type);
+    }
+    if (h.kind === 'reference') return `<i class="find-glyph ${h.glyph === 't' ? 'type' : 'fn'}">${h.glyph}</i>`;
+    return '<svg class="find-do" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5 10.5 8l-5 4.5"/></svg>';
+  }
+
+  function renderFind() {
+    const query = findInput.value;
+    const groups = PG.find.search(query);
+    findHits = [];
+    let html = '';
+    for (const g of groups) {
+      // with nothing typed the list is the shelf, and needs no heading to say so
+      if (query.trim()) html += `<li class="find-group" role="presentation">${esc(g.name)}${g.total > g.items.length ? `<small>${g.items.length} of ${g.total}</small>` : ''}</li>`;
+      for (const h of g.items) {
+        const i = findHits.push(h) - 1;
+        const side = h.keys ? `<kbd>${esc(h.keys)}</kbd>` : esc(h.cat);
+        html += `<li role="option" id="find-hit-${i}" data-i="${i}" aria-selected="${i === 0}"><span class="find-thumb">${findIcon(h)}</span><span class="find-text"><b${h.kind === 'reference' ? ' class="code"' : ''}>${esc(h.name)}</b><small>${esc(h.note)}</small></span><span class="find-cat">${side}</span></li>`;
+      }
+    }
+    findList.innerHTML = html;
+    findRows = $$('li[role="option"]', findList);
+    findSel = 0;
+    findList.hidden = !findHits.length;
+    findList.scrollTop = 0;
+    const none = $('#find-none');
+    none.hidden = findHits.length > 0;
+    none.textContent = findHits.length ? '' : `Nothing matches “${query.trim()}”.`;
+    if (findHits.length) findInput.setAttribute('aria-activedescendant', 'find-hit-0');
+    else findInput.removeAttribute('aria-activedescendant');
+    findHint();
+  }
+
+  // What Enter will do with the row that is selected.
+  function findHint() {
+    const hit = findHits[findSel];
+    $('#find-enter').textContent = FIND_ENTER[hit ? hit.kind : 'part'];
+  }
+
+  function findSelect(i, scroll) {
+    if (!findHits.length || i === findSel) return;
+    findRows[findSel].setAttribute('aria-selected', 'false');
+    findSel = i;
+    findRows[i].setAttribute('aria-selected', 'true');
+    findInput.setAttribute('aria-activedescendant', findRows[i].id);
+    // the first row of a group takes its heading along into view
+    if (scroll) (i === 0 ? findList.firstElementChild : findRows[i]).scrollIntoView({ block: 'nearest' });
+    findHint();
+  }
+
+  function findPick(i) {
+    const hit = findHits[i];
+    if (!hit) return;
+    // the focus does not go back where it was: the keys go to the bench from here on (R
+    // turns the new part, Del removes it), or to whatever the choice opens
+    dialogFrom = null;
+    closeDialog();
+    findInput.blur();
+    if (hit.kind === 'part') addFromShelf(hit.id);
+    else if (hit.kind === 'example') loadExample(hit.id);
+    else if (hit.kind === 'reference') showReference(hit.id);
+    else hit.run();
+  }
+
+  findInput.addEventListener('input', renderFind);
+  findInput.addEventListener('keydown', (e) => {
+    const n = findHits.length;
+    if (e.key === 'ArrowDown') { e.preventDefault(); if (n) findSelect((findSel + 1) % n, true); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); if (n) findSelect((findSel + n - 1) % n, true); }
+    else if (e.key === 'PageDown') { e.preventDefault(); if (n) findSelect(Math.min(n - 1, findSel + 6), true); }
+    else if (e.key === 'PageUp') { e.preventDefault(); if (n) findSelect(Math.max(0, findSel - 6), true); }
+    else if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); findPick(findSel); }
+    else if (e.key === 'Tab') e.preventDefault();    // the field is the only stop in this dialog
+  });
+  findList.addEventListener('pointermove', (e) => {
+    const row = e.target.closest('li[role="option"]');
+    if (row) findSelect(Number(row.dataset.i), false);
+  });
+  findList.addEventListener('pointerdown', (e) => { e.preventDefault(); });   // the field keeps the focus
+  findList.addEventListener('click', (e) => {
+    const row = e.target.closest('li[role="option"]');
+    if (row) findPick(Number(row.dataset.i));
+  });
+
+  // Two taps on Shift, soon after each other and with nothing else pressed or clicked in
+  // between. Shift held to type a capital or to drag does not count as a tap.
+  const SHIFT_TAP = 400;                 // ms: the longest tap, and the longest gap between two
+  let shiftDown = 0, shiftTapped = 0;
+  const shiftForget = () => { shiftDown = 0; shiftTapped = 0; };
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Shift' || e.ctrlKey || e.altKey || e.metaKey) { shiftForget(); return; }
+    if (!e.repeat) shiftDown = e.timeStamp;
+  }, true);
+  window.addEventListener('keyup', (e) => {
+    if (e.key !== 'Shift' || !shiftDown) return;
+    const tap = e.timeStamp - shiftDown <= SHIFT_TAP;
+    const second = tap && shiftTapped && shiftDown - shiftTapped <= SHIFT_TAP;
+    shiftDown = 0;
+    shiftTapped = tap && !second ? e.timeStamp : 0;
+    if (second) openFind();
+  }, true);
+  for (const type of ['pointerdown', 'wheel', 'blur']) window.addEventListener(type, shiftForget, true);
 
   /* ---------------------------------------------------------------- */
   /* The board on the bench                                           */
@@ -2271,6 +3216,24 @@ function start(hot, stored, kept) {
   $('#zoom-in').addEventListener('click', () => wb.zoomBy(1.25));
   $('#zoom-out').addEventListener('click', () => wb.zoomBy(0.8));
   $('#zoom-fit').addEventListener('click', () => wb.fit());
+  // A picture of the bench as it is shown, in either view, as a PNG file.
+  $('#view-shot').addEventListener('click', () => {
+    const name = 'blinkbench-' + ((benchId && benchName(benchId).replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase()) || exampleId || 'bench') + '.png';
+    const failed = () => toast('The picture could not be made in this browser.');
+    wb.picture(Math.max(2, Math.min(3, window.devicePixelRatio || 1))).then((canvas) => {
+      canvas.toBlob((blob) => {
+        if (!blob) { failed(); return; }
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        toast(`Saved a picture of the bench as ${name}.`);
+      }, 'image/png');
+    }).catch(failed);
+  });
   $('#btn-flow').addEventListener('click', (e) => {
     wb.showFlow = !wb.showFlow;
     e.currentTarget.setAttribute('aria-pressed', String(wb.showFlow));
@@ -2317,7 +3280,7 @@ function start(hot, stored, kept) {
     } else if (chip && chip.rt && state !== 'stopped') {
       const t = chip.rt.t / 1e6;
       detail = t < 100 ? t.toFixed(1) + ' s' : Math.round(t) + ' s';
-      if (chip.stopped && state === 'paused') detail = `${chip.lineText(chip.stopped.line)} · ${detail}`;
+      if (chip.stopped && state === 'paused') detail = `${chip.lineText(chip.stopped.line)}${chip.stopped.task ? ', task ' + chip.stopped.task : ''} · ${detail}`;
       if (state === 'running' && sim.realSpeed < sim.speed * 0.8) detail += ` · ${sim.realSpeed.toFixed(2)}× real time`;
     }
     $('span', box).textContent = detail;
@@ -2375,7 +3338,7 @@ function start(hot, stored, kept) {
   const shareDialog = $('#share-dialog');
   const importDialog = $('#import-dialog');
   const downloadDialog = $('#download-dialog');
-  const dialogs = [shareDialog, importDialog, downloadDialog, $('#file-dialog')];
+  const dialogs = [shareDialog, importDialog, downloadDialog, $('#file-dialog'), $('#find-dialog'), $('#benches-dialog')];
   const dialogOpen = () => dialogs.some((d) => !d.hidden);
   let dialogFrom = null;                 // the button that opened the dialog gets the focus back
   function showDialog(dialog, from) {
@@ -2409,6 +3372,11 @@ function start(hot, stored, kept) {
       $('#share-firmware').textContent += (withFw.length ? ' ' : '') + (data.cards
         ? 'The files on the SD card are part of it.'
         : 'The SD card holds more than 256 KB of files, so they are not part of what is shared: send the ones that matter along.');
+    }
+    if (boards().some((b) => chipOf(b) && PG.flash.fileBytes(chipOf(b)))) {
+      $('#share-firmware').textContent += ($('#share-firmware').textContent ? ' ' : '') + (flashKept()
+        ? 'The files in the flash of the board are part of it.'
+        : 'The flash of the boards holds more than 256 KB of files, so they are not part of what is shared: send the ones that matter along.');
     }
     showDialog(shareDialog, $('#btn-share'));
     $('#share-copy-link').focus();
@@ -2445,6 +3413,10 @@ function start(hot, stored, kept) {
   // Download: the sketch files of the boards as one .zip archive, a folder for each board.
   // A board that is unticked stays unticked until the page is reloaded.
   const downloadSkip = new Set();        // ids of the boards whose files are left out
+  let downloadWiring = true;             // the wiring list goes into the archive as a text file
+  const WIRING_FILE = 'wiring.txt';
+  // The wiring list and the parts list of the bench as text (wiring.js).
+  const wiringText = () => PG.wiring.text(project.parts, project.wires, benchId && benchName(benchId) ? `Wiring list: ${benchName(benchId)}` : 'Wiring list');
   let downloadSets = [];                 // what the list offers: [{ id, label, folder, files: [{ name, text }] }]
 
   // The folders the archive would hold. As the Arduino IDE wants it, the sketch itself is
@@ -2469,13 +3441,15 @@ function start(hot, stored, kept) {
 
   function renderDownload() {
     const picked = downloadSets.filter((s) => !downloadSkip.has(s.id));
-    const count = picked.reduce((n, s) => n + s.files.length, 0);
-    $('#download-list').innerHTML = downloadSets.map((s) => {
+    const count = picked.reduce((n, s) => n + s.files.length, 0) + (downloadWiring ? 1 : 0);
+    $('#download-list').innerHTML = (downloadSets.map((s) => {
       const on = !downloadSkip.has(s.id);
       return `<li class="${on ? '' : 'off'}"><label><input type="checkbox" data-board="${esc(s.id)}"${on ? ' checked' : ''}>`
         + `<span class="dl-board"><b>${esc(s.label)}</b> ${esc(s.type)}</span>`
         + `<span class="dl-files">${s.files.map((f) => esc(f.name)).join('<br>')}</span></label></li>`;
-    }).join('') || '<li class="none">There is no board on the bench.</li>';
+    }).join('') || '<li class="none">There is no board on the bench.</li>')
+      + `<li class="${downloadWiring ? '' : 'off'}"><label><input type="checkbox" data-wiring${downloadWiring ? ' checked' : ''}>`
+      + `<span class="dl-board"><b>Wiring list</b> the connections and the parts</span><span class="dl-files">${WIRING_FILE}</span></label></li>`;
     const go = $('#download-go');
     go.disabled = !count;
     go.textContent = count ? `Download ${count} ${count === 1 ? 'file' : 'files'}` : 'Download';
@@ -2485,15 +3459,43 @@ function start(hot, stored, kept) {
       : '';
   }
 
-  $('#btn-download').addEventListener('click', () => {
+  // wiring: open the dialog with the wiring list unfolded
+  function openDownload(wiring) {
     downloadSets = downloadFolders();
     for (const id of [...downloadSkip]) if (!downloadSets.some((s) => s.id === id)) downloadSkip.delete(id);
     $('#download-msg').textContent = '';
     renderDownload();
+    $('#wiring-body').innerHTML = PG.wiring.html(project.parts, project.wires);
+    $('#download-wiring').open = !!wiring;
     showDialog(downloadDialog, $('#btn-download'));
-    ($('#download-go').disabled ? $('#download-close') : $('#download-go')).focus();
+    if (wiring) { $('#download-wiring summary').focus(); $('#download-wiring').scrollIntoView({ block: 'nearest' }); }
+    else ($('#download-go').disabled ? $('#download-close') : $('#download-go')).focus();
+  }
+  $('#btn-download').addEventListener('click', () => openDownload(false));
+  $('#wiring-copy').addEventListener('click', () => copyText(wiringText()).then(
+    () => { $('#download-msg').textContent = 'The wiring list is on the clipboard, as text.'; },
+    () => { $('#download-msg').textContent = 'The browser blocked copying. Save as text gives you the same as a file.'; },
+  ));
+  $('#wiring-save').addEventListener('click', () => {
+    const name = 'blinkbench-' + (exampleId || 'bench') + '-wiring.txt';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([wiringText()], { type: 'text/plain;charset=utf-8' }));
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    $('#download-msg').textContent = `Saved as ${name}, where your browser keeps its downloads.`;
   });
   $('#download-list').addEventListener('change', (e) => {
+    if ('wiring' in e.target.dataset) {
+      downloadWiring = e.target.checked;
+      $('#download-msg').textContent = '';
+      renderDownload();
+      const box = $('#download-list input[data-wiring]');
+      if (box) box.focus();
+      return;
+    }
     const id = e.target.dataset.board;
     if (!id) return;
     if (e.target.checked) downloadSkip.delete(id); else downloadSkip.add(id);
@@ -2505,10 +3507,12 @@ function start(hot, stored, kept) {
   $('#download-close').addEventListener('click', closeDialog);
   $('#download-go').addEventListener('click', () => {
     const picked = downloadSets.filter((s) => !downloadSkip.has(s.id));
-    if (!picked.length) return;
+    const files = picked.flatMap((s) => s.files);
+    if (downloadWiring) files.push({ name: WIRING_FILE, text: wiringText() });
+    if (!files.length) return;
     const name = 'blinkbench-' + (exampleId || 'bench') + '.zip';
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([PG.zip.pack(picked.flatMap((s) => s.files))], { type: 'application/zip' }));
+    a.href = URL.createObjectURL(new Blob([PG.zip.pack(files)], { type: 'application/zip' }));
     a.download = name;
     document.body.appendChild(a);
     a.click();
@@ -2575,15 +3579,327 @@ function start(hot, stored, kept) {
 
   function openProject(data, message) {
     if (hIndex >= 0) keepCodes();
+    if (saveTimer) saveNow();
     stop();
     exampleId = exampleOf(data);
-    place(data.parts, data.wires, codesOf(data), data.scale, data.firmware, data.cards, data.tags);
+    place(data.parts, data.wires, codesOf(data), data.scale, data.firmware, data.cards, data.tags, data.flash);
+    setDebug(data.debug);
     wb.fit();
     renderExampleList();
     renderInspect();
     clearSerial(true);
     if (message) toast(message);
   }
+
+  /* ---------------------------------------------------------------- */
+  /* Copy and paste                                                   */
+  /* ---------------------------------------------------------------- */
+
+  // Ctrl+C takes the selected parts and the wires between them, Ctrl+X takes them off the
+  // bench as well, Ctrl+V puts them back on: under the pointer, or next to where they
+  // were. They travel as text on the clipboard, so another tab or another bench takes
+  // them too. The browser's own copy, cut and paste events carry it, which need no
+  // permission, and they are left alone wherever text is being edited or is selected.
+  const CLIP_START = '{"blinkbench":"parts"';
+  const CLIP_MAX = 2e6;                  // characters; no selection comes near
+  let clipText = '';                     // what this page copied last
+  let clipCount = 0;                     // how often that was pasted without a pointer to go by
+  let clipSeen = false;                  // the browser has sent the event for the key that was pressed
+  let clipLocal = false;                 // the last copy did not reach the clipboard: the browser sent no event for it
+  let benchPointer = null;               // where the pointer is over the bench, in page pixels
+
+  const typing = () => { const a = document.activeElement; return !!(a && a.closest && a.closest('input, textarea, select, [contenteditable]')); };
+  const textPicked = () => { const sel = window.getSelection && window.getSelection(); return !!sel && !sel.isCollapsed && String(sel) !== ''; };
+
+  for (const surface of [$('#bench'), $('#bench3d')]) {
+    surface.addEventListener('pointermove', (e) => { benchPointer = { x: e.clientX, y: e.clientY }; });
+    surface.addEventListener('pointerleave', () => { benchPointer = null; });
+    // a press on the bench lets go of text that was selected elsewhere on the page, as a click anywhere does
+    surface.addEventListener('pointerdown', () => { const sel = window.getSelection && window.getSelection(); if (sel && !sel.isCollapsed) sel.removeAllRanges(); });
+  }
+
+  // The selection as clipboard text, or '' when no part is selected.
+  function clipOut() {
+    const sel = wb.copySelection();
+    if (!sel) return '';
+    const out = { blinkbench: 'parts', v: 1, parts: sel.parts, wires: sel.wires };
+    // a board takes its sketch along, and the name of its firmware file
+    const boardIds = sel.parts.filter(isBoardPart).map((b) => b.id);
+    if (boardIds.length) out.codes = Object.fromEntries(boardIds.map((id) => [id, copyFiles(filesOf(id))]));
+    const fw = boardIds.filter((id) => fwInfo.has(id)).map((id) => [id, { ...fwInfo.get(id) }]);
+    if (fw.length) out.firmware = Object.fromEntries(fw);
+    return JSON.stringify(out);
+  }
+
+  // Clipboard text that anybody may have written, as parts and wires this page knows, or
+  // null. As in validProject(), everything is rebuilt from the fields that are understood.
+  function clipIn(text) {
+    text = String(text || '').trim();
+    if (!text.startsWith(CLIP_START) || text.length > CLIP_MAX) return null;
+    let d = null;
+    try { d = JSON.parse(text); } catch (_) { return null; }
+    if (!d || !Array.isArray(d.parts) || !d.parts.length || d.parts.length > 400 || !Array.isArray(d.wires) || d.wires.length > 2000) return null;
+    const types = new Map(), parts = [], wires = [], codes = {}, firmware = {};
+    for (const part of d.parts) {
+      if (!part || typeof part.type !== 'string' || !has(DEFS, part.type) || typeof part.id !== 'string' || !SAFE_ID.test(part.id) || types.has(part.id)) return null;
+      if (!Number.isFinite(part.x) || !Number.isFinite(part.y)) return null;
+      types.set(part.id, part.type);
+      parts.push({ id: part.id, type: part.type, x: part.x, y: part.y, rot: [0, 90, 180, 270].includes(part.rot) ? part.rot : 0, props: cleanProps(part.type, part.props) });
+    }
+    const end = (e) => e && typeof e.part === 'string' && types.has(e.part) && typeof e.pin === 'string' && has(DEFS[types.get(e.part)].pinMap, e.pin);
+    for (const w of d.wires) {
+      if (!w || !end(w.from) || !end(w.to)) continue;
+      wires.push({
+        id: 'w', from: { part: w.from.part, pin: w.from.pin }, to: { part: w.to.part, pin: w.to.pin },
+        color: WIRE_COLORS.some((c) => c.id === w.color) ? w.color : 'green',
+        points: Array.isArray(w.points) ? w.points.slice(0, 200).filter((pt) => pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)).map((pt) => ({ x: pt.x, y: pt.y })) : [],
+      });
+    }
+    for (const [id, type] of types) {
+      if (!BOARDS[type]) continue;
+      const list = d.codes && typeof d.codes === 'object' && Array.isArray(d.codes[id]) ? d.codes[id] : [];
+      const taken = new Set(), keep = [];
+      for (const f of list) {
+        if (keep.length >= MAX_FILES || !f || typeof f.name !== 'string' || typeof f.code !== 'string' || !FILE_NAME.test(f.name) || taken.has(f.name.toLowerCase())) continue;
+        taken.add(f.name.toLowerCase());
+        keep.push({ name: f.name, code: f.code });
+      }
+      if (keep.length && keep[0].name === MAIN_FILE) codes[id] = keep;
+      const f = d.firmware && typeof d.firmware === 'object' ? d.firmware[id] : null;
+      // a firmware file comes along only where it is loaded already: the clipboard carries its name, not the file
+      if (f && typeof f.hash === 'string' && fwImages.has(f.hash)) firmware[id] = { on: !!f.on, name: String(f.name || ''), size: Number(f.size) || 0, hash: f.hash };
+    }
+    return { parts, wires, codes, firmware };
+  }
+
+  // e: the copy or cut event, or null when the browser sent none
+  function copyParts(e, cut) {
+    if (dialogOpen() || typing() || textPicked()) return;
+    const text = clipOut();
+    if (!text) return;
+    clipText = text;
+    clipCount = 0;
+    clipLocal = !(e && e.clipboardData);
+    if (!clipLocal) { e.clipboardData.setData('text/plain', text); e.preventDefault(); }
+    if (cut) wb.deleteSelection();
+  }
+
+  function pasteParts(text) {
+    const data = clipIn(text);
+    if (!data) return false;
+    if (project.parts.length + data.parts.length > 400) { toast('The bench is full: it cannot take that many parts more.'); return true; }
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of data.parts) {
+      const b = PG.parts.partBounds(p);
+      x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h);
+    }
+    const grid = PG.parts.PITCH, snap = (v) => Math.round(v / grid) * grid;
+    // under the pointer; without one, next to where they came from, or in the middle of
+    // the view when they came from another bench
+    let at = null;
+    try { at = benchPointer ? wb.toWorld(benchPointer.x, benchPointer.y) : null; } catch (_) { at = null; }
+    if (!at && text !== clipText) at = wb.viewCentre();
+    let dx, dy;
+    if (at && Number.isFinite(at.x) && Number.isFinite(at.y)) { dx = snap(at.x - (x0 + x1) / 2); dy = snap(at.y - (y0 + y1) / 2); }
+    else { clipCount++; dx = dy = grid * 2 * clipCount; }
+    // not exactly on top of a part that lies there already
+    const taken = () => data.parts.some((p) => project.parts.some((q) => q.type === p.type && q.x === p.x + dx && q.y === p.y + dy));
+    for (let guard = 0; guard < 12 && taken(); guard++) { dx += grid * 2; dy += grid * 2; }
+    wb.paste(data, dx, dy, (copy, from) => {
+      if (!isBoardPart(copy)) return;
+      if (data.codes[from.id]) sketches.set(copy.id, copyFiles(data.codes[from.id]));
+      if (data.firmware[from.id]) fwInfo.set(copy.id, { ...data.firmware[from.id] });
+    });
+    commit();
+    return true;
+  }
+
+  // The same from the search, where no key was pressed for the browser to send an event for.
+  function clipAction(what) {
+    if (what === 'paste') {
+      const own = () => { if (!clipText || !pasteParts(clipText)) toast('There are no parts to paste. Copy some first, or press Ctrl+V for parts copied in another tab.'); };
+      // what another tab copied is on the clipboard of the computer, which a page may read only when the browser allows it
+      if (navigator.clipboard && navigator.clipboard.readText) navigator.clipboard.readText().then((text) => { if (!pasteParts(text)) own(); }, own);
+      else own();
+      return;
+    }
+    const text = clipOut();
+    if (!text) { toast(`Select the parts to ${what} first.`); return; }
+    clipText = text;
+    clipCount = 0;
+    clipLocal = true;
+    copyText(text).then(() => { clipLocal = false; }, () => { /* this page still has them */ });
+    if (what === 'cut') wb.deleteSelection();
+  }
+
+  document.addEventListener('copy', (e) => { clipSeen = true; copyParts(e, false); });
+  document.addEventListener('cut', (e) => { clipSeen = true; copyParts(e, true); });
+  document.addEventListener('paste', (e) => {
+    clipSeen = true;
+    if (dialogOpen() || typing()) return;
+    const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    if (pasteParts(text) || (clipLocal && pasteParts(clipText))) e.preventDefault();
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* Saved benches                                                    */
+  /* ---------------------------------------------------------------- */
+
+  // The bench on the bench saves itself in one place (storage.js). Benches saves it under
+  // a name besides, as many as the browser has room for, and brings one of them back.
+  const benchesDialog = $('#benches-dialog');
+  const benchesList = $('#benches-list');
+  let benchAsk = null;                   // the row that is being renamed or is about to be deleted: { id, what }
+
+  function benchName(id) {
+    const b = storage.benches().find((x) => x.id === id);
+    return b ? b.name : '';
+  }
+
+  // The saved bench that is on the bench from now on; null: none of them.
+  function setBench(id) {
+    benchId = id && benchName(id) ? id : null;
+    showBenchName();
+  }
+
+  function showBenchName() {
+    const name = benchId ? benchName(benchId) : '';
+    const el = $('#bench-name');
+    el.textContent = name;
+    el.hidden = !name;
+    $('#btn-benches').title = name
+      ? `“${name}” is on the bench, and every change is saved into it. Open, save or delete the benches kept in this browser`
+      : 'Save this bench under a name, or open one of the benches kept in this browser';
+  }
+
+  const benchDate = (time) => {
+    try { return new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }); } catch (_) { return new Date(time).toLocaleString(); }
+  };
+
+  function renderBenches(message) {
+    const list = storage.benches();
+    const name = benchId ? benchName(benchId) : '';
+    $('#benches-current').textContent = name
+      ? `On the bench now: “${name}”. Every change is saved into it.`
+      : 'The bench you are working on has no name. It is kept as it is until you open another bench or an example.';
+    $('#benches-label').textContent = name ? 'Save a copy under another name' : 'Save this bench under a name';
+    $('#benches-msg').textContent = message || '';
+    benchesList.innerHTML = list.length ? list.map((b) => {
+      const cur = b.id === benchId, quoted = `“${esc(b.name).replace(/"/g, '&quot;')}”`;
+      if (benchAsk && benchAsk.id === b.id && benchAsk.what === 'rename') {
+        return `<li data-bench="${b.id}"><form class="bench-ask"><input type="text" maxlength="${storage.MAX_NAME}" value="${esc(b.name).replace(/"/g, '&quot;')}" aria-label="New name for ${quoted}" autocomplete="off" spellcheck="false"><button class="btn small primary" type="submit">Rename</button><button class="btn small" type="button" data-act="cancel">Cancel</button></form></li>`;
+      }
+      if (benchAsk && benchAsk.id === b.id && benchAsk.what === 'delete') {
+        return `<li data-bench="${b.id}"><div class="bench-ask"><span>Delete ${quoted}? It cannot be brought back.</span><button class="btn small bench-del" data-act="really">Delete</button><button class="btn small" data-act="cancel">Keep</button></div></li>`;
+      }
+      return `<li data-bench="${b.id}"${cur ? ' class="cur"' : ''}>
+        <button class="bench-open" data-act="open"${cur ? ' disabled' : ` title="Put ${quoted} on the bench"`}><b>${esc(b.name)}</b><small>${cur ? 'On the bench now' : esc(benchDate(b.time))}</small></button>
+        <button class="btn small" data-act="rename" aria-label="Rename ${quoted}">Rename</button>
+        <button class="btn small" data-act="delete" aria-label="Delete ${quoted}">Delete</button>
+      </li>`;
+    }).join('') : '<li class="bench-none">No bench has been saved under a name yet.</li>';
+  }
+
+  $('#btn-benches').addEventListener('click', () => {
+    benchAsk = null;
+    $('#benches-name').value = '';
+    renderBenches();
+    showDialog(benchesDialog, $('#btn-benches'));
+    $('#benches-name').focus();
+  });
+  $('#benches-close').addEventListener('click', closeDialog);
+  $('#benches-new').addEventListener('click', () => { closeDialog(); emptyBench(); });
+
+  // Save: the bench as it is now becomes a saved bench of its own, and the one to work on.
+  $('#benches-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const field = $('#benches-name');
+    if (!field.value.trim()) { renderBenches('Give the bench a name first.'); field.focus(); return; }
+    if (saveTimer) saveNow();                 // the bench that is left gets its last changes
+    const entry = storage.benchAdd(field.value, exportProject());
+    if (!entry) {
+      renderBenches('The storage of this browser is full, so the bench could not be saved. Delete a saved bench you do not need, or keep this one as a file with Share.');
+      return;
+    }
+    const copy = !!benchId;
+    setBench(entry.id);
+    saveNow();
+    field.value = '';
+    benchAsk = null;
+    renderBenches(copy ? `Saved as “${entry.name}”. Changes go into “${entry.name}” from now on.` : `Saved as “${entry.name}”. It keeps saving itself after every change.`);
+  });
+
+  // The firmware files a project names, fetched from the browser's storage when they are not loaded yet.
+  function fetchFirmware(data) {
+    const fw = data.firmware && typeof data.firmware === 'object' ? data.firmware : {};
+    const hashes = [...new Set(Object.values(fw).map((f) => f && f.hash).filter((h) => typeof h === 'string' && !fwImages.has(h)))];
+    return Promise.all(hashes.map((hash) => PG.firmware.store.get(hash)
+      .then((rec) => (rec ? PG.firmware.load(rec.bytes, rec.name) : null))
+      .then((r) => { if (r && r.ok && r.image.hash === hash) fwImages.set(hash, r.image); }, () => {})));
+  }
+
+  function openBench(id) {
+    const name = benchName(id);
+    const data = storage.benchGet(id);
+    const problem = data ? validProject(data) : 'That bench is no longer in the storage of this browser.';
+    if (problem) { renderBenches(problem); return; }
+    fetchFirmware(data).then(() => {
+      if (!benchName(id)) { renderBenches('That bench is no longer in the storage of this browser.'); return; }
+      benchNext = id;
+      openProject(data, `Opened “${name}”. Undo brings back the bench you had before.`);
+      closeDialog();
+      run();
+    });
+  }
+
+  benchesList.addEventListener('click', (e) => {
+    const row = e.target.closest('li[data-bench]');
+    const act = e.target.closest('[data-act]');
+    if (!row || !act) return;
+    const id = row.dataset.bench;
+    const focusRow = (sel) => { const el = benchesList.querySelector(`li[data-bench="${id}"] ${sel}`); if (el) el.focus(); };
+    switch (act.dataset.act) {
+      case 'open': openBench(id); break;
+      case 'rename': benchAsk = { id, what: 'rename' }; renderBenches(); focusRow('input'); { const f = benchesList.querySelector('input'); if (f) f.select(); } break;
+      case 'delete': benchAsk = { id, what: 'delete' }; renderBenches(); focusRow('[data-act="cancel"]'); break;
+      case 'cancel': { const back = benchAsk ? benchAsk.what : 'rename'; benchAsk = null; renderBenches(); focusRow(`[data-act="${back}"]`); break; }
+      case 'really': {
+        const name = benchName(id);
+        benchAsk = null;
+        if (!storage.benchRemove(id)) { renderBenches('The browser did not let the page change its storage.'); break; }
+        const was = id === benchId;
+        if (was) { setBench(null); saveNow(); }
+        renderBenches(was ? `Deleted “${name}”. What is on the bench stays there, without a name.` : `Deleted “${name}”.`);
+        $('#benches-name').focus();
+        break;
+      }
+      default:
+    }
+  });
+  benchesList.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const row = e.target.closest('li[data-bench]');
+    const field = row && row.querySelector('input');
+    if (!field) return;
+    const id = row.dataset.bench;
+    if (!field.value.trim()) { field.focus(); return; }
+    const name = storage.benchRename(id, field.value);
+    benchAsk = null;
+    renderBenches(name ? `Renamed to “${name}”.` : 'The browser did not let the page change its storage.');
+    showBenchName();
+    const back = benchesList.querySelector(`li[data-bench="${id}"] [data-act="rename"]`);
+    if (back) back.focus();
+  });
+  // Escape takes back a question in a row first; the next one closes the dialog
+  benchesList.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !benchAsk) return;
+    e.stopPropagation();
+    const { id, what } = benchAsk;
+    benchAsk = null;
+    renderBenches();
+    const back = benchesList.querySelector(`li[data-bench="${id}"] [data-act="${what}"]`);
+    if (back) back.focus();
+  });
 
   /* ---------------------------------------------------------------- */
   /* Keyboard                                                         */
@@ -2603,6 +3919,10 @@ function start(hot, stored, kept) {
     if (mod && key === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if (mod && key === 'y') { e.preventDefault(); redo(); return; }
     if (mod && key === 'd') { e.preventDefault(); wb.duplicateSelection(); return; }
+    // Copy, cut and paste are done by the events of those names (see "Copy and paste").
+    // A browser that sends none while no text is selected gets the same a moment later.
+    if (mod && !e.shiftKey && !e.altKey && (key === 'c' || key === 'x')) { clipSeen = false; setTimeout(() => { if (!clipSeen) copyParts(null, key === 'x'); }, 60); return; }
+    if (mod && !e.shiftKey && !e.altKey && key === 'v') { clipSeen = false; setTimeout(() => { if (!clipSeen && clipText) pasteParts(clipText); }, 60); return; }
     if (mod || e.altKey) return;
     switch (key) {
       case 'Delete': case 'Backspace': if (wb.deleteSelection()) e.preventDefault(); break;
@@ -2696,6 +4016,9 @@ function start(hot, stored, kept) {
     if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
     const baud = Number(localStorage.getItem(STORE_KEY + ':baud'));
     if ([...$('#serial-baud').options].some((o) => Number(o.value) === baud)) setMonitorBaud(baud, false);
+    const eol = localStorage.getItem(STORE_KEY + ':eol');
+    if ([...$('#serial-eol').options].some((o) => o.value === eol)) $('#serial-eol').value = eol;
+    if (localStorage.getItem(STORE_KEY + ':times') === '1') setSerialTimes(true, false);
   } catch (_) { /* optional */ }
 
   renderPalette();
@@ -2707,7 +4030,9 @@ function start(hot, stored, kept) {
   const savedOk = saved && !validProject(saved);
   if (savedOk) {
     exampleId = exampleOf(saved);
-    place(saved.parts, saved.wires, codesOf(saved), saved.scale, saved.firmware, saved.cards, saved.tags);
+    if (saved === stored) benchNext = storage.benchCurrent();     // it came back as the saved bench it was
+    place(saved.parts, saved.wires, codesOf(saved), saved.scale, saved.firmware, saved.cards, saved.tags, saved.flash);
+    setDebug(saved.debug);
     renderExampleList();
     renderInspect();
     run();
@@ -2737,7 +4062,7 @@ function start(hot, stored, kept) {
   if (window.claude && window.claude.hot && window.claude.hot.snapshot) {
     window.claude.hot.snapshot(() => ({ project: exportProject(), side: sideTab }));
   }
-  window.addEventListener('pagehide', () => { clearTimeout(saveTimer); storage.save(exportProject()); });
+  window.addEventListener('pagehide', () => { clearTimeout(saveTimer); storage.save(exportProject(), benchId); });
 }
 
 // Reading the saved bench takes a moment (the cookie is compressed), so the app starts after it.
@@ -2752,8 +4077,8 @@ function boot(hot) {
       .then((rec) => (rec ? PG.firmware.load(rec.bytes, rec.name) : null))
       .then((r) => { if (r && r.ok && r.image.hash === hash) kept.set(hash, r.image); }, () => {}));
     return Promise.all(fetched).then(() => {
-      // files no board of the saved bench names any more are forgotten
-      if (saved) PG.firmware.store.prune(new Set(hashes));
+      // files that no board names any more are forgotten: neither on the bench that comes back nor on one saved under a name
+      if (saved) PG.firmware.store.prune(new Set([...hashes, ...storage.benchFirmware()]));
       start(hot || {}, stored, kept);
     });
   });

@@ -94,6 +94,7 @@ class Chip {
     this.breakLines = new Set();      // the same as places in the running sketch
     this.stopped = null;              // { line, fn } while the sketch waits at a statement
     this.flashMem = new Map();        // Preferences: group name -> Map(key -> { kind, v }); survives every reset
+    this.nvm = null;                  // the EEPROM block and the files in the flash (flash.js: Store), made on first use
     this.flashSeq = 0;
     this.rtcMem = null;               // RTC_DATA_ATTR values, kept only through deep sleep
     this.sleep = null;                // { leftUs, ext0, slept } while the chip is in deep sleep
@@ -168,7 +169,7 @@ class Chip {
     return this.flashMem.get(name);
   }
   flashChanged() { this.flashSeq++; }
-  clearFlash() { this.flashMem = new Map(); this.flashSeq++; }
+  clearFlash() { this.flashMem = new Map(); this.nvm = null; this.flashSeq++; }
   // What is stored, for display: [{ group, key, kind, value }]
   flashEntries() {
     const out = [];
@@ -220,6 +221,7 @@ class Simulator {
     this.air.capture.hide.add('beacon');
     this.routers = new Map();         // router part id -> Router
     this.laptop = new Laptop(this.air);   // the computer whose browser the Network tab is
+    this.inet = this.makeOutside();   // what the uplink of a router leads to: a time server and an MQTT broker (inet.js)
     this.posCache = new Map();
     this.net = { log: [], pending: [], seq: 0 };   // the requests of the Network tab
     this.timers = [];                 // what is due at a bench time: [{ t, run }] (see at())
@@ -961,7 +963,67 @@ class Simulator {
     this.air.reset();
     this.routers = new Map();
     this.laptop = new Laptop(this.air);
+    this.inet = this.makeOutside();
     this.syncRouters();
+  }
+
+  /* ---- the outside: what a router's uplink leads to ---- */
+
+  makeOutside() {
+    const out = new PG.inet.Outside(this.air);
+    out.onRefuse = (r) => this.outsideSilent(r);
+    return out;
+  }
+
+  // The board behind an address on the network of a router, or null.
+  chipOn(router, ip) {
+    return this.chipList.find((c) => c.netDev && c.netDev.staNet.up && c.netDev.staNet.ip === ip && (router.aps[2].stations.has(c.netDev.sta.mac) || router.aps[5].stations.has(c.netDev.sta.mac))) || null;
+  }
+
+  // A packet went out through a router and met nothing that answers: say so once, on the
+  // board that sent it.
+  outsideSilent(r) {
+    const e = r.router.inner(r.proto, r.sport);
+    const chip = e ? this.chipOn(r.router, e.ip) : null;
+    if (!chip) return;
+    const only = 'Out there this simulator has a time server (NTP, UDP port 123) and an MQTT broker (TCP port 1883), under any host name, and nothing else';
+    let text;
+    if (r.kind === 'nohost') text = `${r.dst} does not exist: nothing answers at that address. ${only}; their addresses start with 203.0.113.`;
+    else if (r.kind === 'udp') text = `The UDP packet to port ${r.dport} of ${r.dst} got no answer: nothing listens there. ${only}.`;
+    else text = `The connection to port ${r.dport} of ${r.dst} was refused: nothing listens there. ${only}: no web servers${r.dport === 443 || r.dport === 8883 ? ', and no encryption, so neither HTTPS nor MQTT over TLS (port 8883). Use port 1883 for MQTT' : r.dport === 80 ? ', so an HTTP request only works between the boards on the bench' : ''}.`;
+    this.addSticky(`${chip.id}/inet-${r.kind}-${r.kind === 'nohost' ? r.dst : r.dport}`, 'warn', text, null, chip.rt ? chip.rt.L : undefined, chip.id);
+  }
+
+  // A packet for the outside reached a router whose uplink is off.
+  outsideOff(router, pkt) {
+    const chip = this.chipOn(router, pkt.src);
+    if (!chip) return;
+    this.addSticky(`${chip.id}/inet-off`, 'warn', `${router.label} has no way out: its uplink is switched off, so a packet for ${pkt.dst} ends there. Switch "Uplink" on in the settings of the router to reach the time server and the MQTT broker.`, null, chip.rt ? chip.rt.L : undefined, chip.id);
+  }
+
+  // The state of the MQTT broker, for the Network tab:
+  // { clients: [{ id, label, online, keep, subs, will }], retained: [{ topic, payload, from }], log, seq }
+  mqtt() {
+    const b = this.inet.broker;
+    const who = (addr, port) => {
+      for (const r of this.routers.values()) {
+        if (r.wanIp !== addr) continue;
+        const e = r.inner('tcp', port);
+        const chip = e ? this.chipOn(r, e.ip) : null;
+        return chip ? chip.label : r.label;
+      }
+      return '';
+    };
+    return { clients: b.clients().map((c) => ({ ...c, label: c.online ? who(c.addr, c.port) : '' })), retained: [...b.retained.values()], log: b.log, seq: b.seq };
+  }
+
+  // A message from the form of the Network tab: it enters the broker as if a client had sent it.
+  mqttPublish(topic, text, retain) {
+    topic = String(topic);
+    if (this.state === 'stopped') return 'The broker runs with the simulation: press Compile first.';
+    if (!PG.inet.validTopic(topic)) return topic ? 'A topic to publish on has no + and no #.' : 'Name a topic, for example bench/led.';
+    this.air.as(this.now, () => this.inet.broker.publish({ from: 'Network tab', topic, payload: PG.ip.toBytes(String(text)), qos: 0, retain: !!retain }));
+    return '';
   }
 
   // The routers on the bench, with the settings of their parts.
@@ -982,18 +1044,20 @@ class Simulator {
           const used = new Set([...this.routers.values()].map((x) => x.o.subnet));
           let subnet = 1;
           while (used.has(subnet) || subnet === 4) subnet++;
-          r = new Router(this.air, { id: part.id, label: this.labels[part.id] || 'Router', mac: `D8:47:32:5C:${hex2(subnet * 16)}:00`, pos: () => this.posOf(part.id), subnet });
+          r = new Router(this.air, { id: part.id, label: this.labels[part.id] || 'Router', mac: `D8:47:32:5C:${hex2(subnet * 16)}:00`, pos: () => this.posOf(part.id), subnet,
+            outside: this.inet, noWay: (pkt) => this.outsideOff(r, pkt) });
           this.routers.set(part.id, r);
           this.laptop.plug(r);
         }
         const q = part.props;
         // a router without a name, or with a password WPA2 does not take, stays off the air
         const ok = q.power !== false && String(q.ssid || '') !== '' && routerPassOk(q.pass);
-        r.apply({ power: ok, ssid: String(q.ssid || ''), pass: String(q.pass || ''), band: String(q.band || 'both'), ch2: Number(q.ch2) || 6, ch5: Number(q.ch5) || 36 });
+        r.apply({ power: ok, ssid: String(q.ssid || ''), pass: String(q.pass || ''), band: String(q.band || 'both'), ch2: Number(q.ch2) || 6, ch5: Number(q.ch5) || 36, uplink: q.uplink !== false });
         const s = this.simOf(part);
         s.on = q.power !== false;
         s.bands = r.bands();
         s.stations = r.stations().length;
+        s.uplink = r.online;
         s.stamp = r.radios[2].stamp + r.radios[5].stamp;
       }
     });
@@ -1213,7 +1277,7 @@ class Simulator {
       if (!fits.length) {
         this.failRequest(rec, chosen
           ? `${rec.host} is not an address on "${chosen.ssid}", whose addresses start with ${chosen.ip.slice(0, chosen.ip.lastIndexOf('.') + 1)}. On it: ${list(chosen) || 'nobody yet'}.`
-          : `No network of this computer leads to ${rec.host}. It can reach ${everyone()}. There is no internet behind the simulated networks.`);
+          : `No network of this computer leads to ${rec.host}. It can reach ${everyone()}. There are no web sites behind the routers: out there this simulator has a time server and an MQTT broker only.`);
         return;
       }
       // two boards may each have opened a network with the same addresses: take the one that has this address in use
@@ -1226,7 +1290,7 @@ class Simulator {
       const h = n.hosts.find((x) => x.name && x.name.toLowerCase() === name);
       if (h) { go(h.ip, n); return; }
     }
-    this.failRequest(rec, `The name "${rec.host}" is not known on ${chosen ? `"${chosen.ssid}"` : 'any network of this computer'}. A router knows the boards that joined it under their host name (WiFi.setHostname(), or esp32- and the end of the MAC address); the network of a board has no name server, so use the address there. Reachable: ${everyone()}.`);
+    this.failRequest(rec, `The name "${rec.host}" is not known on ${chosen ? `"${chosen.ssid}"` : 'any network of this computer'}. A router knows the boards that joined it under their host name (WiFi.setHostname(), or esp32- and the end of the MAC address); the network of a board has no name server, so use the address there. There are no web sites behind the routers: out there this simulator has a time server and an MQTT broker only. Reachable: ${everyone()}.`);
   }
 
   // Why a request of the Network tab failed, in words.
@@ -1349,6 +1413,9 @@ class Simulator {
     for (const [chip, code, factory, checked, image] of built) {
       chip.code = code;
       chip.files = checked.res ? checked.res.files : [MAIN_FILE];
+      chip.macros = checked.res ? checked.res.macros : null;
+      chip.watchCache = null;
+      chip.breakConds = null;          // read again: the #define names may have changed
       this.placeBreaks(chip);
       chip.factory = factory;
       chip.image = image || null;
@@ -1402,15 +1469,19 @@ class Simulator {
     chip.t0 = this.now + BOOT_US;
     // only a wake-up from deep sleep finds the RTC memory as it was left
     if (reason !== 'DEEPSLEEP_RESET') chip.rtcMem = null;
+    // the clock of the chip (timelib.js) runs on through a restart and through deep sleep
+    if (reason === 'POWERON_RESET') chip.sysTime = null;
     rt.rtcMem = chip.rtcMem;
     rt.wakeCause = reason === 'DEEPSLEEP_RESET' ? cause || 0 : 0;
     chip.sleep = null;
-    rt.setBreaks(chip.breakLines);
+    rt.setBreaks(chip.breakLines, chip.breakConds);
     chip.stopped = null;
     chip.trace.reset();
     const factory = chip.factory;
     if (chip.image) this.firmwareNotes(chip, chip.image);
-    chip.main = chip.image ? PG.firmware.program(chip.image, rt, chip) : (function* () {
+    // A sketch is the loop task of FreeRTOS, and the scheduler of rtos.js runs it. While the
+    // sketch makes no task of its own, that is the same as running it directly.
+    chip.main = chip.image ? PG.firmware.program(chip.image, rt, chip) : PG.rtos.scheduler(rt, (function* () {
       const prog = yield* factory(rt);
       yield* prog.setup();
       rt.returned();
@@ -1418,8 +1489,9 @@ class Simulator {
         yield* prog.loop();
         rt.returned();
         if (rt.tick(LOOP_US)) yield;
+        if (rt.multi) yield* rt.rtos.loopTurn();
       }
-    })();
+    })());
     chip.run = 'running';
     this.structDirty = true;
     // A chip that is held in reset, by EN or by a supply that is too low, says nothing
@@ -1527,6 +1599,7 @@ class Simulator {
     for (const chip of this.chipList) {
       this.dropNet(chip);
       this.irQuiet(chip);
+      if (chip.rt) PG.flash.powerOff(chip);      // what the EEPROM library had not committed is gone
       chip.rt = null;
       chip.main = null;
       chip.image = null;
@@ -1561,6 +1634,8 @@ class Simulator {
   /* ---- debugger ---- */
 
   // list: the breakpoints of a board as [file name, line]; a plain line means the sketch itself.
+  // A third entry { cond, hits } gives a breakpoint a condition, an expression in the
+  // language of the sketch, and says at which time round it first stops.
   setBreakpoints(chip, list) {
     chip.breakList = [...list].map((b) => (Array.isArray(b) ? b : [chip.files[0], b]));
     this.placeBreaks(chip);
@@ -1569,12 +1644,58 @@ class Simulator {
   // The running sketch knows its files by their position: a breakpoint in a file it does
   // not have (one that was added since Compile) waits for the next start.
   placeBreaks(chip) {
+    const before = chip.breakConds || new Map();
     chip.breakLines = new Set();
-    for (const [name, line] of chip.breakList) {
+    chip.breakConds = new Map();
+    for (const [name, line, extra] of chip.breakList) {
       const i = chip.files.indexOf(name);
-      if (i >= 0) chip.breakLines.add(i * FILE_STEP + line);
+      if (i < 0) continue;
+      const place = i * FILE_STEP + line;
+      chip.breakLines.add(place);
+      const text = extra && extra.cond ? String(extra.cond).trim() : '';
+      const hits = extra && extra.hits > 1 ? Math.floor(extra.hits) : 1;
+      const old = before.get(place);
+      if (old && old.text === text && old.hits === hits) { if (text || hits > 1) chip.breakConds.set(place, old); continue; }
+      // a new or changed condition counts from the start, and what was said about the old one is gone
+      if (chip.rt && chip.rt.bpHits) chip.rt.bpHits.delete(place);
+      this.dropSticky(`${chip.id}/bp-${place}/`);
+      if (!text && hits < 2) continue;
+      const read = text && PG.debug ? PG.debug.parse(text, chip.macros) : {};
+      chip.breakConds.set(place, { text, hits, tree: read.tree || null, error: read.error ? read.error.replace(/\.$/, '') : null });
     }
-    if (chip.rt) chip.rt.setBreaks(chip.breakLines);
+    for (const place of before.keys()) if (!chip.breakConds.has(place)) this.dropSticky(`${chip.id}/bp-${place}/`);
+    if (chip.rt) chip.rt.setBreaks(chip.breakLines, chip.breakConds);
+  }
+
+  // The watch list of a board, as the page keeps it: [text] -> [{ text, type, value, state }]
+  // with state 'ok', 'scope' (a name that is not there where the sketch stands) or 'error'.
+  // While the sketch runs an expression sees the global variables; at a stop the local ones too.
+  watches(chip, texts) {
+    const rt = chip && chip.rt;
+    if (!rt || !PG.debug || chip.image) return texts.map((text) => ({ text, type: '', value: '', state: 'off' }));
+    if (!chip.watchCache) chip.watchCache = new Map();
+    const list = texts.map((text) => {
+      let w = chip.watchCache.get(text);
+      if (!w) { w = { text, ...PG.debug.parse(text, chip.macros) }; chip.watchCache.set(text, w); }
+      return w;
+    });
+    if (chip.watchCache.size > 200) chip.watchCache = new Map();
+    const at = chip.stopped && rt.frameVars;
+    return PG.debug.watch(rt, list, at ? rt.frameVars : null, at ? rt.frameFn : null);
+  }
+
+  // Can this be the condition of a breakpoint or an entry of the watch list? '' or what is wrong.
+  checkExpression(chip, text) {
+    if (!PG.debug) return '';
+    const r = PG.debug.parse(text, chip ? chip.macros : null);
+    return r.error || '';
+  }
+
+  // The tasks of a board, for the debugger: [{ name, prio, core, state, line, current }]
+  // with line as a place in the sketch. Empty while the sketch has made no task of its own.
+  tasks(chip) {
+    const rt = chip && chip.rt;
+    return rt && PG.rtos ? PG.rtos.list(rt) : [];
   }
 
   // Runs one board on to its next line; the others run along for the same time. 'over'
@@ -1591,17 +1712,20 @@ class Simulator {
   variables(chip) {
     const rt = chip && chip.rt;
     if (!rt) return { globals: [], locals: null, fn: null };
-    const read = (rows) => rows.map(([name, get, type]) => {
+    // type: as the sketch wrote it, where the compiler knows ("uint32_t", "TaskHandle_t", "char *")
+    const read = (rows) => rows.map(([name, get, type, written]) => {
       let value;
       try { value = describeValue(get(), type); } catch (_) { value = 'not set yet'; }
-      return { name, type, value };
+      // a pointer or a handle that points at nothing reads as the sketch wrote it
+      if (value === '0' && written && /(\*|Handle_t)$/.test(written)) value = 'NULL';
+      return { name, type: written || type, value };
     });
     let globals = [], locals = null;
     try { if (rt.vars) globals = read(rt.vars()); } catch (_) { globals = []; }
     if (chip.stopped && rt.frameVars) {
       try { locals = read(rt.frameVars()); } catch (_) { locals = null; }
     }
-    return { globals, locals, fn: chip.stopped ? rt.frameFn : null };
+    return { globals, locals, fn: chip.stopped ? rt.frameFn : null, task: chip.stopped ? chip.stopped.task : null };
   }
 
   serialInput(chip, text) { if (chip && chip.rt) chip.rt.serialInput(text); }
@@ -1653,7 +1777,10 @@ class Simulator {
       else if (rt.broke) {
         // the sketch reached a breakpoint, or finished a step
         rt.broke = false;
-        chip.stopped = { line: rt.L, fn: rt.frameFn };
+        chip.stopped = { line: rt.L, fn: rt.frameFn, task: rt.multi && rt.task ? rt.task.name : null, note: rt.bpNote || null };
+        if (rt.bpNote) {
+          this.addSticky(`${chip.id}/bp-${rt.L}/`, 'warn', `The breakpoint on ${chip.lineText(rt.L)} stopped the sketch because its condition cannot be worked out: ${rt.bpNote.why}. The condition is "${rt.bpNote.text}". Until it is corrected the sketch stops there every time.`, null, rt.L, chip.id);
+        }
         this.state = 'paused';
         if (this.hooks.state) this.hooks.state();
       }

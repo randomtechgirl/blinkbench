@@ -53,6 +53,8 @@ const ADC_NOISE = 7;
 const ADC_SOURCE = 15000;
 const ADC_LEAK = 13e6;
 const OUT_R = 30;                    // output resistance of a GPIO driver, ohms
+// true when a powered ring, strip or matrix of WS2812 LEDs has its DIN pin on this GPIO
+const neoOn = (host, gpio) => ['neopixel', 'strip', 'neomatrix'].some((type) => host.partsOn(type, 'DIN', gpio).length > 0);
 const PULL_R = 45000;                // internal pull-up / pull-down, ohms
 
 class SketchCrash extends Error {
@@ -208,7 +210,10 @@ function mulberry32(seed) {
 
 // A variable's value as the debugger shows it. `type` is the C++ type as written.
 function describeValue(v, type) {
+  if (v === null && type.endsWith('[]')) return 'NULL';         // a pointer that points at nothing
   if (v === undefined || v === null) return '?';
+  // a pointer at a variable: what it points at
+  if (isBox(v)) { let at; try { at = v.v; } catch (_) { return 'pointer'; } return '-> ' + describeValue(at, type.endsWith('[]') ? type.slice(0, -2) : type); }
   if (type === 'bool') return v ? 'true' : 'false';
   if (type === 'char') {
     const c = Number(v) & 255;
@@ -239,6 +244,15 @@ function describeValue(v, type) {
 /* ------------------------------------------------------------------ */
 /* Runtime                                                            */
 /* ------------------------------------------------------------------ */
+
+// Libraries in files of their own, loaded after this one: rtos.js (FreeRTOS and the hardware
+// timers), flash.js (EEPROM and the file systems in the flash) and timelib.js (the clock and
+// MQTT). Each may have
+//   classes          { Name: class }      what a sketch declares objects of
+//   objects(rt)      { Name: object }     the objects that are simply there, like Serial
+//   functions(rt)    { name: function }   the plain functions, as in buildFunctions()
+//   STRUCTS          { name: () => ({}) } structs of the library a sketch declares
+const extraLibs = () => [PG.rtos, PG.flash, PG.timelib].filter(Boolean);
 
 class Runtime {
   constructor(host) {
@@ -284,6 +298,12 @@ class Runtime {
     this.pwmPins = [];          // the pins that ever had PWM: they are watched for an infrared carrier
     this.irqOff = false;
     this.inISR = false;
+    // FreeRTOS, in rtos.js: nothing of it is in the way while the sketch has made no task
+    this.rtos = null;           // the scheduler of this board
+    this.task = null;           // the task whose code is running
+    this.multi = false;         // true from the first xTaskCreate() on
+    this.switchAt = Infinity;   // when tick() has to hand over to the scheduler
+    this.resched = false;       // set in front of a yield that means "switch tasks", not "end of the frame"
     this.rand = Math.random;
     this.i2c = new Map();       // address -> display model, read by the parts
     this.neo = new Map();       // gpio -> { colors: Uint32Array, seq }
@@ -300,7 +320,12 @@ class Runtime {
     this.rfids = [];            // MFRC522 objects of the sketch
     // WiFi and what builds on it live in netlib.js
     this.o = { Serial: this.serial, Serial1: this.uarts[1], Serial2: this.uarts[2], Wire: this.wire, SPI: this.spi, WiFi: new PG.netlib.WiFiClass(this), ESP: new EspClass(this), SD: new SDClass(this), IrReceiver: new IRrecv(this), IrSender: new IRsend(this) };
-    this.cls = { Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_SSD1306, Adafruit_ILI9341, XPT2046_Touchscreen, Adafruit_MPU6050, Adafruit_BME280, RTC_DS3231, DateTime, Preferences, Ticker, RF24, Keypad, TM1637Display, Stepper, AccelStepper, OneWire, DallasTemperature, File, LedControl, IRrecv, IRsend, MFRC522, ...PG.netlib.classes };
+    this.cls = { Servo, DHT, Adafruit_NeoPixel, LiquidCrystal_I2C, Adafruit_SSD1306, Adafruit_ILI9341, XPT2046_Touchscreen, Adafruit_MPU6050, Adafruit_BME280, PCF8574, Adafruit_ADS1115, RTC_DS3231, DateTime, Preferences, Ticker, RF24, Keypad, TM1637Display, Stepper, AccelStepper, OneWire, DallasTemperature, File, LedControl, IRrecv, IRsend, MFRC522, TinyGPSPlus, ...PG.netlib.classes };
+    // the libraries that live in files of their own add their objects and classes
+    for (const lib of extraLibs()) {
+      if (lib.objects) Object.assign(this.o, lib.objects(this));
+      if (lib.classes) Object.assign(this.cls, lib.classes);
+    }
     this.f = buildFunctions(this);
   }
 
@@ -338,6 +363,8 @@ class Runtime {
     this.t += us === undefined ? TICK_US : us;
     if (this.events.length && this.events[0].t <= this.t) this.advanceTo(this.t);
     if (this.irqCheck) this.pollInterrupts();
+    // the time slice of the task is over, or a task that waited is due
+    if (this.t >= this.switchAt && !this.inISR && !this.irqOff) { this.resched = true; return true; }
     if (--this.budget <= 0) {
       // Out of host CPU for this frame: jump the clock so wall time stays in sync.
       if (this.t < this.frameTarget) this.advanceTo(this.frameTarget);
@@ -352,6 +379,8 @@ class Runtime {
       else this.host.warn('cb-delay', `delay() was called inside ${this.isrWhat}. That holds up the timers and the WiFi of the chip, so the simulator skips the wait. Set a flag there and do the waiting in loop().`);
       return;
     }
+    // with tasks only the one that waits stands still; the others go on
+    if (this.multi) { yield* this.rtos.sleep(end); return; }
     for (;;) {
       this.advanceTo(Math.min(end, this.frameTarget));
       if (this.t >= end) return;
@@ -378,28 +407,44 @@ class Runtime {
   }
 
   // A struct of the libraries that a sketch declares as a variable.
-  struct(name) { return (LIB_STRUCTS[name] || PG.netlib.STRUCTS[name])(); }
+  struct(name) {
+    const make = LIB_STRUCTS[name] || PG.netlib.STRUCTS[name] || extraLibs().map((lib) => lib.STRUCTS && lib.STRUCTS[name]).find(Boolean);
+    return make();
+  }
   // A struct the sketch defines: returns the function that makes one.
-  structType(name, rows) { return PG.netlib.structType(this, name, rows); }
+  structType(name, rows) {
+    const make = PG.netlib.structType(this, name, rows);
+    if (name === 'tm') this.tmType = make;        // what localtime() hands back (timelib.js)
+    if (name === 'timeval') this.timevalType = make;
+    return make;
+  }
   ip4(a, b, c, d) { return PG.netlib.ip4(a, b, c, d); }
 
   /* ---- debugger ---- */
 
   // Called in front of every statement while rt.bp is set. True means: stop here.
-  brk(locals, fn) {
+  // later: set for every statement of a line but its first. A breakpoint stops at the first
+  // one, so a line with several statements counts once and a line inside a loop every time round.
+  brk(locals, fn, later) {
     if (this.inISR) return false;
     const L = this.L, d = this.d;
-    const fresh = L !== this.hookL || d !== this.hookD;      // a line counts once, however many statements it holds
     this.hookL = L;
     this.hookD = d;
     let hit = false;
     const st = this.stepMode;
-    if (st) {
+    if (st && st.task === this.task) {            // a step stays in the task it was started in
       if (st.kind === 'into') hit = L !== st.line || d !== st.depth;
       else if (st.kind === 'over') hit = d < st.depth || (d === st.depth && L !== st.line);
       else hit = d < st.depth;
     }
-    if (!hit && fresh && this.breaks && this.breaks.has(L)) hit = true;
+    this.bpNote = null;
+    if (!hit && !later && this.breaks && this.breaks.has(L)) {
+      // a breakpoint with a condition stops when it holds, or when it cannot be worked out
+      const cond = this.conds && this.conds.get(L);
+      const r = cond && PG.debug ? PG.debug.passes(this, cond, locals, fn, L) : true;
+      if (typeof r === 'string') this.bpNote = { text: cond.text, why: r };
+      hit = r !== false;
+    }
     if (!hit) return false;
     this.stepMode = null;
     this.bp = !!(this.breaks && this.breaks.size);
@@ -412,16 +457,19 @@ class Runtime {
   // setup() or loop() has returned. "Step out" from there stops at the next statement.
   returned() {
     this.hookL = 0;
-    if (this.stepMode && this.stepMode.kind === 'out') this.stepMode = { kind: 'into', line: 0, depth: 0 };
+    if (this.stepMode && this.stepMode.kind === 'out' && this.stepMode.task === this.task) this.stepMode = { kind: 'into', line: 0, depth: 0, task: this.task };
   }
 
-  setBreaks(lines) {
+  // lines: the places with a breakpoint; conds: for those that have one, place -> the
+  // condition as sim.placeBreaks() read it
+  setBreaks(lines, conds) {
     this.breaks = lines && lines.size ? lines : null;
+    this.conds = conds && conds.size ? conds : null;
     this.bp = !!this.breaks || !!this.stepMode;
   }
 
   step(kind) {
-    this.stepMode = { kind, line: this.L, depth: this.d };
+    this.stepMode = { kind, line: this.L, depth: this.d, task: this.task };
     this.hookL = this.L;
     this.hookD = this.d;
     this.bp = true;
@@ -557,6 +605,16 @@ class Runtime {
     if (b === 0) throw new SketchCrash('IntegerDivideByZero', 'Modulo (%) by zero. On a real ESP32 this resets the board.');
     return a % b;
   }
+
+  // *p: what a pointer points at, as something with a value to read and to set. A pointer
+  // is the box around a variable that went over as &variable, an array, or a struct.
+  ptr(p) {
+    if (isBox(p)) return p;
+    if (p !== null && typeof p === 'object') return 'length' in p ? { get v() { return p[0]; }, set v(x) { p[0] = x; } } : { v: p };
+    throw new SketchCrash('LoadProhibited', 'A pointer was followed with * that does not point at a variable. It was NULL, or it was made from a plain number.');
+  }
+  // (int) pointer, (char *) pointer: the value that was handed over in place of an address
+  unbox(p) { return isBox(p) ? p.v : p; }
 
   fstr(v, digits) { return typeof v === 'number' ? fmtFloat(v, digits === undefined ? 2 : digits) : fmtValue(v); }
   // String(255, HEX) gives lower case, unlike Serial.print(255, HEX)
@@ -1080,7 +1138,7 @@ function buildFunctions(rt) {
       sendPixel(n, int(r), int(g), int(b));
       rt.changed(true);
       const own = board.led.rgb && n === board.led.gpio;
-      if (!own && !host.partsOn('neopixel', 'DIN', n).length) {
+      if (!own && !neoOn(host, n)) {
         host.warn(`rgb-missing-${n}`, board.led.rgb
           ? `rgbLedWrite(${n}, ...) sent a colour down GPIO${n}, but nothing listens there. The LED on the board is RGB_BUILTIN (GPIO${board.led.gpio}).`
           : `rgbLedWrite(${n}, ...) sent a colour down GPIO${n}, but no powered NeoPixel has its DIN pin there. The LED on the ${board.name} is a plain one: switch it with digitalWrite(LED_BUILTIN, HIGH).`);
@@ -1090,6 +1148,7 @@ function buildFunctions(rt) {
   F.neopixelWrite = F.rgbLedWrite;
   F.pulseInLong = F.pulseIn;
   Object.assign(F, PG.netlib.functions(rt));
+  for (const lib of extraLibs()) if (lib.functions) Object.assign(F, lib.functions(rt));
   return F;
 }
 
@@ -1101,7 +1160,8 @@ class Print {
   // subclasses implement writeText(string)
   print(v, fmt, isFloat) {
     if (v === undefined) return 0;
-    const s = fmtValue(v, fmt, isFloat);
+    // a struct tm prints as the time it holds: Serial.println(&timeinfo, "%H:%M:%S")
+    const s = v !== null && typeof v === 'object' && 'tm_year' in v && PG.timelib ? PG.timelib.formatTime(v, fmt, this.rt) : fmtValue(v, fmt, isFloat);
     this.writeText(s);
     return s.length;
   }
@@ -1639,7 +1699,7 @@ class Adafruit_NeoPixel {
     rt.neo.set(this.pinNo, { colors: out, seq: prev ? prev.seq + 1 : 1 });
     rt.t += this.n * 30 + 300;      // 30 µs per pixel on the wire, plus the latch gap
     const own = rt.board.led.rgb && this.pinNo === rt.board.led.gpio;      // the pixel on the board itself
-    if (!own && !rt.host.partsOn('neopixel', 'DIN', this.pinNo).length) {
+    if (!own && !neoOn(rt.host, this.pinNo)) {
       rt.host.warn(`neo-missing-${this.pinNo}`, `show() sent data on GPIO${this.pinNo}, but no powered NeoPixel has its DIN pin there. Check DIN, 5V and GND.`);
     }
   }
@@ -2529,6 +2589,178 @@ class Adafruit_BME280 {
   seaLevelForAltitude(altitude, atmospheric) { return atmospheric / Math.pow(1 - altitude / 44330, 5.255); }
   sensorID() { return this.chip() ? 0x60 : 0; }
   takeForcedMeasurement() { return !!this.chip(); }
+}
+
+// The PCF8574 I/O expander, the way the two libraries in common use have it: read8() and
+// write8() with a pin at a time next to them, and pinMode(), digitalWrite() and
+// digitalRead(). The chip cannot be asked what was written to it, so the library keeps
+// that byte and sends the whole of it for every pin that changes.
+const PCF_OK = 0x00, PCF_PIN_ERROR = 0x81, PCF_I2C_ERROR = 0x82;
+
+class PCF8574 {
+  // PCF8574 pcf(0x20); also with &Wire before or behind the address, or with the two pins of the bus
+  constructor(rt, a, b, c) {
+    this.rt = rt;
+    const nums = [a, b, c].filter((x) => typeof x === 'number');
+    this.addr = nums.length ? Math.trunc(nums[0]) : 0x20;
+    this.bus = nums.length >= 3 ? [Math.trunc(nums[1]), Math.trunc(nums[2])] : null;
+    this.out = 0xFF;            // the byte that was written last
+    this.last = 0xFF;           // and the one that was read last
+    this.buttons = 0xFF;
+    this.err = PCF_OK;
+    this.begun = false;
+  }
+  chip() {
+    if (!this.begun) {
+      this.rt.host.warn('pcf-begin', 'The PCF8574 was used before pcf.begin() was called, so nothing reaches the chip.');
+      this.err = PCF_I2C_ERROR;
+      return null;
+    }
+    const c = this.rt.wire.chip(this.addr, 'pcf8574', 'the PCF8574', 'Its address is 0x20 with A0, A1 and A2 on GND; each of them on VDD adds 1, 2 or 4 to it.');
+    this.err = c ? PCF_OK : PCF_I2C_ERROR;
+    return c;
+  }
+  pinOk(pin) {
+    if (pin >= 0 && pin <= 7) return true;
+    this.err = PCF_PIN_ERROR;
+    this.rt.host.warn('pcf-pin', `The PCF8574 has the pins 0 to 7, and the sketch asked for pin ${pin}.`);
+    return false;
+  }
+  send() {
+    this.rt.wire.cost(1);
+    const c = this.chip();
+    if (c) c.dev.write([this.out], c.t);
+    return !!c;
+  }
+  // begin(), begin(value) or begin(sda, scl, value): every pin is let go unless a value or pinMode() says otherwise
+  begin(a, b, c) {
+    const rt = this.rt;
+    let value = a;
+    if (b !== undefined) { this.bus = [Math.trunc(a), Math.trunc(b)]; value = c; }
+    if (this.bus) rt.wire.begin(this.bus[0], this.bus[1]); else rt.wire.begin();
+    this.begun = true;
+    if (value !== undefined) this.out = Math.trunc(value) & 255;
+    return this.send();
+  }
+  isConnected() { this.rt.wire.cost(0); return this.begun && this.rt.wire.present(this.addr); }
+  setAddress(addr) { this.addr = Math.trunc(addr); return this.isConnected(); }
+  getAddress() { return this.addr; }
+  read8() {
+    this.rt.wire.cost(1);
+    const c = this.chip();
+    if (c) this.last = c.dev.read(1, c.t)[0];
+    return this.last;
+  }
+  read(pin) {
+    pin = Math.trunc(pin);
+    if (!this.pinOk(pin)) return 0;
+    return (this.read8() >> pin) & 1;
+  }
+  value() { return this.last; }
+  write8(v) { this.out = Math.trunc(v) & 255; this.send(); }
+  write(pin, v) {
+    pin = Math.trunc(pin);
+    if (!this.pinOk(pin)) return;
+    this.out = v ? this.out | (1 << pin) : this.out & ~(1 << pin);
+    this.send();
+  }
+  valueOut() { return this.out; }
+  toggle(pin) { pin = Math.trunc(pin); if (this.pinOk(pin)) this.toggleMask(1 << pin); }
+  toggleMask(mask) { this.out ^= (mask === undefined ? 0xFF : Math.trunc(mask)) & 255; this.send(); }
+  shiftRight(n) { n = n === undefined ? 1 : Math.trunc(n); this.out = n > 7 ? 0 : this.out >> n; this.send(); }
+  shiftLeft(n) { n = n === undefined ? 1 : Math.trunc(n); this.out = n > 7 ? 0 : (this.out << n) & 255; this.send(); }
+  rotateRight(n) { n = (n === undefined ? 1 : Math.trunc(n)) & 7; this.out = ((this.out >> n) | (this.out << (8 - n))) & 255; this.send(); return this.out; }
+  rotateLeft(n) { return this.rotateRight(8 - ((n === undefined ? 1 : Math.trunc(n)) & 7)); }
+  reverse() { let v = 0; for (let i = 0; i < 8; i++) if (this.out & (1 << i)) v |= 0x80 >> i; this.out = v; this.send(); }
+  // buttons: the pins of the mask are let go for the read, and what was written comes back after it
+  setButtonMask(mask) { this.buttons = Math.trunc(mask) & 255; }
+  getButtonMask() { return this.buttons; }
+  readButton8(mask) {
+    const keep = this.out;
+    this.write8((mask === undefined ? this.buttons : Math.trunc(mask) & 255) | keep);
+    this.read8();
+    this.write8(keep);
+    return this.last;
+  }
+  readButton(pin) {
+    pin = Math.trunc(pin);
+    if (!this.pinOk(pin)) return 0;
+    return (this.readButton8(1 << pin) >> pin) & 1;
+  }
+  lastError() { const e = this.err; this.err = PCF_OK; return e; }
+  // the other library: an input is a pin that is let go, an output starts LOW unless a third value says HIGH
+  pinMode(pin, mode, start) {
+    pin = Math.trunc(pin);
+    if (!this.pinOk(pin)) return;
+    const high = mode !== 3 || !!start;
+    this.out = high ? this.out | (1 << pin) : this.out & ~(1 << pin);
+    if (this.begun) this.send();
+  }
+  digitalWrite(pin, v) { this.write(pin, v); return this.err === PCF_OK; }
+  digitalRead(pin) { return this.read(pin); }
+  digitalReadAll() { return this.read8(); }
+  digitalWriteAll(v) { this.write8(v); return this.err === PCF_OK; }
+}
+
+// The ADS1115 as Adafruit_ADS1X15 drives it: every reading is one conversion that the
+// library starts and then waits for.
+class Adafruit_ADS1115 {
+  constructor(rt) { this.rt = rt; this.addr = 0x48; this.begun = false; this.gain = 0x0000; this.rate = 0x0080; }
+  chip() {
+    if (!this.begun) { this.rt.host.warn('ads-begin', 'The ADS1115 was read before ads.begin() was called, so the reading is 0.'); return null; }
+    return this.rt.wire.chip(this.addr, 'ads1115', 'the ADS1115', 'Its address is 0x48 with ADDR on GND or left empty, 0x49 with ADDR on VDD, 0x4A on SDA and 0x4B on SCL.');
+  }
+  begin(addr) {
+    this.addr = typeof addr === 'number' ? Math.trunc(addr) : 0x48;
+    this.rt.wire.begin();
+    this.begun = true;
+    return !!this.chip();
+  }
+  // one register of sixteen bits: written when a value is given, read otherwise
+  reg(n, value) {
+    const wire = this.rt.wire;
+    if (value !== undefined) {
+      wire.cost(3);
+      const c = this.chip();
+      if (c) c.dev.write([n, (value >> 8) & 255, value & 255], c.t);
+      return 0;
+    }
+    wire.cost(1); wire.cost(2);
+    const c = this.chip();
+    if (!c) return 0;
+    c.dev.write([n], c.t);
+    const b = c.dev.read(2, c.t);
+    return (b[0] << 8) | b[1];
+  }
+  get range() { return SENS.ADS_RANGE[(this.gain >> 9) & 7]; }
+  setGain(gain) { this.gain = Math.trunc(gain) & 0x0E00; }
+  getGain() { return this.gain; }
+  setDataRate(rate) { this.rate = Math.trunc(rate) & 0x00E0; }
+  getDataRate() { return this.rate; }
+  startADCReading(mux, continuous) {
+    this.reg(1, 0x8003 | (Math.trunc(mux) & 0x7000) | this.gain | (continuous ? 0 : 0x0100) | this.rate);
+  }
+  conversionComplete() { return (this.reg(1) & 0x8000) !== 0; }
+  getLastConversionResults() { const v = this.reg(0); return v >= 0x8000 ? v - 0x10000 : v; }
+  convert(mux) {
+    this.startADCReading(mux, false);
+    // the library asks the chip again and again until it is done: as long as one conversion takes
+    this.rt.t += 1e6 / SENS.ADS_RATE[(this.rate >> 5) & 7] + 40;
+    return this.conversionComplete() ? this.getLastConversionResults() : 0;
+  }
+  readADC_SingleEnded(channel) {
+    channel = Math.trunc(channel);
+    if (channel < 0 || channel > 3) return 0;
+    return this.convert(0x4000 + (channel << 12));
+  }
+  readADC_Differential_0_1() { return this.convert(0x0000); }
+  readADC_Differential_0_3() { return this.convert(0x1000); }
+  readADC_Differential_1_3() { return this.convert(0x2000); }
+  readADC_Differential_2_3() { return this.convert(0x3000); }
+  computeVolts(counts) { return Number(counts) * (this.range / 32768); }
+  startComparator_SingleEnded() {
+    this.rt.host.warn('ads-comparator', 'The comparator of the ADS1115 and its ALRT pin are not simulated: startComparator_SingleEnded() does nothing here. Read the input and compare in the sketch.');
+  }
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -3956,6 +4188,196 @@ class DallasTemperature {
 }
 
 /* ------------------------------------------------------------------ */
+/* TinyGPS++: reading the sentences of a GPS receiver                  */
+/* ------------------------------------------------------------------ */
+
+// One value the library keeps, such as gps.location: what the last sentence said, whether
+// anything was ever said, and whether it was said since the sketch last looked. A new value
+// waits in `next` until the checksum of its sentence has proved right.
+class TinyGPSValue {
+  constructor(rt) { this.rt = rt; this.valid = false; this.updated = false; this.at = 0; this.v = 0; this.next = 0; }
+  commit() { this.v = this.next; this.valid = true; this.updated = true; this.at = this.rt.t; }
+  isValid() { return this.valid; }
+  isUpdated() { return this.updated; }
+  age() { return this.valid ? Math.floor((this.rt.t - this.at) / 1000) >>> 0 : 0xFFFFFFFF; }
+  take() { this.updated = false; return this.v; }
+  value() { return this.take(); }
+}
+
+// "4807.03800" is 48 degrees and 7.038 minutes
+const gpsDegrees = (term) => {
+  const n = parseFloat(term);
+  if (!Number.isFinite(n)) return 0;
+  const deg = Math.floor(n / 100);
+  return deg + (n - deg * 100) / 60;
+};
+// a number with a point in it, in hundredths: "12.34" is 1234
+const gpsHundredths = (term) => { const n = parseFloat(term); return Number.isFinite(n) ? Math.round(n * 100) : 0; };
+const gpsWhole = (term) => { const n = parseInt(term, 10); return Number.isFinite(n) ? n : 0; };
+
+class TinyGPSLocation extends TinyGPSValue {
+  constructor(rt) { super(rt); this.v = [0, 0]; this.next = [0, 0]; }
+  commit() { this.next = [this.next[0], this.next[1]]; super.commit(); }
+  lat() { return this.take()[0]; }
+  lng() { return this.take()[1]; }
+}
+class TinyGPSDate extends TinyGPSValue {
+  year() { return 2000 + (this.take() % 100); }
+  month() { return Math.floor(this.take() / 100) % 100; }
+  day() { return Math.floor(this.take() / 10000); }
+}
+class TinyGPSTime extends TinyGPSValue {
+  hour() { return Math.floor(this.take() / 1000000); }
+  minute() { return Math.floor(this.take() / 10000) % 100; }
+  second() { return Math.floor(this.take() / 100) % 100; }
+  centisecond() { return this.take() % 100; }
+}
+class TinyGPSSpeed extends TinyGPSValue {
+  knots() { return this.take() / 100; }
+  mph() { return (this.take() / 100) * 1.15077945; }
+  mps() { return (this.take() / 100) * 0.51444444; }
+  kmph() { return (this.take() / 100) * 1.852; }
+}
+class TinyGPSCourse extends TinyGPSValue {
+  deg() { return this.take() / 100; }
+}
+class TinyGPSAltitude extends TinyGPSValue {
+  meters() { return this.take() / 100; }
+  kilometers() { return this.take() / 100000; }
+  miles() { return (this.take() / 100) * 0.00062137112; }
+  feet() { return (this.take() / 100) * 3.2808399; }
+}
+class TinyGPSInteger extends TinyGPSValue {}
+class TinyGPSHDOP extends TinyGPSValue {
+  hdop() { return this.take() / 100; }
+}
+
+// The sketch hands it every character that comes from the receiver, and it picks the
+// values out of the two sentences it knows, RMC and GGA, as the library does: term by
+// term, and into the fields only once the checksum at the end of the sentence is right.
+class TinyGPSPlus {
+  constructor(rt) {
+    this.rt = rt;
+    this.location = new TinyGPSLocation(rt);
+    this.date = new TinyGPSDate(rt);
+    this.time = new TinyGPSTime(rt);
+    this.speed = new TinyGPSSpeed(rt);
+    this.course = new TinyGPSCourse(rt);
+    this.altitude = new TinyGPSAltitude(rt);
+    this.satellites = new TinyGPSInteger(rt);
+    this.hdop = new TinyGPSHDOP(rt);
+    this.term = ''; this.termNo = 0; this.parity = 0; this.kind = ''; this.sum = false; this.fix = false;
+    this.chars = 0; this.withFix = 0; this.failed = 0; this.passed = 0;
+  }
+  // true when this character finished a sentence whose checksum is right
+  encode(c) {
+    const ch = typeof c === 'string' ? c.charAt(0) : String.fromCharCode(Math.trunc(c) & 255);
+    this.chars++;
+    this.rt.t += 1;
+    switch (ch) {
+      case ',':
+        this.parity ^= 44;
+      // falls through
+      case '\r': case '\n': case '*': {
+        const done = this.endOfTerm();
+        this.termNo++;
+        this.term = '';
+        this.sum = ch === '*';
+        return done;
+      }
+      case '$':
+        this.termNo = 0; this.term = ''; this.parity = 0; this.kind = ''; this.sum = false; this.fix = false;
+        return false;
+      default:
+        if (this.term.length < 14) this.term += ch;
+        if (!this.sum) this.parity ^= ch.charCodeAt(0);
+        return false;
+    }
+  }
+  endOfTerm() {
+    const t = this.term;
+    if (this.sum) {
+      if (parseInt(t.slice(0, 2), 16) !== this.parity || t.length < 2) { this.failed++; return false; }
+      this.passed++;
+      if (this.fix) this.withFix++;
+      if (this.kind === 'RMC') {
+        this.date.commit(); this.time.commit();
+        if (this.fix) { this.location.commit(); this.speed.commit(); this.course.commit(); }
+      } else if (this.kind === 'GGA') {
+        this.time.commit();
+        if (this.fix) { this.location.commit(); this.altitude.commit(); }
+        this.satellites.commit(); this.hdop.commit();
+      }
+      return true;
+    }
+    if (this.termNo === 0) {
+      this.kind = t === 'GPRMC' || t === 'GNRMC' ? 'RMC' : t === 'GPGGA' || t === 'GNGGA' ? 'GGA' : '';
+      return false;
+    }
+    if (!this.kind) return false;
+    // an empty term, as a receiver without a fix sends them, counts as zero
+    const loc = this.location.next;
+    if (this.kind === 'RMC') {
+      switch (this.termNo) {
+        case 1: this.time.next = gpsHundredths(t); break;
+        case 2: this.fix = t === 'A'; break;
+        case 3: loc[0] = gpsDegrees(t); break;
+        case 4: if (t === 'S') loc[0] = -Math.abs(loc[0]); break;
+        case 5: loc[1] = gpsDegrees(t); break;
+        case 6: if (t === 'W') loc[1] = -Math.abs(loc[1]); break;
+        case 7: this.speed.next = gpsHundredths(t); break;
+        case 8: this.course.next = gpsHundredths(t); break;
+        case 9: this.date.next = gpsWhole(t); break;
+        default:
+      }
+    } else {
+      switch (this.termNo) {
+        case 1: this.time.next = gpsHundredths(t); break;
+        case 2: loc[0] = gpsDegrees(t); break;
+        case 3: if (t === 'S') loc[0] = -Math.abs(loc[0]); break;
+        case 4: loc[1] = gpsDegrees(t); break;
+        case 5: if (t === 'W') loc[1] = -Math.abs(loc[1]); break;
+        case 6: this.fix = t > '0'; break;
+        case 7: this.satellites.next = gpsWhole(t); break;
+        case 8: this.hdop.next = gpsHundredths(t); break;
+        case 9: this.altitude.next = gpsHundredths(t); break;
+        default:
+      }
+    }
+    return false;
+  }
+  charsProcessed() { return this.chars; }
+  sentencesWithFix() { return this.withFix; }
+  failedChecksum() { return this.failed; }
+  passedChecksum() { return this.passed; }
+  // The three below are written TinyGPSPlus::distanceBetween(...) as well, so they use nothing of the object.
+  // metres between two places, along the surface of a ball of the size of the earth
+  distanceBetween(lat1, long1, lat2, long2) {
+    const rad = Math.PI / 180;
+    const delta = (long1 - long2) * rad, sdlong = Math.sin(delta), cdlong = Math.cos(delta);
+    const a = lat1 * rad, b = lat2 * rad;
+    const slat1 = Math.sin(a), clat1 = Math.cos(a), slat2 = Math.sin(b), clat2 = Math.cos(b);
+    const x = clat1 * slat2 - slat1 * clat2 * cdlong, y = clat2 * sdlong;
+    const num = Math.sqrt(x * x + y * y), den = slat1 * slat2 + clat1 * clat2 * cdlong;
+    return Math.atan2(num, den) * 6372795;
+  }
+  // the direction from the first place to the second, in degrees from north
+  courseTo(lat1, long1, lat2, long2) {
+    const rad = Math.PI / 180;
+    const dlon = (long2 - long1) * rad, a = lat1 * rad, b = lat2 * rad;
+    const y = Math.sin(dlon) * Math.cos(b);
+    const x = Math.cos(a) * Math.sin(b) - Math.sin(a) * Math.cos(b) * Math.cos(dlon);
+    let deg = Math.atan2(y, x) / rad;
+    if (deg < 0) deg += 360;
+    return deg;
+  }
+  cardinal(course) {
+    const names = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+    return names[Math.floor((Number(course) + 11.25) / 22.5) % 16] || 'N';
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* SD: files on a memory card                                         */
 /* ------------------------------------------------------------------ */
 
@@ -4207,8 +4629,11 @@ class File extends Print {
   put(bytes) {
     const d = this.data();
     if (!d) return 0;
-    if (this.mode === 'r') { this.rt.host.warn(`sd-ro-${this.p}`, `${this.p} was opened for reading, so nothing can be written to it. Open it with SD.open("${this.p}", FILE_WRITE) to start it afresh, or with FILE_APPEND to add to its end.`); return 0; }
-    if (this.fs.bytes + bytes.length > CARD_MAX) { this.rt.host.warn('sd-full', 'The simulated card takes 16 MB of files, and they are full. Remove a file with SD.remove().'); return 0; }
+    // lib and full(): the file systems in the flash of the board (flash.js) hand out files too
+    const lib = this.sd.lib || 'SD';
+    if (this.mode === 'r') { this.rt.host.warn(`${lib.toLowerCase()}-ro-${this.p}`, `${this.p} was opened for reading, so nothing can be written to it. Open it with ${lib}.open("${this.p}", FILE_WRITE) to start it afresh, or with FILE_APPEND to add to its end.`); return 0; }
+    if (this.sd.full) { if (this.sd.full(this, bytes.length)) return 0; }
+    else if (this.fs.bytes + bytes.length > CARD_MAX) { this.rt.host.warn('sd-full', 'The simulated card takes 16 MB of files, and they are full. Remove a file with SD.remove().'); return 0; }
     if (this.mode === 'a') this.pos = d.length;
     if (this.e.safe === undefined) this.e.safe = d.length;      // as long as the card knows it to be
     const grow = Math.max(0, this.pos + bytes.length - d.length);
@@ -4295,5 +4720,5 @@ class File extends Print {
   rewindDirectory() { this.at = 0; }
 }
 
-PG.runtime = { CardFs, CARD_MAX, TICK_US, LOOP_US, FRAME_BUDGET, isBox, Print, SketchCrash, RestartSignal, SleepSignal, CStr, cstr, fmtValue, sprintf, describeValue, Runtime };
+PG.runtime = { CardFs, File, CARD_MAX, TICK_US, LOOP_US, FRAME_BUDGET, isBox, Print, SketchCrash, RestartSignal, SleepSignal, CStr, cstr, fmtValue, sprintf, describeValue, Runtime };
 })(globalThis.PG = globalThis.PG || {});
